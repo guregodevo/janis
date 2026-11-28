@@ -2,7 +2,7 @@
 
 ## Decoding any model
 
-Every model family janis serves (`qwen`, `qwen35`, `gemma`, `inkling2`, and the next) follows these rules. The method behind them: `.agents/skills/model-decoding.md`.
+Every model family janis serves (`qwen`, `qwen35`, `gemma`, `inkling2`, and the next) follows these rules. The method behind them: `.agents/skills/model-decoding.md`. What is known, every measurement and what is open: `docs/performance.md` — add to it with each measured change.
 
 | # | Rule |
 |---|---|

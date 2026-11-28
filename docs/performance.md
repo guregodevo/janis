@@ -1,0 +1,101 @@
+# Decode performance: what is known
+
+What janis's decode speed and cost are, how they are computed and measured, and what each change did. The rules that follow from it are in `AGENTS.md`; the method in `.agents/skills/model-decoding.md`. Numbers here are measured unless a row says "ceiling" or "formula".
+
+## The ceiling
+
+A decode step makes one token for each of the B conversations decoding together. It reads every weight it uses once for all B, and each conversation's cache. On a GPU that reading, not arithmetic, sets the time.
+
+| Term | Formula |
+|---|---|
+| bytes a step | Σ layers · passes · (dense + experts · u(B)) + head + B · cache read |
+| u(B), a layer's experts touched | 1 − (1 − k/E)^B; uniform routing reads the most bytes (Jensen) |
+| cache read a conversation | full attention: 2 · kv heads · head dim · bytes · context; sliding: up to the window; linear: the state, read and written |
+| step time | max(bytes ÷ bandwidth, B · FLOPs a token ÷ FLOPS) |
+| tok/s | 1/step a stream; B/step the box |
+| $/M | $/h ÷ (3,600 · box tok/s) · 10⁶ |
+| share | measured tok/s ÷ ceiling |
+
+`hyperscalr speed MODEL --batch N --context C --gpu "CARD"` (guregodevo/hyperscalr) computes it from the model's safetensors headers and the card's vast offer (measured `gpu_mem_bw`, `gpu_ram`). `--split tensor|layers` covers several GPUs; `--openrouter ID` prints the cheapest API host's prices beside it.
+
+## The models
+
+| | Inkling 2 Mini 4-bit | Qwen3.8-27B 4-bit |
+|---|---|---|
+| Weights | 17.31 GB (experts NVFP4-style: 4-bit, U8 scale per 16) | 16.05 GB |
+| Layers, passes a token | 24, 48 (layers 6–17 run 3 passes) | 64, 64 |
+| Attention | 20 sliding (window 1,024), 4 global (8 global passes) | 16 full, 48 linear (float32 state) |
+| Experts | 128, 8 a token, 4,478,976 bytes each | dense |
+| Active params | 5.17B | 25.62B |
+| Cache a stream at 16k tokens, bf16 | 0.70 GB | 1.23 GB |
+| Sampling (`generation_config.json`) | temperature 1.0 | temperature 1.0, top_p 0.95, top_k 20 |
+
+## Measured on GPUs (Inkling 2 Mini, 2026-11-28)
+
+Requests: N at once, each its own ~1,400-token prompt, 1,024 tokens out, streamed. Ceilings at a 1,900-token context.
+
+| Card | Build | Streams | Box tok/s | Ceiling | Share | $/M out | GPU MiB |
+|---|---|---|---|---|---|---|---|
+| RTX A6000 ($0.54/h) | main | 1 | 45.7 (a stream, ~7k context) | 184 | 25% | ~3.3 | 22,745 idle |
+| RTX 5090 ($0.62/h) | main (queued) | 1–16 | 78–79 | 431 | 18% | 2.18 | 24,986–25,006 |
+| RTX 5090 | #75, per conversation, unrecorded | 4 | 42 | 654 | 6% | 4.10 | 26,804 |
+| RTX 5090 | #75 | 8 | 48 | 777 | 6% | 3.59 | 29,168 |
+| RTX 5090 | #75 | 16 | out of memory: 2.4 GB of step results | 973 | — | — | — |
+| RTX 5090 | #83, pooled, recorded (`JANIS_INKLING_ROWS=1`) | 1 | 78 | 431 | 18% | 2.21 | 24,990 |
+| RTX 5090 | #83 | 4 | 161 | 654 | 25% | 1.07 | 27,572 |
+| RTX 5090 | #83 | 8 | 196 | 777 | 25% | 0.88 | 30,718 |
+| RTX 5090 | #83 | 12, 16, 32 | out of memory (cache buffers of 2–4.5 MiB) | | | | |
+| RTX 5090 | #83 + `JANIS_KV=q8_0` | 8 | 162 | 777 | 21% | 1.06 | 29,170 |
+| RTX 5090 | #83 + `JANIS_KV=q8_0` | 12 | 150 | 870 | 17% | 1.15 | 31,544 |
+
+OpenRouter's cheapest Inkling host, Darkbloom (nvfp4), lists $0.02625/M in and $0.105/M out; its measured speed a stream was 51.6 tok/s (median of 38 calls; p10 36.9, p90 73.2).
+
+## Findings
+
+| # | Finding | Evidence | Where |
+|---|---|---|---|
+| 1 | Before #75, Inkling was served one request at a time whatever `JANIS_PARALLEL` said | time to first token grew by ~13 s per request; 79 tok/s at 1, 4, 8, 16 | #75 |
+| 2 | Batching with per-conversation nodes and no recording is slower than one stream | GPU 26% busy; ~92 ms a step at 4 streams against ~14 ms for one replayed stream; nodes 6,409 at 4, 36,886 at 32 | #75 → #83 |
+| 3 | Pooled rows and a recorded step make batching pay | 196 tok/s at 8 against 48; nodes ~2,990 at any B; host time a replayed step 0.07–0.54 ms (CPU) | #83 |
+| 4 | Memory a stream is 3.4× the formula | 716 MiB a stream ((30,718 − 24,990) ÷ 8) against 0.22 GB; 12 streams do not fit 32 GB | open |
+| 5 | janis idle holds ~9 GB beyond the weights | 24,990 MiB used with 17.31 GB of weights | open |
+| 6 | Q8_0 keys free memory and slow the step | 12 streams fit; 162 against 196 tok/s at 8 | #77 |
+| 7 | On a GPU, `JANIS_KV=q8_0` makes the keys alone Q8_0 unless flash attention is on | values transposed f16 without flash attention: −23% a token, not −47% | #77, #79 |
+| 8 | Inkling's values stay f16 under Q8_0 with or without flash attention | `AppendValuesT` keeps them transposed for RelAttend | open |
+| 9 | One stream reaches 18–25% of its ceiling | 82 against 431 (RTX 5090), 45.7 against 184 (RTX A6000) | open |
+| 10 | `JANIS_GGML_REL_F32=1` with a replayed pooled step drifts from the step alone | 2.8% of the largest logit over 6 steps (M4 CPU test) | #83 comment |
+| 11 | A model sampled with another model's settings loops | Inkling at temperature 0.2 repeated itself to the 65,536 cap: 31 min of box time a call | `serve/sampling.go` |
+
+## Against OpenRouter (ceilings, 16k context)
+
+| Model | Machine | KV | Split | Streams | Ceiling $/M | vs cheapest host |
+|---|---|---|---|---|---|---|
+| Inkling 2 Mini | 1× RTX 5090 | bf16 | — | 21 | 0.206 | 2.0× Darkbloom |
+| Inkling 2 Mini | 1× RTX 5090 | Q8_0 keys and values | — | 42 | 0.111 | 1.06× |
+| Inkling 2 Mini | 2× RTX 5090 | Q8_0 | layers | 139 | 0.106 | 1.0× (a stream at 18 tok/s) |
+| Inkling 2 Mini | 2× RTX 5090 | Q8_0 | experts | 139 | 0.060 | 0.57× |
+| Inkling 2 Mini | 4× RTX 5090 | Q8_0 | experts | 333 | 0.048 | 0.46× |
+| Qwen3.8-27B | 1× RTX 5090 | bf16 | — | 13 | 0.286 | 0.27× StreamLake ($1.05) |
+
+Break-even share = ceiling $/M ÷ the host's $/M: 57% on 2× RTX 5090 with Q8_0 caches split by experts. Measured today: 25%.
+
+## Open, in order
+
+| # | Work | Target |
+|---|---|---|
+| 1 | Memory a stream to the formula: trim sliding layers while pooled, size pools by length | 0.75 → ~0.22 GB a stream; 8 → ~25 streams on 32 GB |
+| 2 | janis's idle memory beyond the weights | find the ~9 GB (`JANIS_GGML_MEMLOG=1`) |
+| 3 | The share at many streams | ≥ 57% for the 2-GPU setup |
+| 4 | Inkling's values Q8_0 (RelAttend on untransposed values) | the cache a token −47% |
+| 5 | Experts split across GPUs | bandwidth and memory add up |
+| 6 | Measure Qwen3.8-27B's pooled batching against its ceiling | its break-even share is ~27% |
+
+## Operating notes
+
+| Note | Detail |
+|---|---|
+| Setup on a vast box | `hyperscalr up --with janis --model M --janis-ref REF`: 3 min 55 s to 7 min on 5090/A6000 hosts; one host took ~10 min to build ggml's CUDA kernels |
+| A host's network can fail | one RTX 5090 host timed out on GitHub and proxy.golang.org: replace the host, do not patch it |
+| Cut-off downloads | `make tokenizer-lib` keeps the archive only when whole (#78) |
+| `pkill -f "janis serve"` over ssh | kills the ssh shell running it (its command line matches): stop janis by `pgrep -x janis` in a script on the box |
+| Cost of these measurements | ~$0.20–0.40 a sweep on a $0.62/h RTX 5090, box destroyed after |
