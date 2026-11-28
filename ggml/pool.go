@@ -63,20 +63,24 @@ func (b *Backend) PoolKV(ks, vs []engine.Tensor, hk, d, dv, room int) engine.Poo
 
 // writeCacheRow copies x [1, H, L, D] into row j of a pool buffer, at its
 // first token. Called with b.mu held.
-func (b *Backend) writeCacheRow(grp *batch, x *tensor, j int) {
+func (b *Backend) writeCacheRow(grp *batch, x *tensor, j int) { b.writeCacheRowAt(grp, x, j, 0) }
+
+// writeCacheRowAt is writeCacheRow at token off of the row. Called with
+// b.mu held.
+func (b *Backend) writeCacheRowAt(grp *batch, x *tensor, j, off int) {
 	m := ne(x.shape)
 	base := grp.base
 	if base._type == C.GGML_TYPE_Q8_0 {
-		b.writeQ8(base, j, x, 0)
+		b.writeQ8(base, j, x, off)
 		return
 	}
 	var dst *C.struct_ggml_tensor
 	if grp.vt {
-		d := C.ggml_view_4d(b.rec, base, m[1], m[0], m[2], m[3], base.nb[1], base.nb[2], base.nb[3], C.size_t(j)*C.size_t(base.nb[3]))
+		d := C.ggml_view_4d(b.rec, base, m[1], m[0], m[2], m[3], base.nb[1], base.nb[2], base.nb[3], C.size_t(j)*C.size_t(base.nb[3])+C.size_t(off)*C.size_t(base.nb[0]))
 		C.ggml_backend_view_init(d)
 		dst = C.ggml_permute(b.rec, d, 1, 0, 2, 3)
 	} else {
-		dst = C.ggml_view_4d(b.rec, base, m[0], m[1], m[2], m[3], base.nb[1], base.nb[2], base.nb[3], C.size_t(j)*C.size_t(base.nb[3]))
+		dst = C.ggml_view_4d(b.rec, base, m[0], m[1], m[2], m[3], base.nb[1], base.nb[2], base.nb[3], C.size_t(j)*C.size_t(base.nb[3])+C.size_t(off)*C.size_t(base.nb[1]))
 	}
 	C.ggml_backend_view_init(dst)
 	b.extra = append(b.extra, C.ggml_cpy(b.rec, cacheSource(b.rec, x), dst))

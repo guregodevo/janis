@@ -268,6 +268,7 @@ func (a *Attention) forwardRows(c *ctx, qIn, kIn, vIn engine.Tensor, caches []*V
 	rows := len(caches)
 	n := L / rows // tokens of each conversation
 	cfg := masks[0].cfg
+	rb, pool := pooledRows(caches)
 	// each is part(j) of every conversation j, side by side.
 	each := func(part func(j int) engine.Tensor) engine.Tensor {
 		parts := make([]engine.Tensor, rows)
@@ -296,6 +297,9 @@ func (a *Attention) forwardRows(c *ctx, qIn, kIn, vIn engine.Tensor, caches []*V
 	default:
 		dyn := func(x, in, static engine.Tensor, proj projection, slot int) engine.Tensor {
 			chosen := c.f32(proj.Forward(c, in))
+			if pool != nil {
+				return a.dynamicConvPool(c, pool, x, chosen, static, slot)
+			}
 			return each(func(j int) engine.Tensor {
 				return a.dynamicConv(c, c.row(x, j, rows), c.row(chosen, j, rows), static, caches[j], slot)
 			})
@@ -321,6 +325,14 @@ func (a *Attention) forwardRows(c *ctx, qIn, kIn, vIn engine.Tensor, caches []*V
 	var qUnit, relUnit engine.Tensor
 	if fused {
 		qUnit, relUnit = c.l2unit(qRaw, a.QScale, cfg.QKClip), c.l2unit(relRaw, a.RelScale, cfg.RelClip)
+	}
+	if pool != nil {
+		if !fused {
+			panic("inkling2: pooled rows on a backend without RelAttend")
+		}
+		out := a.attendPool(c, cfg, rb, pool, k, v, qUnit, relUnit, sinks)
+		out = c.Mul(out, c.Sigmoid(c.f32(gate)))
+		return a.O.Forward(c, c.model(out))
 	}
 	out := each(func(j int) engine.Tensor {
 		kj, vj := caches[j].update(c, c.Transpose(c.row(k, j, rows), 0, 2, 1, 3), c.Transpose(c.row(v, j, rows), 0, 2, 1, 3), max(a.Window-1, 0))
@@ -440,8 +452,7 @@ func (mm *maskMaker) tau(pos, L int) engine.Tensor {
 	at := func(pos int) []float32 {
 		t := make([]float32, L)
 		for i := range t {
-			r := float64(pos+i+1) / float64(mm.cfg.NFloor)
-			t[i] = float32(1 + float64(mm.cfg.Alpha)*math.Log(math.Max(r, 1)))
+			t[i] = mm.cfg.queryScale(pos + i)
 		}
 		return t
 	}
@@ -451,4 +462,11 @@ func (mm *maskMaker) tau(pos, L int) engine.Tensor {
 		mm.taus = mm.c.FromFloats(at(pos), 1, L, 1, 1)
 	}
 	return mm.taus
+}
+
+// queryScale is the full layers' query scale at position p,
+// 1 + alpha*ln(max((p+1)/floor, 1)).
+func (cfg Config) queryScale(p int) float32 {
+	r := float64(p+1) / float64(cfg.NFloor)
+	return float32(1 + float64(cfg.Alpha)*math.Log(math.Max(r, 1)))
 }

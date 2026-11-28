@@ -182,6 +182,9 @@ type recording struct {
 	// held (RowsOn), nil until asked for.
 	onB, offB *tensor
 	on        []bool
+	// rowIns are the inputs made of the rows' offsets (StepRowInts,
+	// StepRowFloats), filled again at each run.
+	rowIns []rowInput
 
 	// What a step computes from its position: the distances and the mask
 	// of an attention with a relative bias, per (window, extent, first slot,
@@ -485,6 +488,9 @@ func (rs *recording) fillRows(offs []int) {
 		setFloat32(rs.onB, on)
 		setFloat32(rs.offB, off)
 	}
+	for _, in := range rs.rowIns {
+		in.fill(rs.offs)
+	}
 }
 
 // rowsOnAt is 1 for each row on and 0 for each held, and its complement.
@@ -754,6 +760,7 @@ func (s *step) computeInto(out []float32) []float32 {
 		panic("ggml: a recorded decode step failed")
 	}
 	t1 := time.Now()
+	s.b.stats.addGraph(int(C.ggml_graph_n_nodes(s.g)), 0, 0, int64(C.ggml_gallocr_get_buffer_size(s.galloc, 0)), 0, t1.Sub(t0))
 	C.ggml_backend_tensor_get(s.logits.t, unsafe.Pointer(&out[0]), 0, C.size_t(4*s.vocab))
 	if timing {
 		// JANIS_GGML_TIMING: a replayed step's graph call and its read of
@@ -902,6 +909,9 @@ func (rs *recording) free() {
 		if rs.onB != nil {
 			rs.onB.free()
 			rs.offB.free()
+		}
+		for _, in := range rs.rowIns {
+			in.t.free()
 		}
 	}
 }

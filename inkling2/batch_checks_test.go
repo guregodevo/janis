@@ -42,8 +42,14 @@ func argmax(v []float32) int32 {
 // checkBatchSteps: B conversations read their prompts one at a time, then
 // decode greedily together in batched steps, each step's logits compared
 // with the same conversation's step taken alone on caches of its own.
-// tol is of the largest logit.
+// tol is of the largest logit. Every step is computed as usual.
 func checkBatchSteps(t *testing.T, b engine.Backend, m *Model, ids []int32, steps int, tol float64) {
+	checkBatchStepsRan(t, b, m, ids, steps, tol, func(int) string { return "plain" })
+}
+
+// checkBatchStepsRan is checkBatchSteps with step i to run as ran(i)
+// (BatchDecoder.Last).
+func checkBatchStepsRan(t *testing.T, b engine.Backend, m *Model, ids []int32, steps int, tol float64, ran func(step int) string) {
 	t.Helper()
 	cases := batchCases(ids)
 	vocab := m.Cfg.UnpaddedVocab
@@ -65,8 +71,8 @@ func checkBatchSteps(t *testing.T, b engine.Backend, m *Model, ids []int32, step
 		if len(got) != B*vocab {
 			t.Fatalf("step %d: %d logits, want %d rows of %d", step, len(got), B, vocab)
 		}
-		if d.Last != "plain" {
-			t.Errorf("step %d ran %q, want plain", step, d.Last)
+		if want := ran(step); d.Last != want {
+			t.Errorf("step %d ran %q, want %s", step, d.Last, want)
 		}
 		for j := range cases {
 			want := b.Floats(m.forwardCachedT(b, b.FromInt32(toks[j:j+1], 1), 1, offsets[j], alone[j]))

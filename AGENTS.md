@@ -8,7 +8,7 @@ Every model family janis serves (`qwen`, `qwen35`, `gemma`, `inkling2`, and the 
 |---|---|
 | 1 | One conversation alone stays bit-identical through any change to a model's forward. Prove it with the family's existing reference tests. |
 | 2 | Every family has a reference test (MLX) and a ggml test on the same tiny synthetic model: the ggml CPU backend runs the code CUDA runs. |
-| 3 | Every chat family decodes several conversations in one forward: a `qwen.BatchStepper`, `Slots()` = `JANIS_PARALLEL`. Token-wise operations (projections, MLP or experts, norms, gates) run once on B rows; only sequence operations (attention, its cache, short convolutions, positions) run per conversation. |
+| 3 | Every chat family decodes several conversations in one forward: a `qwen.BatchStepper`, `Slots()` = `JANIS_PARALLEL`. Token-wise operations (projections, MLP or experts, norms, gates) run once on B rows; only sequence operations (attention, its cache, short convolutions, positions) run per conversation, or once over a pool of the B rows (`qwen35` pools, `inkling2/rows.go`). |
 | 4 | A batched step gives each conversation the logits of its step alone, tested on both backends, and several batched steps give each the tokens it generates alone. |
 | 5 | A speed claim names the ceiling: `hyperscalr speed MODEL --batch N --context C` for the card it ran on, the measured tok/s, and the share. |
 | 6 | A batching claim shows the requests decoded together: time to first token must not grow by a fixed step per request. A queued run is one stream, whatever `JANIS_PARALLEL` says. |
@@ -22,6 +22,6 @@ Every model family janis serves (`qwen`, `qwen35`, `gemma`, `inkling2`, and the 
 | Family | Batched decode | Measured share of the ceiling |
 |---|---|---|
 | `qwen35` (Qwen3.5, Qwen3.8) | yes (`qwen35.BatchDecoder`) | not measured against a ceiling |
-| `inkling2` (Inkling 2) | #75 | one stream: 19% (RTX 5090), 25% (RTX A6000) |
+| `inkling2` (Inkling 2) | #75; pooled rows, recorded (`JANIS_INKLING_ROWS=1`) | one stream: 19% (RTX 5090), 25% (RTX A6000); pooled rows not measured |
 | `qwen` (Qwen3) | no | — |
 | `gemma` | no | — |

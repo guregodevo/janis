@@ -35,11 +35,13 @@ Consequences for janis:
 | Part of the forward | Batched step |
 |---|---|
 | Embedding, norms, projections, MLP, routed experts, gates, depth mixing | once, on [1, B, hidden]: the B decode tokens as the token axis |
-| Attention: its cache update, positions, masks, the scores | per conversation, its cache and its position |
-| Short convolutions over the sequence, recurrent or linear states | per conversation |
+| Attention: its cache update, positions, masks, the scores | per conversation, its cache and its position; or once over a pool of the B rows, each row's position and mask an input |
+| Short convolutions over the sequence, recurrent or linear states | per conversation, or stacked [B, ...] and run once |
 | The head | once, B rows of logits |
 
 Implement `qwen.BatchStepper` (`Step(b, toks, offsets, caches) []float32`, B rows of the vocabulary's logits) plus the slot decoder's `Settle`, `Drop`, `Ran`; let `Engine.Slots()` return `parallel` for the family; make slot sessions without speculation (a draft head's cache is not advanced by a batched step). Reference: `qwen35/batch.go`, `inkling2/batch.go` (#75).
+
+A step whose node count grows with B is host-bound on a GPU: each conversation's attention is a dozen kernels a layer, recorded and launched. Pool the rows so the count stays flat, and record the step so it is replayed: what moves from step to step (tokens, positions, cache slots, masks) is an input of the graph. `inkling2/rows.go` (`engine.RelRows`) puts every row's next token at the same slot of its pool, so the distance from the query to a slot, and the bias it reads, is the same in every row; only a mask tells the rows apart.
 
 ## Tests a family's decoding needs
 

@@ -38,6 +38,13 @@ type VisitCache struct {
 	// verified in one pass, and the ones the model would not have written
 	// are taken back.
 	last *visitSpan
+
+	// lent is set while the conversation decodes in a batch that pools its
+	// rows (rowBatch): its keys, values and convolution windows are then
+	// its row of the batch's, and K, V and Conv are nil. Anything else that
+	// reads or changes the cache takes every row of the batch back first
+	// (own).
+	lent *rowLent
 }
 
 // visitSpan is one forward of n tokens: the keys and values before any
@@ -76,6 +83,7 @@ func (c *VisitCache) CanTruncate(n int) bool {
 
 // Truncate returns to the mark at n, or resets. The marks past n go.
 func (c *VisitCache) Truncate(b engine.Backend, n int) {
+	c.own()
 	if n >= c.steps {
 		return
 	}
@@ -121,6 +129,7 @@ func (c *VisitCache) Truncate(b engine.Backend, n int) {
 }
 
 func (c *VisitCache) Mark() {
+	c.own()
 	if c.steps == 0 {
 		return
 	}
@@ -138,6 +147,16 @@ func (c *VisitCache) Forget(n int) { delete(c.marks, n) }
 
 func (c *VisitCache) Tensors() []engine.Tensor {
 	var ts []engine.Tensor
+	if l := c.lent; l != nil {
+		// The batch's pool and windows: every row lists them.
+		vr := l.batch.visits[l.visit]
+		ts = append(ts, vr.kp, vr.vp)
+		for _, w := range vr.conv {
+			if w != nil {
+				ts = append(ts, w)
+			}
+		}
+	}
 	add := func(k, v engine.Tensor, conv [convSlots]engine.Tensor) {
 		for _, t := range append([]engine.Tensor{k, v}, conv[:]...) {
 			if t != nil {
@@ -259,6 +278,7 @@ func (c *VisitCache) tail(b engine.Backend, slot int) engine.Tensor {
 // nil and left out). The keys and values are
 // written in place and are no part of it.
 func (c *VisitCache) Carry() []engine.Tensor {
+	c.own() // qwen.Release takes a batch's rows back this way
 	ts := []engine.Tensor{}
 	for _, t := range c.Conv {
 		if t != nil {
@@ -284,4 +304,12 @@ func (c *VisitCache) Settle(rp engine.StepReplayer, n int) {
 		c.K, c.V = rp.CacheView(c.K, n), rp.CacheView(c.V, n)
 	}
 	c.steps, c.last = n, nil
+}
+
+// own takes the cache back from the batch it is lent to, and with it every
+// other row of that batch (rowBatch.release).
+func (c *VisitCache) own() {
+	if c.lent != nil {
+		c.lent.batch.release()
+	}
 }

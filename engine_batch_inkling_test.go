@@ -52,8 +52,24 @@ func withParallel(t *testing.T, n int) {
 // slots and stepped by StepChats, each dropped from the batch when done as
 // the server's loop drops it, are the replies of sessions decoding alone.
 // JANIS_FIXED_ROWS=1 is Qwen3.5's: on Inkling 2 the slots decode as
-// without it.
+// without it. The same with JANIS_INKLING_ROWS=1, the rows pooled on a
+// backend that pools them (ggml): each change of the replies takes them
+// back from the batch (Engine.settleSlots); and with the steps recorded
+// as well (JANIS_GGML_REPLAY=cpu), where the backend records them: each
+// set of replies records its step and runs it again.
 func TestInklingDecodesItsSlotsTogether(t *testing.T) {
+	for _, tc := range []struct{ rows, replay string }{{"", ""}, {"1", ""}, {"1", "cpu"}} {
+		t.Run("JANIS_INKLING_ROWS="+tc.rows+",JANIS_GGML_REPLAY="+tc.replay, func(t *testing.T) {
+			t.Setenv("JANIS_INKLING_ROWS", tc.rows)
+			t.Setenv("JANIS_GGML_REPLAY", tc.replay)
+			inklingSlotsTogether(t, tc.replay != "")
+		})
+	}
+}
+
+// inklingSlotsTogether is TestInklingDecodesItsSlotsTogether's check; with
+// replay a step of several replies may be recorded and run again.
+func inklingSlotsTogether(t *testing.T, replay bool) {
 	e, m := inklingEngine(t)
 	if got := e.Slots(); got != 1 {
 		t.Fatalf("JANIS_PARALLEL unset: %d slots, want 1", got)
@@ -86,6 +102,7 @@ func TestInklingDecodesItsSlotsTogether(t *testing.T) {
 	}
 	var live []Reply
 	gens := make([]*qwen.Gen, len(prompts))
+	ran := map[string]int{}
 	for i, p := range prompts {
 		g := e.slots[i].Begin(e.bk, p.ids, p.gen, qwen.SampleParams{})
 		if g == nil {
@@ -99,14 +116,19 @@ func TestInklingDecodesItsSlotsTogether(t *testing.T) {
 			t.Fatal("the replies do not end")
 		}
 		e.StepChats(live)
-		if got := e.slotDecoder.Ran(); got != "plain" {
-			t.Errorf("a step ran %q, want plain", got)
+		got := e.slotDecoder.Ran()
+		if got != "plain" && !(replay && len(live) > 1 && (got == "record" || got == "replay")) {
+			t.Errorf("a step of %d replies ran %q", len(live), got)
 		}
+		ran[got]++
 		for j := len(live) - 1; j >= 0; j-- {
 			if live[j].Done() {
 				live = append(live[:j], live[j+1:]...)
 			}
 		}
+	}
+	if _, ok := e.bk.(engine.RelRows); ok && replay && ran["replay"] == 0 {
+		t.Errorf("the steps ran %v: none replayed", ran)
 	}
 	for i, p := range prompts {
 		got := gens[i].Finish()
