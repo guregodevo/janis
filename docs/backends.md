@@ -161,13 +161,16 @@ takes it and its head dimension is a multiple of 32:
 | Cache | Under `JANIS_KV=q8_0` | Why |
 |---|---|---|
 | Keys, every cache and pool | Q8_0 | k·q is a matmul (or flash attention), which reads Q8_0 |
-| Values, with flash attention (`JANIS_GGML_FLASH=1`, the CPU on x86) | Q8_0 | flash attention reads Q8_0 values |
-| Values, without flash attention (every GPU) | f16 | kept transposed, tokens innermost; a Q8_0 block would span 32 tokens, a step writes one |
+| Values, with flash attention (`JANIS_GGML_FLASH=1`; the CPU on x86 by default) | Q8_0 | flash attention reads Q8_0 values |
+| Values, without flash attention (a GPU unless `JANIS_GGML_FLASH=1`) | f16 | kept transposed, tokens innermost; a Q8_0 block would span 32 tokens, a step writes one |
 | Values of a batched step's pool | f16 | v·scores reads them transposed |
 | Inkling 2's values (`AppendValuesT`) | f16 | kept transposed for RelAttend |
 | A head dimension that is not a multiple of 32 | f16 | a Q8_0 block is 32 values |
 
-On a GPU that is the keys alone: a quarter of the bytes less, not half.
+On a GPU without flash attention that is the keys alone: a quarter of the
+bytes less, not half. `JANIS_GGML_FLASH=1` turns flash attention on for a
+GPU too (off by default until measured there): the values are then kept as
+the keys are, and Q8_0 under `JANIS_KV=q8_0`.
 
 | Model | Bytes a token, f16 | Keys Q8_0 | Keys and values Q8_0 |
 |---|---|---|---|
