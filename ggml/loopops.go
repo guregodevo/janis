@@ -8,6 +8,7 @@ package ggml
 import "C"
 
 import (
+	"encoding/binary"
 	"fmt"
 	"math"
 	"os"
@@ -132,8 +133,9 @@ func e4m3(x byte) float32 {
 // mul_mat_id: ne (in, out, E). nvfp4 rows of whole 64-value blocks become
 // ggml's NVFP4, the same numbers in another byte order (4 scale bytes then
 // 32 bytes of nibbles a block; value j of a group of 16 in the low nibble of
-// byte j for j < 8, the high nibble of byte j-8 after). Anything else is
-// decoded to f16. Built once per stack and pinned; the words go.
+// byte j for j < 8, the high nibble of byte j-8 after). mxfp8 becomes Q8_0
+// with JANIS_GGML_MXFP8=q8_0 (mxfp8AsQ8). Anything else is decoded to f16.
+// Built once per stack and pinned; the words and the scales go.
 func (b *Backend) modeStack(tw, ts *tensor, groupSize, bits int, mode string) *tensor {
 	if tw.q4 != nil {
 		return tw.q4
@@ -176,6 +178,34 @@ func (b *Backend) modeStack(tw, ts *tensor, groupSize, bits int, mode string) *t
 						hi := m[4+j/2] >> (4 * uint(j%2)) & 0xF
 						raw[o+4+s*8+j] = lo | hi<<4
 					}
+				}
+			}
+		}
+	} else if mode == "mxfp8" && groupSize == 32 && mxfp8AsQ8() {
+		// A group of 32 is a Q8_0 block: d = the group's largest value / 127,
+		// each value rounded to a multiple of d.
+		typ = C.GGML_TYPE_Q8_0
+		const blk = 34 // sizeof(block_q8_0): f16 d, 32 int8
+		raw = make([]byte, rows*G*blk)
+		row = func(r int) {
+			src := from(r)
+			var vals [32]float32
+			for g := 0; g < G; g++ {
+				d := float32(math.Ldexp(1, int(scales[src*G+g])-127))
+				amax := float32(0)
+				for j := range vals {
+					vals[j] = e4m3(words[src*P*4+g*32+j]) * d
+					amax = max(amax, float32(math.Abs(float64(vals[j]))))
+				}
+				q := amax / 127
+				o := (r*G + g) * blk
+				binary.LittleEndian.PutUint16(raw[o:], f32tof16(q))
+				for j, v := range vals {
+					c := 0
+					if q > 0 {
+						c = int(math.Round(float64(v / q)))
+					}
+					raw[o+2+j] = byte(int8(max(-127, min(127, c))))
 				}
 			}
 		}
@@ -226,9 +256,18 @@ func (b *Backend) modeStack(tw, ts *tensor, groupSize, bits int, mode string) *t
 	wg.Wait()
 	q := b.newWeight(typ, shape, raw, mode+" experts")
 	tw.q4 = q
-	b.dropWords(tw)
+	b.dropPacked(tw, ts)
 	return q
 }
+
+// mxfp8AsQ8 is JANIS_GGML_MXFP8=q8_0: 8-bit float experts kept as Q8_0
+// (8.5 bits a weight) instead of f16 (16). ggml has no 8-bit float type,
+// and f16 is the narrowest that holds every mxfp8 value as it is: the 4
+// such layers of Inkling 2 Mini take 7,776 MiB as f16 against 3,888 in
+// the file (2026-11-28 log of an RTX 5090), 4,131 as Q8_0. Q8_0 rounds
+// each value to 1/127 of its group's largest, so a conversation's logits
+// change: off until measured on a GPU, as every change of the numbers.
+func mxfp8AsQ8() bool { return os.Getenv("JANIS_GGML_MXFP8") == "q8_0" }
 
 // f16bits is v as IEEE half precision, rounded to nearest even; past the
 // largest half it is that half, as a clipped weight.

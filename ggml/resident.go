@@ -1,0 +1,199 @@
+//go:build ggml
+
+package ggml
+
+/*
+#include "ggml-alloc.h"
+#include "ggml-backend.h"
+
+static int64_t janis_dev_total(ggml_backend_t be) {
+	ggml_backend_dev_t dev = ggml_backend_get_device(be);
+	if (dev == NULL) return 0;
+	size_t free = 0, total = 0;
+	ggml_backend_dev_memory(dev, &free, &total);
+	return (int64_t) total;
+}
+*/
+import "C"
+
+import (
+	"fmt"
+	"os"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+)
+
+// Every device buffer the backend makes is counted by what it holds until
+// it is freed, so that what a card's memory goes to can be read rather than
+// inferred from an allocation log: the allocations of a load and of eight
+// streams on an RTX 5090 added up to more than the card, because the log
+// shows what is made and not what is given back (2026-11-28).
+
+// What a buffer holds.
+const (
+	heldWeights   = "weights, repacked"    // Q4_1, Q4_K, Q8_0, NVFP4 or f16 copies of the model's packed weights
+	heldLeaves    = "leaves"               // tensors made from the host: the model's words, scales and small weights, inputs
+	heldCaches    = "caches"               // a conversation's keys and values
+	heldPools     = "pools"                // a batch's keys and values, B rows a buffer
+	heldBatches   = "batches"              // a flushed graph's results and intermediates
+	heldSteps     = "recorded steps"       // a recorded decode step's results and intermediates
+	heldSurvivors = "survivors"            // results moved to buffers of their own (own)
+	heldSpare     = "survivor buffers kept" // freed survivors' buffers kept for the next (ownPool)
+)
+
+type held struct {
+	owner *Backend
+	what  string
+	bytes int64
+}
+
+var ledger = struct {
+	sync.Mutex
+	bufs    map[C.ggml_backend_buffer_t]held
+	gallocs map[C.ggml_gallocr_t]held
+}{bufs: map[C.ggml_backend_buffer_t]held{}, gallocs: map[C.ggml_gallocr_t]held{}}
+
+// noteBuf counts a buffer b just made as holding what.
+func (b *Backend) noteBuf(buf C.ggml_backend_buffer_t, what string) {
+	if buf == nil {
+		return
+	}
+	ledger.Lock()
+	ledger.bufs[buf] = held{b, what, int64(C.ggml_backend_buffer_get_size(buf))}
+	ledger.Unlock()
+}
+
+// freeBuf frees a buffer and its count.
+func freeBuf(buf C.ggml_backend_buffer_t) {
+	if buf == nil {
+		return
+	}
+	ledger.Lock()
+	delete(ledger.bufs, buf)
+	ledger.Unlock()
+	C.ggml_backend_buffer_free(buf)
+}
+
+// relabel counts a buffer, taken by b, as holding what.
+func (b *Backend) relabel(buf C.ggml_backend_buffer_t, what string) {
+	ledger.Lock()
+	defer ledger.Unlock()
+	if h, ok := ledger.bufs[buf]; ok {
+		ledger.bufs[buf] = held{b, what, h.bytes}
+	}
+}
+
+// noteGalloc counts a graph allocator's buffer, once it has laid a graph
+// out, as holding what.
+func (b *Backend) noteGalloc(g C.ggml_gallocr_t, what string) {
+	ledger.Lock()
+	ledger.gallocs[g] = held{b, what, int64(C.ggml_gallocr_get_buffer_size(g, 0))}
+	ledger.Unlock()
+}
+
+// freeGalloc frees a graph allocator, its buffer and its count.
+func freeGalloc(g C.ggml_gallocr_t) {
+	if g == nil {
+		return
+	}
+	ledger.Lock()
+	delete(ledger.gallocs, g)
+	ledger.Unlock()
+	C.ggml_gallocr_free(g)
+}
+
+// Resident is what a backend's buffers hold, in bytes, by what for (the
+// held* names), and on a GPU the device's memory in use: what is in use
+// past Held is the device's own (the CUDA context, ggml-cuda's pool of
+// temporaries) or another process's.
+type Resident struct {
+	By         map[string]int64
+	Held       int64
+	DeviceUsed int64 // 0 on the CPU
+}
+
+// Resident reads b's counts.
+func (b *Backend) Resident() Resident {
+	r := Resident{By: map[string]int64{}}
+	memMu.Lock()
+	ledger.Lock()
+	for _, h := range ledger.bufs {
+		if h.owner == b {
+			r.By[h.what] += h.bytes
+		}
+	}
+	for _, h := range ledger.gallocs {
+		if h.owner == b {
+			r.By[h.what] += h.bytes
+		}
+	}
+	for _, l := range ownPool.free {
+		for _, o := range l {
+			if h := ledger.bufs[o.buf]; h.owner == b {
+				r.By[heldSurvivors] -= h.bytes
+				r.By[heldSpare] += h.bytes
+			}
+		}
+	}
+	ledger.Unlock()
+	memMu.Unlock()
+	for k, v := range r.By {
+		if v == 0 {
+			delete(r.By, k)
+		}
+		r.Held += v
+	}
+	if !b.cpu {
+		r.DeviceUsed = int64(C.janis_dev_total(b.be)) - b.devFree()
+	}
+	return r
+}
+
+func (r Resident) String() string {
+	var ks []string
+	for k := range r.By {
+		ks = append(ks, k)
+	}
+	sort.Slice(ks, func(i, j int) bool { return r.By[ks[i]] > r.By[ks[j]] })
+	var parts []string
+	for _, k := range ks {
+		parts = append(parts, fmt.Sprintf("%s %.1f", k, float64(r.By[k])/(1<<20)))
+	}
+	s := fmt.Sprintf("held %.1f MiB: %s", float64(r.Held)/(1<<20), strings.Join(parts, ", "))
+	if r.DeviceUsed > 0 {
+		s += fmt.Sprintf("; device used %.1f MiB, %.1f of it outside janis's buffers", float64(r.DeviceUsed)/(1<<20), float64(r.DeviceUsed-r.Held)/(1<<20))
+	}
+	return s
+}
+
+// residentTimer prints what is held two seconds after the last flush, with
+// JANIS_GGML_MEMLOG=1: once after the load, once after a burst of
+// requests, when the device's memory in use is what stays.
+var residentTimer struct {
+	sync.Mutex
+	t *time.Timer
+}
+
+// logResident arms the timer. Called at every flush.
+func (b *Backend) logResident() {
+	if !memLog {
+		return
+	}
+	residentTimer.Lock()
+	defer residentTimer.Unlock()
+	if residentTimer.t != nil {
+		residentTimer.t.Reset(2 * time.Second)
+		return
+	}
+	residentTimer.t = time.AfterFunc(2*time.Second, func() {
+		b.mu.Lock()
+		closed := b.be == nil
+		b.mu.Unlock()
+		if !closed {
+			fmt.Fprintf(os.Stderr, "ggml resident: %s\n", b.Resident())
+		}
+	})
+}
+

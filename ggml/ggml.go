@@ -204,13 +204,6 @@ type Backend struct {
 	// and the causal mask of a shape. Uploaded once, pinned.
 	positions map[[2]int]*tensor
 	masks     map[[3]int]*tensor
-	// arenas are a few fixed buffers that batches are placed into with a
-	// linear allocator and reused once their results are gone: a flush is
-	// not a fresh device allocation of yet another size, which is what
-	// fragmented the L4's heap until a 100 MB request failed with 1.7 GB
-	// nominally free. A batch that does not fit, or finds every arena busy,
-	// gets a buffer of its own as before.
-	arenas []*arena
 	// lagOrder holds, per (heads, kernel), the index that puts a dynamic
 	// convolution's taps in the window's order (ConvTapsDyn).
 	lagOrder map[[2]int]*tensor
@@ -228,26 +221,6 @@ type Backend struct {
 	rec0 *recording
 	// stats are the graphs computed since TakeStats (stats.go).
 	stats Stats
-}
-
-type arena struct {
-	buf  C.ggml_backend_buffer_t
-	size C.size_t
-	busy *batch // the batch living in it, nil when free
-}
-
-// arenaSizes are the arenas made at start: batches are small (on the 30B
-// MoE a median under a megabyte, the largest 18 MB) and live a few flushes
-// each, so many small slots catch nearly all of them, two large ones the
-// prefill's. Placement takes the smallest free arena that fits.
-var arenaSizes = append(append([]C.size_t{}, repeatSize(12, 32<<20)...), 128<<20, 128<<20)
-
-func repeatSize(n int, sz C.size_t) []C.size_t {
-	out := make([]C.size_t, n)
-	for i := range out {
-		out[i] = sz
-	}
-	return out
 }
 
 // A flush records at most this many results before computing: a decode
@@ -317,11 +290,6 @@ func New() *Backend {
 	b.tracked = map[weak.Pointer[tensor]]struct{}{}
 	b.positions = map[[2]int]*tensor{}
 	b.masks = map[[3]int]*tensor{}
-	for _, sz := range arenaSizes {
-		if buf := C.ggml_backend_buft_alloc_buffer(b.buft, sz); buf != nil {
-			b.arenas = append(b.arenas, &arena{buf: buf, size: sz})
-		}
-	}
 	return b
 }
 
@@ -350,10 +318,6 @@ func (b *Backend) Close() {
 		}
 	}
 	b.tracked = map[weak.Pointer[tensor]]struct{}{}
-	for _, a := range b.arenas {
-		C.ggml_backend_buffer_free(a.buf)
-	}
-	b.arenas = nil
 	memMu.Lock()
 	drainOwned(b.buft)
 	memMu.Unlock()
@@ -429,8 +393,7 @@ type quantCall struct{ groupSize, bits int }
 // released when the last of them goes.
 type batch struct {
 	ctx    *C.struct_ggml_context
-	buf    C.ggml_backend_buffer_t // its own buffer, when no arena took it
-	in     *arena                  // the arena it lives in, else nil
+	buf    C.ggml_backend_buffer_t // a cache's or a pool's buffer
 	galloc C.ggml_gallocr_t        // the graph allocator that laid the batch out, owning its buffer
 	refs   int
 	// A cache buffer: base is the f16 tensor holding the whole capacity,
@@ -445,7 +408,7 @@ type batch struct {
 	off int
 }
 
-// memMu guards the refcounts and arena state that finalizers touch from
+// memMu guards the refcounts and the buffer pool that finalizers touch from
 // their own goroutine while the engine records and flushes.
 var memMu sync.Mutex
 
@@ -455,42 +418,91 @@ var memMu sync.Mutex
 // device allocation and a free each (cudaMalloc and cudaFree, which
 // synchronize), 4.6 s of the 27B's 19.9 s over 272 tokens on an H100,
 // 2026-11-22. At most ownPoolMax bytes are kept; past it a buffer is freed.
-// Guarded by memMu.
+// A buffer no survivor took for ownPoolAge graphs is freed too: the sizes
+// a prompt's survivors take (its convolutions' inputs, a cache copied out)
+// come back only with a prompt of the same length, and kept to the cap
+// they were 54% of what 4 conversations of the tiny Inkling held, 46%
+// at 32 (TestGGMLMeasureMemory). Guarded by memMu.
 var ownPool = struct {
-	free  map[ownKey][]C.ggml_backend_buffer_t
+	free  map[ownKey][]ownBuf
 	bytes C.size_t
-}{free: map[ownKey][]C.ggml_backend_buffer_t{}}
+}{free: map[ownKey][]ownBuf{}}
 
 type ownKey struct {
 	buft C.ggml_backend_buffer_type_t
 	size C.size_t
 }
 
+// ownBuf is a kept buffer and the graph count when it was given back.
+type ownBuf struct {
+	buf C.ggml_backend_buffer_t
+	at  int64
+}
+
 const ownPoolMax = 1 << 30
+
+// ownPoolAge is how many graphs (flushes and runs of a recorded step) a
+// kept buffer waits to be taken again before it is freed: a decode step's
+// survivors come back the next step.
+const ownPoolAge = 64
+
+// graphs counts the graphs computed (flushes and runs of a recorded
+// step), the clock of the kept buffers' age.
+var graphs atomic.Int64
 
 // takeOwned is a buffer of size from the pool, else a new one; nil when
 // the device has no room. Called with memMu held.
-func takeOwned(buft C.ggml_backend_buffer_type_t, size C.size_t) C.ggml_backend_buffer_t {
+func (b *Backend) takeOwned(buft C.ggml_backend_buffer_type_t, size C.size_t) C.ggml_backend_buffer_t {
 	k := ownKey{buft, size}
 	if l := ownPool.free[k]; len(l) > 0 {
-		buf := l[len(l)-1]
+		buf := l[len(l)-1].buf
 		ownPool.free[k] = l[:len(l)-1]
 		ownPool.bytes -= size
+		b.relabel(buf, heldSurvivors)
 		return buf
 	}
-	return C.ggml_backend_buft_alloc_buffer(buft, size)
+	buf := C.ggml_backend_buft_alloc_buffer(buft, size)
+	b.noteBuf(buf, heldSurvivors)
+	return buf
 }
 
 // giveOwned puts a freed survivor's buffer back. Called with memMu held.
 func giveOwned(buf C.ggml_backend_buffer_t) {
 	size := C.ggml_backend_buffer_get_size(buf)
 	if ownPool.bytes+size > ownPoolMax {
-		C.ggml_backend_buffer_free(buf)
+		freeBuf(buf)
 		return
 	}
 	k := ownKey{C.ggml_backend_buffer_get_type(buf), size}
-	ownPool.free[k] = append(ownPool.free[k], buf)
+	ownPool.free[k] = append(ownPool.free[k], ownBuf{buf, graphs.Load()})
 	ownPool.bytes += size
+}
+
+// ageOwned counts a graph and, every few, frees the kept buffers that
+// waited ownPoolAge graphs. Takes memMu.
+func ageOwned() {
+	now := graphs.Add(1)
+	if now%(ownPoolAge/4) != 0 {
+		return
+	}
+	memMu.Lock()
+	defer memMu.Unlock()
+	for k, l := range ownPool.free {
+		kept := l[:0]
+		for _, o := range l {
+			if now-o.at > ownPoolAge {
+				freeBuf(o.buf)
+				ownPool.bytes -= k.size
+			} else {
+				kept = append(kept, o)
+			}
+		}
+		if len(kept) == 0 {
+			delete(ownPool.free, k)
+		} else {
+			ownPool.free[k] = kept
+		}
+	}
 }
 
 // drainOwned frees the pooled buffers of buft. Called with memMu held.
@@ -499,8 +511,8 @@ func drainOwned(buft C.ggml_backend_buffer_type_t) {
 		if k.buft != buft {
 			continue
 		}
-		for _, buf := range l {
-			C.ggml_backend_buffer_free(buf)
+		for _, o := range l {
+			freeBuf(o.buf)
 			ownPool.bytes -= k.size
 		}
 		delete(ownPool.free, k)
@@ -513,15 +525,11 @@ func (g *batch) release() {
 	if g.refs > 0 {
 		return
 	}
-	if g.in != nil {
-		g.in.busy = nil
-		g.in = nil
-	}
 	if g.buf != nil {
-		C.ggml_backend_buffer_free(g.buf)
+		freeBuf(g.buf)
 	}
 	if g.galloc != nil {
-		C.ggml_gallocr_free(g.galloc)
+		freeGalloc(g.galloc)
 	}
 	if g.ctx != nil {
 		C.ggml_free(g.ctx)
@@ -591,7 +599,7 @@ func (t *tensor) free() {
 		if t.pooled {
 			giveOwned(t.buf)
 		} else {
-			C.ggml_backend_buffer_free(t.buf)
+			freeBuf(t.buf)
 		}
 		t.buf, t.pooled = nil, false
 	}
@@ -680,6 +688,7 @@ func (b *Backend) newFrom(dt engine.DType, shape []int, raw unsafe.Pointer, size
 		C.ggml_free(ctx)
 		panic(fmt.Sprintf("ggml: no room on the device for a leaf of %v", shape))
 	}
+	b.noteBuf(buf, heldLeaves)
 	logAlloc("leaf", C.ggml_nbytes(t), shape)
 	if size > 0 {
 		C.ggml_backend_tensor_set(t, raw, 0, C.size_t(size))
@@ -705,17 +714,33 @@ func (b *Backend) newWeight(typ C.enum_ggml_type, shape []int, raw []byte, what 
 		C.ggml_free(ctx)
 		panic(fmt.Sprintf("ggml: no room on the device for the %s %v", what, shape))
 	}
+	b.noteBuf(buf, heldWeights)
 	logAlloc(what, C.ggml_nbytes(t), shape)
 	C.ggml_backend_tensor_set(t, unsafe.Pointer(&raw[0]), 0, C.size_t(len(raw)))
 	return &tensor{t: t, ctx: ctx, buf: buf, shape: shape, dt: engine.F16, pin: true}
 }
 
-// dropWords frees a weight's packed words once its repack holds them.
-func (b *Backend) dropWords(tw *tensor) {
-	if !tw.gathered && tw.buf != nil {
-		C.ggml_backend_buffer_free(tw.buf)
-		C.ggml_free(tw.ctx)
-		tw.buf, tw.ctx, tw.t, tw.dropped = nil, nil, nil, true
+// dropPacked frees what a repacked weight was made from once the repack
+// holds it: its packed words and, with them, its scales and zero points
+// (nil for none), which nothing reads after. The repack of a stack of
+// experts kept its scales twice, in the repack and as they were loaded:
+// 1.3 GB of an RTX 5090's memory on Inkling 2 Mini (2026-11-28). A weight
+// whose rows are gathered (the embedding) keeps all of them.
+func (b *Backend) dropPacked(tw *tensor, rest ...*tensor) {
+	if tw.gathered || tw.buf == nil {
+		return
+	}
+	for _, t := range append([]*tensor{tw}, rest...) {
+		if t == nil || t.buf == nil || t.gathered || t.grp != nil {
+			continue
+		}
+		freeBuf(t.buf)
+		C.ggml_free(t.ctx)
+		t.buf, t.ctx, t.t, t.dropped = nil, nil, nil, true
+		if w := t.f32w; w != nil {
+			t.f32w = nil
+			w.free()
+		}
 	}
 }
 
@@ -1013,6 +1038,9 @@ func (b *Backend) flushLocked() {
 		panic(fmt.Sprintf("ggml: no room on the device for a batch of %d results, %d of them held (%.1f MiB without reuse)", len(pending), len(live), float64(total)/(1<<20)))
 	}
 	b.lastBatch.bytes, b.lastBatch.results, b.lastBatch.held = C.ggml_gallocr_get_buffer_size(galloc, 0), len(pending), len(live)
+	b.noteGalloc(galloc, heldBatches)
+	b.logResident()
+	ageOwned()
 	if memLog {
 		logAlloc(fmt.Sprintf("batch of %d results, %d held, %.1f MiB without reuse", len(pending), len(live), float64(total)/(1<<20)), b.lastBatch.bytes, nil)
 	}
@@ -1147,68 +1175,6 @@ func (b *Backend) flushLocked() {
 	if st != C.GGML_STATUS_SUCCESS {
 		panic(fmt.Sprintf("ggml: compute failed (%d)", int(st)))
 	}
-}
-
-// placeInArena lays the context's tensors out in a free arena with a linear
-// allocator (views initialized after their sources), or returns nil when
-// none is free or the batch does not fit.
-func (b *Backend) placeInArena(ctx *C.struct_ggml_context) *arena {
-	var need C.size_t
-	align := C.ggml_backend_buft_get_alignment(b.buft)
-	for t := C.ggml_get_first_tensor(ctx); t != nil; t = C.ggml_get_next_tensor(ctx, t) {
-		if t.data != nil || t.view_src != nil {
-			continue
-		}
-		sz := C.ggml_backend_buft_get_alloc_size(b.buft, t)
-		need += (sz + align - 1) / align * align
-	}
-	var a *arena
-	memMu.Lock()
-	for _, cand := range b.arenas { // the smallest free one that fits
-		if cand.busy == nil && need <= cand.size && (a == nil || cand.size < a.size) {
-			a = cand
-		}
-	}
-	if a != nil {
-		a.busy = &batch{} // claimed until the flush sets its batch
-	}
-	memMu.Unlock()
-	if a == nil {
-		return nil
-	}
-	tal := C.ggml_tallocr_new(a.buf)
-	var placed []*C.struct_ggml_tensor
-	for t := C.ggml_get_first_tensor(ctx); t != nil; t = C.ggml_get_next_tensor(ctx, t) {
-		if t.data != nil {
-			// A view of a tensor that already had data was given its address
-			// at creation but no buffer; ggml's own allocator still runs
-			// view_init on it, and CUDA reads a source's buffer.
-			if t.view_src != nil && t.buffer == nil {
-				C.ggml_backend_view_init(t)
-			}
-			continue
-		}
-		var st C.enum_ggml_status
-		if t.view_src != nil {
-			st = C.ggml_backend_view_init(t)
-		} else {
-			st = C.ggml_tallocr_alloc(&tal, t)
-		}
-		if st != C.GGML_STATUS_SUCCESS {
-			if check || trace {
-				fmt.Fprintf(os.Stderr, "ggml: arena placement failed (%d) for a tensor of %d bytes (view %v) after %d placed, need %d of %d\n", int(st), int(C.ggml_nbytes(t)), t.view_src != nil, len(placed), int(need), int(a.size))
-			}
-			for _, p := range placed { // undo, and let the batch take a buffer of its own
-				p.data, p.buffer = nil, nil
-			}
-			memMu.Lock()
-			a.busy = nil
-			memMu.Unlock()
-			return nil
-		}
-		placed = append(placed, t)
-	}
-	return a
 }
 
 // allocGraph lays out g's tensors in galloc's buffer; false when the
@@ -1394,8 +1360,9 @@ func (b *Backend) ownLocked(x *tensor) {
 	t := C.janis_new(ctx, x.t._type, n[0], n[1], n[2], n[3])
 	size := C.ggml_backend_buft_get_alloc_size(b.buft, t)
 	memMu.Lock()
-	buf := takeOwned(b.buft, size)
+	buf := b.takeOwned(b.buft, size)
 	memMu.Unlock()
+	logAlloc("survivor", size, x.shape)
 	if buf == nil {
 		C.ggml_free(ctx)
 		return // no room for the copy: it stays in its batch
@@ -1863,6 +1830,7 @@ func (b *Backend) newCacheBuffer(shape []int, axis int, vt bool, off int) *batch
 	// Zeros past the cache: a prompt chunk reads up to kvPad of them,
 	// masked, and a masked garbage NaN would still poison the sum.
 	C.ggml_backend_buffer_clear(buf, 0)
+	b.noteBuf(buf, heldCaches)
 	logAlloc("cache "+typeName(typ), C.ggml_nbytes(base), capShape)
 	return &batch{ctx: ctx, buf: buf, base: base, cap: capShape[axis], vt: vt, off: off}
 }
@@ -1882,6 +1850,7 @@ func (b *Backend) poolBuffer(shape []int, vt bool, typ C.enum_ggml_type) *tensor
 		panic("ggml: no room on the device for a key and value pool")
 	}
 	C.ggml_backend_buffer_clear(buf, 0)
+	b.noteBuf(buf, heldPools)
 	logAlloc("pool "+typeName(typ), C.ggml_nbytes(base), shape)
 	grp := &batch{ctx: ctx, buf: buf, base: base, cap: shape[2], vt: vt}
 	out := &tensor{shape: append([]int(nil), shape...), dt: engine.F16, grp: grp, cacheLen: shape[2], pin: true}
@@ -2723,15 +2692,12 @@ func (b *Backend) q8_0(tw, ts, tb *tensor, groupSize, bits int) *tensor {
 	n := ne(shape)
 	t := C.janis_new(ctx, C.GGML_TYPE_Q8_0, n[0], n[1], n[2], n[3])
 	buf := C.ggml_backend_alloc_ctx_tensors(ctx, b.be)
+	b.noteBuf(buf, heldWeights)
 	logAlloc("Q8_0 weight", C.ggml_nbytes(t), shape)
 	C.ggml_backend_tensor_set(t, unsafe.Pointer(&raw[0]), 0, C.size_t(len(raw)))
 	q := &tensor{t: t, ctx: ctx, buf: buf, shape: shape, dt: engine.F16, pin: true}
 	tw.q4 = q
-	if !tw.gathered && tw.buf != nil {
-		C.ggml_backend_buffer_free(tw.buf)
-		C.ggml_free(tw.ctx)
-		tw.buf, tw.ctx, tw.t, tw.dropped = nil, nil, nil, true
-	}
+	b.dropPacked(tw, ts, tb)
 	return q
 }
 
@@ -2827,15 +2793,13 @@ func (b *Backend) q4_1(tw, ts, tb *tensor, groupSize, bits int) *tensor {
 	n := ne(shape)
 	t := C.janis_new(ctx, C.GGML_TYPE_Q4_1, n[0], n[1], n[2], n[3])
 	buf := C.ggml_backend_alloc_ctx_tensors(ctx, b.be)
+	b.noteBuf(buf, heldWeights)
 	logAlloc("Q4_1 weight", C.ggml_nbytes(t), shape)
 	C.ggml_backend_tensor_set(t, unsafe.Pointer(&raw[0]), 0, C.size_t(len(raw)))
 	q := &tensor{t: t, ctx: ctx, buf: buf, shape: shape, dt: engine.F16, pin: true}
 	tw.q4 = q
-	if !tw.gathered && tw.buf != nil && !check {
-		// The words are not needed again: one copy of the weight, not two.
-		C.ggml_backend_buffer_free(tw.buf)
-		C.ggml_free(tw.ctx)
-		tw.buf, tw.ctx, tw.t, tw.dropped = nil, nil, nil, true
+	if !check {
+		b.dropPacked(tw, ts, tb) // one copy of the weight, not two
 	}
 	return q
 }
@@ -2899,15 +2863,12 @@ func (b *Backend) q4K(tw, ts, tb *tensor, groupSize, bits int) *tensor {
 		C.ggml_free(ctx)
 		return nil
 	}
+	b.noteBuf(buf, heldWeights)
 	logAlloc("Q4_K weight", C.ggml_nbytes(t), shape)
 	C.ggml_backend_tensor_set(t, unsafe.Pointer(&raw[0]), 0, C.size_t(len(raw)))
 	q := &tensor{t: t, ctx: ctx, buf: buf, shape: shape, dt: engine.F16, pin: true}
 	tw.q4 = q
-	if !tw.gathered && tw.buf != nil {
-		C.ggml_backend_buffer_free(tw.buf)
-		C.ggml_free(tw.ctx)
-		tw.buf, tw.ctx, tw.t, tw.dropped = nil, nil, nil, true
-	}
+	b.dropPacked(tw, ts, tb)
 	return q
 }
 
@@ -3091,15 +3052,12 @@ func (b *Backend) affine8(tw, ts, tb *tensor, groupSize int) *tensor {
 		C.ggml_free(ctx)
 		panic(fmt.Sprintf("ggml: no room on the device for an 8-bit weight of %v", shape))
 	}
+	b.noteBuf(buf, heldWeights)
 	logAlloc("Q8_0 weight (affine8)", C.ggml_nbytes(t), shape)
 	C.ggml_backend_tensor_set(t, unsafe.Pointer(&raw[0]), 0, C.size_t(len(raw)))
 	q := &tensor{t: t, ctx: ctx, buf: buf, shape: shape, dt: engine.F16, pin: true, offCols: extra}
 	tw.q4 = q
-	if !tw.gathered && tw.buf != nil {
-		C.ggml_backend_buffer_free(tw.buf)
-		C.ggml_free(tw.ctx)
-		tw.buf, tw.ctx, tw.t, tw.dropped = nil, nil, nil, true
-	}
+	b.dropPacked(tw, ts, tb)
 	return q
 }
 
@@ -3187,13 +3145,10 @@ func (b *Backend) deviceF16(tw, ts, tb *tensor, groupSize, bits int) *tensor {
 	shape := append([]int(nil), tw.shape...)
 	shape[len(shape)-1] = in
 	q := b.newFrom(engine.F16, shape, unsafe.Pointer(&raw[0]), len(raw))
+	b.relabel(q.buf, heldWeights)
 	q.pin = true
 	tw.q4 = q
-	if !tw.gathered && tw.buf != nil {
-		C.ggml_backend_buffer_free(tw.buf)
-		C.ggml_free(tw.ctx)
-		tw.buf, tw.ctx, tw.t, tw.dropped = nil, nil, nil, true
-	}
+	b.dropPacked(tw, ts, tb)
 	return q
 }
 
