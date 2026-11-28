@@ -65,6 +65,10 @@ OpenRouter's cheapest Inkling host, Darkbloom (nvfp4), lists $0.02625/M in and $
 | 9 | One stream reaches 18–25% of its ceiling | 82 against 431 (RTX 5090), 45.7 against 184 (RTX A6000) | open |
 | 10 | `JANIS_GGML_REL_F32=1` with a replayed pooled step drifts from the step alone | 2.8% of the largest logit over 6 steps (M4 CPU test) | #83 comment |
 | 11 | A model sampled with another model's settings loops | Inkling at temperature 0.2 repeated itself to the 65,536 cap: 31 min of box time a call | `serve/sampling.go` |
+| 12 | Inkling's 4 layers of 8-bit float experts are f16 on ggml, twice their bytes | `mxfp8 experts` 7,776 MiB against 3,888 in the file (RTX 5090 alloc log); ggml has no 8-bit float type, f16 holds every value exactly; Q8_0 takes 4,131 MiB and is off by 0.54–0.59% of the weights' norm on 4 real experts | `JANIS_GGML_MXFP8=q8_0`, opt-in until measured on a GPU |
+| 13 | A repacked stack of experts kept its scales beside the repack | 1,336 MiB of the 5090's idle memory (20 × 60.75 + 4 × 30.4 MiB of U8 scales) | scales and zero points freed with the words |
+| 14 | 640 MiB of arenas were made at start and never used | no flush has placed a batch in one since a4fa082 | arenas removed |
+| 15 | Freed survivor buffers were kept up to 1 GiB, in sizes that never came back | 46–54% of what 4 to 32 conversations of the tiny model held (`TestGGMLMeasureMemory`) | freed after 64 graphs not taken |
 
 ## Against OpenRouter (ceilings, 16k context)
 
@@ -84,7 +88,8 @@ Break-even share = ceiling $/M ÷ the host's $/M: 57% on 2× RTX 5090 with Q8_0 
 | # | Work | Target |
 |---|---|---|
 | 1 | Memory a stream to the formula: trim sliding layers while pooled, size pools by length | 0.75 → ~0.22 GB a stream; 8 → ~25 streams on 32 GB |
-| 2 | janis's idle memory beyond the weights | find the ~9 GB (`JANIS_GGML_MEMLOG=1`) |
+| 2 | janis's idle memory beyond the weights | measured on a GPU after findings 13–15: the `ggml resident` line of `JANIS_GGML_MEMLOG=1` says what each buffer holds and how much of the device's use is outside them (CUDA context, ggml-cuda's pool) |
+| 2a | `JANIS_GGML_MXFP8=q8_0` on a GPU: speed, and a quality check against f16 experts | 3,645 MiB less idle on Inkling 2 Mini; on by default once measured |
 | 3 | The share at many streams | ≥ 57% for the 2-GPU setup |
 | 4 | Inkling's values Q8_0 (RelAttend on untransposed values) | the cache a token −47% |
 | 5 | Experts split across GPUs | bandwidth and memory add up |

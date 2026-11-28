@@ -739,6 +739,7 @@ func (b *Backend) EndStep(ids, logits engine.Tensor, next []engine.Tensor) (engi
 		C.ggml_free(ctx)
 		panic("ggml: no room on the device for a recorded decode step")
 	}
+	b.noteGalloc(galloc, heldSteps)
 	s := &step{b: b, rs: rs, ctx: ctx, g: g, galloc: galloc, ids: as(ids), logits: tl, vocab: numel(tl.shape)}
 	s.ids.pin = true
 	for _, l := range rs.leaves {
@@ -761,6 +762,7 @@ func (s *step) computeInto(out []float32) []float32 {
 	}
 	t1 := time.Now()
 	s.b.stats.addGraph(int(C.ggml_graph_n_nodes(s.g)), 0, 0, int64(C.ggml_gallocr_get_buffer_size(s.galloc, 0)), 0, t1.Sub(t0))
+	ageOwned()
 	C.ggml_backend_tensor_get(s.logits.t, unsafe.Pointer(&out[0]), 0, C.size_t(4*s.vocab))
 	if timing {
 		// JANIS_GGML_TIMING: a replayed step's graph call and its read of
@@ -860,7 +862,7 @@ func (s *step) Run(tok int32, offset int) []float32 {
 }
 
 func (s *step) Close() {
-	C.ggml_gallocr_free(s.galloc)
+	freeGalloc(s.galloc)
 	C.ggml_free(s.ctx)
 	s.ids.pin = false
 	for _, l := range s.rs.leaves {
