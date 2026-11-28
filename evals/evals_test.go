@@ -93,12 +93,12 @@ func fakeServer(t *testing.T, edits []string) (*httptest.Server, *sync.Map) {
 		}
 		var n int
 		fmt.Sscanf(q, "q%d", &n)
-		content, finish := fmt.Sprintf(`thinking... \boxed{%d}`, n), "stop"
+		msg, finish := map[string]any{"content": fmt.Sprintf(`\boxed{%d}`, n), "reasoning_content": "thinking..."}, "stop"
 		if n%2 == 1 {
-			content, finish = "thinking and thinking", "length"
+			msg, finish = map[string]any{"content": "", "reasoning_content": "thinking and thinking"}, "length"
 		}
 		json.NewEncoder(w).Encode(map[string]any{
-			"choices": []map[string]any{{"message": map[string]any{"content": content}, "finish_reason": finish}},
+			"choices": []map[string]any{{"message": msg, "finish_reason": finish}},
 			"usage":   map[string]any{"completion_tokens": 100 + n},
 		})
 	})
@@ -129,6 +129,15 @@ func TestRunScoresEachProblemOnItsSeed(t *testing.T) {
 		}
 		if got, _ := seeds.Load(fmt.Sprintf("q%d", i)); got != 5000+i {
 			t.Fatalf("problem %d sent seed %v", i, got)
+		}
+		// The answer's tail when there is an answer, the thinking's when
+		// the reply ran out of tokens before one.
+		want := fmt.Sprintf(`\boxed{%d}`, i)
+		if i%2 == 1 {
+			want = "thinking and thinking"
+		}
+		if r.Tail != want {
+			t.Fatalf("problem %d tail %q, want %q", i, r.Tail, want)
 		}
 	}
 	if s.Summary() != "correct 3/6  at cap 3/6  mean tokens 102" {
@@ -240,6 +249,42 @@ func TestCompareRefusesUnpairedScores(t *testing.T) {
 		change(&e)
 		if _, err := Compare(base, e); err == nil || !strings.Contains(err.Error(), name) {
 			t.Errorf("%s: %v", name, err)
+		}
+	}
+}
+
+func TestFailures(t *testing.T) {
+	s := Score{}
+	for i := 0; i < 12; i++ {
+		r := Result{Problem: i, Want: "7", Tokens: 100, Tail: fmt.Sprintf("tail of %d", i)}
+		switch {
+		case i < 2:
+			r.Correct, r.Got = true, "7"
+		case i < 10:
+			r.AtCap, r.Tokens = true, 2048
+		default:
+			r.Got = "8"
+		}
+		s.Results = append(s.Results, r)
+	}
+	got := Failures(s, 4, 4)
+	for _, want := range []string{
+		"wrong 10/12: at cap 8, finished wrong 2\n",
+		"## at cap, 4 of 8\n",
+		// 8 capped, 4 shown: every other one from the first.
+		"problem 2  want 7  got \"\"  tokens 2048\nof 2\n",
+		"problem 4 ", "problem 6 ", "problem 8 ",
+		"## finished wrong, 2 of 2\n",
+		"problem 10  want 7  got \"8\"  tokens 100\nf 10\n",
+		"problem 11 ",
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("no %q in\n%s", want, got)
+		}
+	}
+	for _, not := range []string{"problem 0 ", "problem 3 ", "problem 9 "} {
+		if strings.Contains(got, not) {
+			t.Errorf("%q shown in\n%s", not, got)
 		}
 	}
 }

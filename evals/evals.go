@@ -98,7 +98,7 @@ type Result struct {
 	Tokens  int    `json:"tokens"`
 	Want    string `json:"want"`
 	Got     string `json:"got"`  // the last \boxed{} of the reply, empty when none
-	Tail    string `json:"tail"` // the reply's last characters
+	Tail    string `json:"tail"` // the reply's last characters; the thinking's when the reply has none
 }
 
 // Score is one measurement: what was asked, of which model with which
@@ -217,7 +217,8 @@ func ask(ctx context.Context, c Config, i int, p Problem) (Result, error) {
 	var reply struct {
 		Choices []struct {
 			Message struct {
-				Content string `json:"content"`
+				Content   string `json:"content"`
+				Reasoning string `json:"reasoning_content"`
 			} `json:"message"`
 			FinishReason string `json:"finish_reason"`
 		} `json:"choices"`
@@ -242,6 +243,11 @@ func ask(ctx context.Context, c Config, i int, p Problem) (Result, error) {
 		Got:     got,
 		Correct: got != "" && Same(got, p.Answer),
 		Tail:    tail(text, tailChars),
+	}
+	// A reply that ran out of tokens while thinking has no content: its
+	// tail is the thinking's, where it ran out.
+	if text == "" {
+		r.Tail = tail(reply.Choices[0].Message.Reasoning, tailChars)
 	}
 	return r, nil
 }
@@ -422,4 +428,50 @@ func signTest(g, k int) float64 {
 // Pass is the rule: the edit gained more problems than it lost, at p < alpha.
 func (p Paired) Pass(alpha float64) bool {
 	return p.Gained > p.Lost && p.P < alpha
+}
+
+// Failures is what the wrong answers of a score show, for a reader: how many
+// ran out of tokens and how many finished with a wrong answer, then up to
+// each of either kind, spread evenly over the problems, every one with the
+// last chars of its tail.
+func Failures(s Score, each, chars int) string {
+	var capped, finished []Result
+	for _, r := range s.Results {
+		switch {
+		case r.Correct:
+		case r.AtCap:
+			capped = append(capped, r)
+		default:
+			finished = append(finished, r)
+		}
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "wrong %d/%d: at cap %d, finished wrong %d\n", len(capped)+len(finished), len(s.Results), len(capped), len(finished))
+	for _, kind := range []struct {
+		name string
+		rs   []Result
+	}{{"at cap", capped}, {"finished wrong", finished}} {
+		picked := spread(kind.rs, each)
+		fmt.Fprintf(&b, "\n## %s, %d of %d\n", kind.name, len(picked), len(kind.rs))
+		for _, r := range picked {
+			fmt.Fprintf(&b, "\nproblem %d  want %s  got %q  tokens %d\n%s\n", r.Problem, r.Want, r.Got, r.Tokens, tail(r.Tail, chars))
+		}
+	}
+	return b.String()
+}
+
+// spread is n of rs, evenly apart, the first included; all of them when
+// there are no more than n.
+func spread(rs []Result, n int) []Result {
+	if n <= 0 {
+		return nil
+	}
+	if len(rs) <= n {
+		return rs
+	}
+	out := make([]Result, n)
+	for k := range out {
+		out[k] = rs[k*len(rs)/n]
+	}
+	return out
 }
