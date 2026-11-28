@@ -293,6 +293,7 @@ func New() *Backend {
 			C.free(unsafe.Pointer(p))
 		}
 		b.be = C.ggml_backend_init_by_type(C.GGML_BACKEND_DEVICE_TYPE_GPU, nil)
+		b.flash = b.be != nil && flashOnGPU()
 	}
 	if b.be == nil {
 		b.be = C.ggml_backend_cpu_init()
@@ -1929,6 +1930,13 @@ func (b *Backend) AppendValues(cache, x engine.Tensor) engine.Tensor {
 	}
 	return b.appendCache(ta, tb, 2, true)
 }
+
+// flashOnGPU is whether a GPU backend uses flash attention: JANIS_GGML_FLASH=1
+// turns it on, off otherwise until measured on a GPU. With it the value
+// cache is kept as the keys are, tokens outermost, so JANIS_KV=q8_0 makes
+// the values Q8_0 too: the cache a token is about half of f16's, where the
+// transposed value cache keeps the values f16.
+func flashOnGPU() bool { return os.Getenv("JANIS_GGML_FLASH") == "1" }
 
 // flashOnCPU is whether the CPU backend uses flash attention:
 // JANIS_GGML_FLASH=1 or 0, else on x86 (prefill 14.9 → 19.1 tok/s on four
