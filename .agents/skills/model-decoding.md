@@ -67,4 +67,25 @@ A check that the tests catch a broken batch: read one conversation's cache for a
 | Ceiling | `hyperscalr speed M --batch N --context C`, C = prompt + half the output |
 | Report | card, `JANIS_PARALLEL`, measured, ceiling, share, GPU memory used |
 
-The RTX 5090 sweep of 2026-11-28 is the example: on main, Inkling at `JANIS_PARALLEL` 1, 4, 8 and 16 made 78–79 tok/s every time, time to first token grew by ~13 s per request, so the requests were queued: 19% of the one-stream ceiling, 8% of the 16-stream one.
+## Measured: why rows are pooled and the step recorded
+
+Inkling 2 Mini 4-bit, one RTX 5090 ($0.62/h), ~1,400 prompt tokens and 1,024 out a request, Darkbloom's $0.105/M out to beat:
+
+| Build | Streams | Box tok/s | Ceiling | Share | $/M out | GPU memory, MiB |
+|---|---|---|---|---|---|---|
+| one conversation at a time (main before #75) | any | 79 | 431 | 18% | 2.18 | 24,990 |
+| per-conversation nodes, unrecorded (#75) | 4 | 42 | 654 | 6% | 4.10 | 26,804 |
+| per-conversation nodes, unrecorded (#75) | 8 | 48 | 777 | 6% | 3.59 | 29,168 |
+| pooled rows, recorded (#83) | 4 | 161 | 654 | 25% | 1.07 | 27,572 |
+| pooled rows, recorded (#83) | 8 | 196 | 777 | 25% | 0.88 | 30,718 |
+| pooled rows + Q8_0 keys | 8 | 162 | 777 | 21% | 1.06 | 29,170 |
+| pooled rows + Q8_0 keys | 12 | 150 | 870 | 17% | 1.15 | 31,544 |
+
+| Finding | Rule |
+|---|---|
+| #75's step built the attention and convolutions once per conversation and was never recorded: GPU 26% busy, a 4-stream step ~92 ms, slower than one stream | 3, 3a |
+| Pooled and recorded, a step's nodes stay ~2,990 at any B (6,409 at 4 and 36,886 at 32 before), host time a replayed step 0.07–0.54 ms | 3, 3a |
+| 716 MiB (0.75 GB) a stream, (30,718 − 24,990) ÷ 8, against the formula's 0.22 GB: 12 streams did not fit (cudaMalloc of 2–4.5 MiB cache buffers failed) | 11 |
+| Q8_0 keys: more streams fit, each step slower | 12 |
+
+The RTX 5090 sweep of 2026-11-28 is the example of a queued run: on main, Inkling at `JANIS_PARALLEL` 1, 4, 8 and 16 made 78–79 tok/s every time, time to first token grew by ~13 s per request, so the requests were queued: 19% of the one-stream ceiling, 8% of the 16-stream one.
