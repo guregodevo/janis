@@ -21,6 +21,7 @@ var parallel = envInt("JANIS_PARALLEL", 1)
 // The batch's stacks and its recorded step then stay while replies come
 // and go, where otherwise each change takes every row back, stacks them
 // again and records the step again. Off, the batch is the replies, as before.
+// Qwen3.5 only (fixedRowsOn).
 var fixedRows = os.Getenv("JANIS_FIXED_ROWS") == "1"
 
 // ErrNoSlot is BeginChat's answer when every slot holds a reply.
@@ -39,14 +40,31 @@ type chatGen struct {
 func (c *chatGen) Done() bool { return c.g.Done() }
 
 // Slots is how many replies StepChats decodes together: JANIS_PARALLEL on a
-// Qwen3.5 text model, whose ForwardBatch reads the weights once for every
-// reply; 1 on any other model, and with JANIS_PARALLEL unset.
+// Qwen3.5 text model or on Inkling 2, whose batch decoders read the weights
+// once for every reply; 1 on any other model, and with JANIS_PARALLEL unset.
 func (e *Engine) Slots() int {
-	if e.q35 == nil || e.vision != nil || e.ink != nil || parallel < 2 {
+	if parallel < 2 || (e.q35 == nil && e.ink2 == nil) {
 		return 1
 	}
 	return parallel
 }
+
+// slotDecoder is the model's batch decoder (qwen35.BatchDecoder,
+// inkling2.BatchDecoder): one decode step of every reply in one forward.
+type slotDecoder interface {
+	qwen.BatchStepper
+	// Settle ends the batch's recorded step, the caches set at their
+	// lengths; Drop ends it for caches about to be dropped.
+	Settle()
+	Drop()
+	// Ran is how the last Step ran: "replay", "record" or "plain".
+	Ran() string
+}
+
+// fixedRowsOn is whether the slots decode as fixed rows (JANIS_FIXED_ROWS):
+// on a Qwen3.5 model only. Inkling 2's batch decoder holds no row, and
+// decodes as with JANIS_FIXED_ROWS unset.
+func (e *Engine) fixedRowsOn() bool { return fixedRows && e.q35 != nil }
 
 // padForSlots turns padded cache reads on when replies decode together
 // (JANIS_GGML_PADDECODE=1 for the process): a batched step, plain or
@@ -71,17 +89,38 @@ func (e *Engine) slotSessions() {
 	e.slots = make([]*qwen.Session, n)
 	e.slotBusy = make([]bool, n)
 	e.slotUsed = make([]int, n)
+	newSession := e.newSlotSession()
 	e.slots[0] = e.session
-	for i := 1; i < n; i++ {
-		e.slots[i] = e.q35.NewSession()
+	if e.ink2 != nil && (e.vision != nil || e.session.Speculator != nil) {
+		// Inkling 2's main session is no slot when it reads pictures, which
+		// a batch does not (a request with one is served alone, on the main
+		// session, between the batch's steps), or when it speculates with
+		// the draft head, whose cache a batched step does not feed.
+		e.slots[0] = newSession()
 	}
-	e.slotDecoder = e.q35.NewBatchDecoder()
-	if fixedRows && os.Getenv("JANIS_POOL_SPARE") == "" {
+	for i := 1; i < n; i++ {
+		e.slots[i] = newSession()
+	}
+	if e.ink2 != nil {
+		e.slotDecoder = e.ink2.NewBatchDecoder()
+	} else {
+		e.slotDecoder = e.q35.NewBatchDecoder()
+	}
+	if e.fixedRowsOn() && os.Getenv("JANIS_POOL_SPARE") == "" {
 		// A pool with room for a few more turns: a reply that joins a
 		// pool with no room for it stacks every row again.
 		os.Setenv("JANIS_POOL_SPARE", "2048")
 	}
 	e.slotStats = newBatchStats()
+}
+
+// newSlotSession is how a slot's session is made: Inkling 2's without the
+// draft head, whose cache a batched step does not feed.
+func (e *Engine) newSlotSession() func() *qwen.Session {
+	if e.ink2 != nil {
+		return e.ink2.NewBatchSession
+	}
+	return e.q35.NewSession
 }
 
 // settleSlots ends the batch's recorded step and takes back the rows the
@@ -153,7 +192,7 @@ func (e *Engine) BeginChat(msgs []Message, opts Options, onDelta func(string)) (
 		return nil, ErrNoSlot
 	}
 	t := time.Now()
-	if fixedRows {
+	if e.fixedRowsOn() {
 		qwen.Reclaim(e.bk, e.slots, slot) // the prefill uses the slot alone
 		e.slotStats.add("reclaim", time.Since(t))
 	} else {
@@ -165,13 +204,13 @@ func (e *Engine) BeginChat(msgs []Message, opts Options, onDelta func(string)) (
 	}
 	t = time.Now()
 	var g *qwen.Gen
-	if fixedRows {
+	if e.fixedRowsOn() {
 		g = e.slots[slot].BeginLate(e.bk, ids, maxTok, p) // the last token in the next step
 	} else {
 		g = e.slots[slot].Begin(e.bk, ids, maxTok, p)
 	}
 	e.slotStats.add("prefill", time.Since(t))
-	if fixedRows {
+	if e.fixedRowsOn() {
 		t = time.Now()
 		if !qwen.Relend(e.bk, e.slots, slot) {
 			e.restackSlots()
@@ -202,7 +241,7 @@ func (e *Engine) StepChats(rs []Reply) {
 	}
 	mlxComputeMu.Lock()
 	defer mlxComputeMu.Unlock()
-	if fixedRows {
+	if e.fixedRowsOn() {
 		t0 := time.Now()
 		if !slices.Equal(set, e.slotStep) && e.slotStats != nil {
 			e.slotStats.changes++
@@ -217,8 +256,8 @@ func (e *Engine) StepChats(rs []Reply) {
 			byslot[set[i]] = g
 		}
 		t := time.Now()
-		qwen.StepRows(e.bk, e.slotDecoder, e.slots, byslot)
-		e.slotStats.step(e.slotDecoder.Last, len(gens), time.Since(t))
+		qwen.StepRows(e.bk, e.slotDecoder.(qwen.RowStepper), e.slots, byslot)
+		e.slotStats.step(e.slotDecoder.Ran(), len(gens), time.Since(t))
 		e.slotStats.flush()
 		return
 	}
@@ -235,7 +274,7 @@ func (e *Engine) StepChats(rs []Reply) {
 	}
 	t := time.Now()
 	qwen.StepBatch(e.bk, e.slotDecoder, gens)
-	e.slotStats.step(e.slotDecoder.Last, len(gens), time.Since(t))
+	e.slotStats.step(e.slotDecoder.Ran(), len(gens), time.Since(t))
 	e.slotStats.flush()
 }
 
@@ -272,7 +311,7 @@ func (e *Engine) FinishChat(r Reply) string {
 	out := func() []int32 {
 		mlxComputeMu.Lock()
 		defer mlxComputeMu.Unlock()
-		if !fixedRows {
+		if !e.fixedRowsOn() {
 			t := time.Now()
 			e.settleSlots() // the batch loses a row
 			e.slotStats.add("settle", time.Since(t))

@@ -171,12 +171,30 @@ func LoadModel(b engine.Backend, st *safetensors.File, cfg Config) (*Model, erro
 // VisitCache per layer visit, in the order of the visits. trace, when set,
 // sees the output of every visit.
 func (m *Model) hidden(ids engine.Tensor, L, pos int, caches []qwen.LayerCache, trace func(visit int, h engine.Tensor)) engine.Tensor {
+	return m.hiddenRows(ids, L, []int{pos}, [][]qwen.LayerCache{caches}, trace)
+}
+
+// hiddenRows is hidden for a forward of several conversations: with one,
+// its L tokens at pos[0]..; with B, ids holds one token of each,
+// conversation j at position pos[j] on caches[j], and the state returned
+// is [1, B, hidden], conversation j's at j. Every token-wise part of the
+// model (the embedding, the norms, the projections, the depth attentions,
+// the gates, the experts) reads the B tokens at once; the attention and
+// the short convolutions read each conversation's own caches. A forward
+// of several conversations reads no images and feeds no draft head.
+func (m *Model) hiddenRows(ids engine.Tensor, L int, pos []int, caches [][]qwen.LayerCache, trace func(visit int, h engine.Tensor)) engine.Tensor {
 	c, cfg := m.c, m.Cfg
 	c.stacks = nil
 	defer func() { c.stacks = nil }()
-	masks := &maskMaker{c: c, cfg: cfg}
+	rows := len(caches)
+	masks := make([]*maskMaker, rows)
+	for j := range masks {
+		masks[j] = &maskMaker{c: c, cfg: cfg}
+	}
 	h := m.EmbedNorm.Forward(c, c.Reshape(m.Embed.Forward(c, ids), 1, L, cfg.Hidden))
-	h = m.splice(h, pos, L)
+	if rows == 1 {
+		h = m.splice(h, pos[0], L)
+	}
 	if trace != nil {
 		trace(-1, h)
 	}
@@ -185,8 +203,8 @@ func (m *Model) hidden(ids engine.Tensor, L, pos int, caches []qwen.LayerCache, 
 	// final one.
 	var dc *DraftCache
 	var taps []engine.Tensor
-	if m.draft != nil && len(caches) == cfg.Visits()+1 {
-		dc, _ = caches[cfg.Visits()].(*DraftCache)
+	if m.draft != nil && rows == 1 && len(caches[0]) == cfg.Visits()+1 {
+		dc, _ = caches[0][cfg.Visits()].(*DraftCache)
 	}
 	tap := func(visit int, h engine.Tensor) {
 		if dc == nil {
@@ -208,7 +226,11 @@ func (m *Model) hidden(ids engine.Tensor, L, pos int, caches []qwen.LayerCache, 
 				messages = c.depthAttention(bank, last, m.MessageQueryT[i-from])
 			}
 			tap(visit, h)
-			h, blocks = m.Layers[i].Forward(c, h, blocks, caches[visit].(*VisitCache), pos, messages, masks)
+			vcs := make([]*VisitCache, rows)
+			for j := range vcs {
+				vcs[j] = caches[j][visit].(*VisitCache)
+			}
+			h, blocks = m.Layers[i].forwardRows(c, h, blocks, vcs, pos, messages, masks)
 			if trace != nil {
 				trace(visit, h)
 			}
@@ -280,7 +302,16 @@ func (m *Model) newCaches() []qwen.LayerCache {
 
 // NewSession returns a session on the shared generate loop, with one cache
 // per layer visit.
-func (m *Model) NewSession() *qwen.Session {
+func (m *Model) NewSession() *qwen.Session { return m.newSession(m.draft != nil) }
+
+// NewBatchSession is NewSession without the draft head, for a session that
+// decodes in a batch (BatchDecoder): a step of several conversations reads
+// one token of each and feeds no draft cache.
+func (m *Model) NewBatchSession() *qwen.Session { return m.newSession(false) }
+
+// newSession is a session on the shared generate loop, speculative with
+// draft.
+func (m *Model) newSession(draft bool) *qwen.Session {
 	// With the experts on disk a chunk of prompt reads the union of its
 	// tokens' experts for every visit; one token at a time reads 8.
 	chunk := 0
@@ -299,7 +330,7 @@ func (m *Model) NewSession() *qwen.Session {
 			return rel.PrefillFit(m.chunkBytes(), m.chunkContextBytes(), m.cachedBytes(), tokens)
 		}
 	}
-	if m.draft != nil {
+	if draft {
 		visits := m.Cfg.Visits()
 		s.NLayers = visits + 1
 		s.NewCache = func(i int) qwen.LayerCache {

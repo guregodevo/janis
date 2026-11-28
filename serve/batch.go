@@ -10,7 +10,8 @@ import (
 )
 
 // Batcher is a Generator that decodes several replies together
-// (llm.Engine with JANIS_PARALLEL above 1 on a Qwen3.5 text model).
+// (llm.Engine with JANIS_PARALLEL above 1 on a Qwen3.5 text model or on
+// Inkling 2).
 type Batcher interface {
 	Slots() int
 	BeginChat(msgs []llm.Message, opts llm.Options, onDelta func(string)) (llm.Reply, error)
