@@ -161,8 +161,13 @@ func (b *Backend) RelAttendPool(q, kp, vp, rel, relProj, sinks, idx, hidden engi
 }
 
 // RelPoolRow is row j's slots from..to-1 of a pool as a key and a value
-// cache of their own (engine.RelRows), in buffers with room as
-// appendCache makes them, whose first token is at position first.
+// cache of their own (engine.RelRows), whose first token is at position
+// first. A slot past the pool's room is in it at its place mod room (a
+// ring). The buffers have no room past the tokens: a row is taken back
+// to be pooled again, or by a conversation that has ended; the 50% that
+// appendCache gives a growing cache was a third of every ended
+// conversation's caches (cache f16 [1 8 3264 128] for 2,176 tokens on an
+// RTX 5090, 2026-11-28). The first append moves it to a buffer with room.
 func (b *Backend) RelPoolRow(kp, vp engine.Tensor, j, from, to, first int) (engine.Tensor, engine.Tensor) {
 	n := to - from
 	if n <= 0 {
@@ -172,25 +177,43 @@ func (b *Backend) RelPoolRow(kp, vp engine.Tensor, j, from, to, first int) (engi
 }
 
 func (b *Backend) poolRowCache(p *tensor, j, from, n, first int, vt bool) *tensor {
-	G, D := p.shape[1], p.shape[3]
+	G, D, room := p.shape[1], p.shape[3], p.shape[2]
+	if n > room {
+		panic(fmt.Sprintf("ggml: %d slots of a row of %d", n, room))
+	}
+	// The slots as they lie in the buffer: one run, or two in a ring that
+	// went round.
+	at := from % room
+	runs := [][2]int{{at, min(n, room-at)}}
+	if rest := n - runs[0][1]; rest > 0 {
+		runs = append(runs, [2]int{0, rest})
+	}
+	piece := func(from, n int) *tensor {
+		return b.kv8Op(p, []int{1, G, n, D}, func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor {
+			base := p.grp.base
+			off := C.size_t(j) * C.size_t(base.nb[3])
+			if p.grp.vt {
+				v := C.ggml_view_4d(ctx, base, C.int64_t(n), C.int64_t(D), C.int64_t(G), 1, base.nb[1], base.nb[2], base.nb[3], off+C.size_t(from)*C.size_t(base.nb[0]))
+				return C.ggml_cont(ctx, C.ggml_permute(ctx, v, 1, 0, 2, 3))
+			}
+			v := C.ggml_view_4d(ctx, base, C.int64_t(D), C.int64_t(n), C.int64_t(G), 1, base.nb[1], base.nb[2], base.nb[3], off+C.size_t(from)*C.size_t(base.nb[1]))
+			if p.kv8() {
+				return contQ8(ctx, v)
+			}
+			return C.ggml_cont(ctx, v)
+		})
+	}
+	var pieces []*tensor
+	for _, r := range runs {
+		pieces = append(pieces, piece(r[0], r[1]))
+	}
 	shape := []int{1, G, n, D}
-	row := b.kv8Op(p, shape, func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor {
-		base := p.grp.base
-		off := C.size_t(j) * C.size_t(base.nb[3])
-		if p.grp.vt {
-			v := C.ggml_view_4d(ctx, base, C.int64_t(n), C.int64_t(D), C.int64_t(G), 1, base.nb[1], base.nb[2], base.nb[3], off+C.size_t(from)*C.size_t(base.nb[0]))
-			return C.ggml_cont(ctx, C.ggml_permute(ctx, v, 1, 0, 2, 3))
-		}
-		v := C.ggml_view_4d(ctx, base, C.int64_t(D), C.int64_t(n), C.int64_t(G), 1, base.nb[1], base.nb[2], base.nb[3], off+C.size_t(from)*C.size_t(base.nb[1]))
-		if p.kv8() {
-			return contQ8(ctx, v)
-		}
-		return C.ggml_cont(ctx, v)
-	})
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	grp := b.newCacheBuffer(shape, 2, vt, first)
-	b.writeCache(grp, row, 0)
+	grp := b.newCacheBufferSpare(shape, 2, vt, first, 0)
+	for i, pc := range pieces {
+		b.writeCache(grp, pc, i*runs[0][1])
+	}
 	out := &tensor{shape: shape, dt: engine.F16, grp: grp, cacheLen: n}
 	memMu.Lock()
 	grp.refs++

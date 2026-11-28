@@ -1803,13 +1803,19 @@ func (b *Backend) appendCache(ta, tb *tensor, axis int, vt bool) engine.Tensor {
 // and the room past them, as appendCache makes one, whose first token is
 // at position off. Called with b.mu held.
 func (b *Backend) newCacheBuffer(shape []int, axis int, vt bool, off int) *batch {
-	need := shape[axis]
 	// The room is counted at f16's bytes a token whatever the type: a
 	// layer's keys and values must get the same room, and under
 	// JANIS_KV=q8_0 without flash attention the keys are Q8_0 and the
 	// values f16 (TestALayersKeysAndValuesGetTheSameRoom).
+	need := shape[axis]
+	return b.newCacheBufferSpare(shape, axis, vt, off, reservedSpare(need, b.reserved, numel(shape)/need*2, b.reservedFree))
+}
+
+// newCacheBufferSpare is newCacheBuffer with spare tokens of room past
+// need. Called with b.mu held.
+func (b *Backend) newCacheBufferSpare(shape []int, axis int, vt bool, off, spare int) *batch {
+	need := shape[axis]
 	typ := b.cacheType(shape, vt)
-	spare := reservedSpare(need, b.reserved, numel(shape)/need*2, b.reservedFree)
 	capShape := append([]int(nil), shape...)
 	capShape[axis] = (need + spare + kvPad - 1) / kvPad * kvPad
 	// The buffer's context also holds every prefix view made over its
@@ -2080,10 +2086,18 @@ func (b *Backend) Slice(x engine.Tensor, axis, start, end int) engine.Tensor {
 		}
 		return C.ggml_cont(ctx, v)
 	}
+	var out *tensor
 	if tx.kv8() {
-		return b.kv8Op(tx, shape, fn)
+		out = b.kv8Op(tx, shape, fn)
+	} else {
+		out = b.op(tx.dt, shape, []*tensor{tx}, fn)
 	}
-	return b.op(tx.dt, shape, []*tensor{tx}, fn)
+	if first := tx.firstPos(); nd == 4 && axis == 2 && first > 0 {
+		// The tokens of a cache cut at its front (TrimFront) keep their
+		// positions: a slice of one starts start tokens past its first.
+		out.off = first + start
+	}
+	return out
 }
 
 // TakeAxis gathers along axis by integer indices; axis 0 on a matrix is the

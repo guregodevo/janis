@@ -28,8 +28,11 @@ type VisitCache struct {
 	rel engine.RelAttention
 	// first is the position of the first token K and V hold: a sliding
 	// layer on such a backend drops the tokens its window no longer
-	// reaches (trim), and a cut can then go back no further than first.
+	// reaches (trim), and a cut can then go back only as far as the
+	// window before it is held (reach).
 	first int
+	// window is the sliding layer's window, set when it first drops keys.
+	window int
 
 	marks map[int]visitMark
 
@@ -59,7 +62,9 @@ type visitSpan struct {
 }
 
 // visitMark is the state at one earlier length. A forward pass makes new
-// tensors and never writes into these.
+// tensors and never writes into these. On a backend that keeps the keys
+// whole (rel) k and v are nil, the mark a cut of K and V, or a copy of the
+// window before the mark once K and V no longer hold it (keepMarks).
 type visitMark struct {
 	k, v engine.Tensor
 	conv [convSlots]engine.Tensor
@@ -71,8 +76,9 @@ func (c *VisitCache) CanTruncate(n int) bool {
 	if n == 0 || n >= c.steps {
 		return true
 	}
-	if c.rel != nil && n < c.first {
-		return false // its tokens were dropped
+	if c.rel != nil && n < c.reach() {
+		m, ok := c.marks[n]
+		return ok && m.k != nil // the keys it reads were dropped, unless it kept them
 	}
 	if c.last != nil && n > c.steps-c.last.n {
 		return true
@@ -81,13 +87,25 @@ func (c *VisitCache) CanTruncate(n int) bool {
 	return ok
 }
 
+// reach is the first length the cache can be cut back to from K and V: a
+// token at n reads the window-1 keys before it, which must be held. A
+// cut to a length between first and reach read fewer keys than the
+// model's: a mark the trim kept there gave the next turn other logits
+// than a fresh session's (TestGGMLATrimKeepsTheNextTurnsMark).
+func (c *VisitCache) reach() int {
+	if c.first == 0 {
+		return 0
+	}
+	return c.first + max(c.window-1, 0)
+}
+
 // Truncate returns to the mark at n, or resets. The marks past n go.
 func (c *VisitCache) Truncate(b engine.Backend, n int) {
 	c.own()
 	if n >= c.steps {
 		return
 	}
-	if s := c.last; s != nil && n > c.steps-s.n {
+	if s := c.last; s != nil && n > c.steps-s.n && (c.rel == nil || n >= c.reach()) {
 		// Inside the last pass: its first kept tokens stay.
 		kept := n - (c.steps - s.n)
 		total := s.k.Shape()[2] - (s.n - kept)
@@ -113,9 +131,13 @@ func (c *VisitCache) Truncate(b engine.Backend, n int) {
 		return
 	}
 	c.last = nil
-	if m, ok := c.marks[n]; ok && c.rel != nil && n >= c.first {
+	if m, ok := c.marks[n]; ok && c.rel != nil && n >= c.reach() {
 		k, v := c.cut(b, n)
 		c.K, c.V, c.Conv, c.steps = k, v, m.conv, n
+	} else if ok && c.rel != nil && m.k != nil {
+		// The window the mark kept: the keys from its start.
+		c.K, c.V, c.Conv, c.steps = m.k, m.v, m.conv, n
+		c.first = n - m.k.Shape()[2]
 	} else if ok && c.rel == nil {
 		c.K, c.V, c.Conv, c.steps = m.k, m.v, m.conv, n
 	} else {
@@ -225,14 +247,48 @@ func (c *VisitCache) trim(window int) {
 	if held <= keep+trimSlack {
 		return
 	}
-	drop := held - keep
+	c.dropFront(window, held-keep)
+}
+
+// dropFront drops the first drop keys and values of a sliding layer of
+// window, on a backend that keeps them whole (rel), and its marks that
+// cannot be gone back to without them (keepMarks).
+func (c *VisitCache) dropFront(window, drop int) {
+	if drop <= 0 {
+		return
+	}
+	c.window = window
+	c.keepMarks(c.first + drop)
 	c.K, c.V = c.rel.TrimFront(c.K, drop), c.rel.TrimFront(c.V, drop)
 	c.first += drop
 	c.last = nil
+}
+
+// keepMarks readies the marks for a cache whose keys will start at
+// first: a mark whose window first cuts goes, but for the latest mark,
+// which keeps a copy of its window. That is the mark a conversation's
+// next turn goes back to (the end of its prompt, qwen.Session's endMark):
+// a reply longer than the window would otherwise drop it, and the next
+// turn read the whole conversation again. On Inkling 2 Mini the copy is
+// 1,023 tokens of 40 sliding visits, 160 MiB.
+func (c *VisitCache) keepMarks(first int) {
+	latest := -1
 	for at := range c.marks {
-		if at < c.first {
-			delete(c.marks, at)
+		latest = max(latest, at)
+	}
+	reach := func(at int) int { return max(0, at-(c.window-1)) }
+	for at, m := range c.marks {
+		if reach(at) >= first || m.k != nil {
+			continue
 		}
+		if at != latest || reach(at) < c.first || c.K == nil {
+			delete(c.marks, at)
+			continue
+		}
+		lo, b := reach(at), c.rel.(engine.Backend)
+		m.k = c.rel.TrimFront(b.Slice(c.K, 2, 0, at-c.first), lo-c.first)
+		m.v = c.rel.TrimFront(b.Slice(c.V, 2, 0, at-c.first), lo-c.first)
+		c.marks[at] = m
 	}
 }
 

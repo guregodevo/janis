@@ -69,6 +69,10 @@ OpenRouter's cheapest Inkling host, Darkbloom (nvfp4), lists $0.02625/M in and $
 | 13 | A repacked stack of experts kept its scales beside the repack | 1,336 MiB of the 5090's idle memory (20 × 60.75 + 4 × 30.4 MiB of U8 scales) | scales and zero points freed with the words |
 | 14 | 640 MiB of arenas were made at start and never used | no flush has placed a batch in one since a4fa082 | arenas removed |
 | 15 | Freed survivor buffers were kept up to 1 GiB, in sizes that never came back | 46–54% of what 4 to 32 conversations of the tiny model held (`TestGGMLMeasureMemory`) | freed after 64 graphs not taken |
+| 16 | A pooled sliding visit held its rows' whole history and the pool's spare | `pool f16 [8 8 2304 128]` for a window of 1,024 on the 5090; pools of 8 rows of the tiny model 10.5 MiB | a ring of the window's slots: 3.3 MiB |
+| 17 | Rows taken back from a pool got half their length again of room | an ended conversation's caches `[1 8 3264 128]` for 2,176 tokens on the 5090 | the rows' tokens and no more: 6.1 → 1.1 MiB for 8 ended conversations of the tiny model |
+| 18 | A trim kept a mark with fewer keys than its window | the next prompt from the end-of-prompt mark: logits off a fresh session's by 80% of the largest (tiny model, main) | the latest mark keeps a copy of its window (`TestGGMLATrimKeepsTheNextTurnsMark`) |
+| 19 | A prompt's last pass keeps its convolutions' whole inputs until its first decode step | 4 windows of [n, channels] f32 a visit: about 1.5 GB at 1,169 tokens of Inkling 2 Mini (from the code, not measured); 1.6 MiB a conversation of the tiny model, the larger part of what is held at a batch's 20th step | open |
 
 ## Against OpenRouter (ceilings, 16k context)
 
@@ -87,7 +91,11 @@ Break-even share = ceiling $/M ÷ the host's $/M: 57% on 2× RTX 5090 with Q8_0 
 
 | # | Work | Target |
 |---|---|---|
-| 1 | Memory a stream to the formula: trim sliding layers while pooled, size pools by length | 0.75 → ~0.22 GB a stream; 8 → ~25 streams on 32 GB |
+| 1 | Memory a stream to the formula, measured on a GPU after findings 16–17 | pooled: ~0.23 GB a stream at 2,193 tokens (the formula 0.22): sliding rings 160 MiB, full visits' rows 72 MiB |
+| 1a | Rows of different lengths pad to the longest in a full visit's pool | one 16k row beside seven 1k rows: 7 × 15k slots × 8 visits × 4 KB, 3.4 GB |
+| 1b | A conversation decoding alone keeps a sliding layer's keys up to 1,023 + 4,096 (`trimSlack`) | 5× the window a layer |
+| 1c | A reply joining or ending copies every row out of the pools and back | 7,488 cache and 1,344 pool buffers made in one 8-stream run on the 5090 |
+| 1d | Finding 19: the last pass's convolution inputs | keep what a cut back into the pass needs, not the whole inputs |
 | 2 | janis's idle memory beyond the weights | measured on a GPU after findings 13–15: the `ggml resident` line of `JANIS_GGML_MEMLOG=1` says what each buffer holds and how much of the device's use is outside them (CUDA context, ggml-cuda's pool) |
 | 2a | `JANIS_GGML_MXFP8=q8_0` on a GPU: speed, and a quality check against f16 experts | 3,645 MiB less idle on Inkling 2 Mini; on by default once measured |
 | 3 | The share at many streams | ≥ 57% for the 2-GPU setup |

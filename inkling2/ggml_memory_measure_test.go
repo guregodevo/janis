@@ -20,19 +20,22 @@ import (
 // For measuring, with JANIS_MEASURE_MEMORY=1: the tiny model loaded and
 // warmed up (its weights are repacked at their first use), then B
 // conversations on pooled rows (JANIS_INKLING_ROWS=1) that read their
-// prompts one at a time and decode together, as a server's slots do. The
-// backend's buffers are read by what they hold (ggml.Resident) at idle,
-// halfway through the replies and after the last one, the sessions kept
-// as a server keeps its slots'. A stream's bytes are the difference from
-// idle over B, against the formula's cache a stream: f16 keys and values
-// of every visit, a sliding one up to its window.
+// prompts one at a time and decode together, as a server's slots do,
+// replies of 40 to 80 tokens: each one that ends takes the rows back and
+// pools the others again. The backend's buffers are read by what they
+// hold (ggml.Resident) at idle, at the 20th step and after the last
+// reply, the sessions kept as a server keeps its slots'. A stream's bytes
+// are the difference from idle over B, against the formula's cache a
+// stream: f16 keys and values of every visit, a sliding one up to its
+// window.
 func TestGGMLMeasureMemory(t *testing.T) {
 	if os.Getenv("JANIS_MEASURE_MEMORY") != "1" {
 		t.Skip("JANIS_MEASURE_MEMORY=1 measures")
 	}
 	t.Setenv("JANIS_INKLING_ROWS", "1")
 	t.Setenv("JANIS_GGML_REL_F32", "")
-	const gen = 60
+	gen := func(j int) int { return 40 + (j*7)%41 }
+	const midStep = 20
 	kib := func(v int64) string { return fmt.Sprintf("%.1f", float64(v)/1024) }
 	var rows []string
 	var load string
@@ -49,13 +52,13 @@ func TestGGMLMeasureMemory(t *testing.T) {
 		var fMid, fAfter int64 // the formula's caches of the B streams
 		for j := range prompts {
 			prompts[j] = promptOf(100+(j*13)%57, j+2)
-			fMid += int64(m.formulaCache(len(prompts[j]) + gen/2))
-			fAfter += int64(m.formulaCache(len(prompts[j]) + gen))
+			fMid += int64(m.formulaCache(len(prompts[j]) + midStep))
+			fAfter += int64(m.formulaCache(len(prompts[j]) + gen(j)))
 		}
 		d := m.NewBatchDecoder()
 		gens := make([]*qwen.Gen, B)
 		for j := range gens {
-			gens[j] = m.NewBatchSession().Begin(b, prompts[j], gen, qwen.SampleParams{})
+			gens[j] = m.NewBatchSession().Begin(b, prompts[j], gen(j), qwen.SampleParams{})
 		}
 		var mid ggml.Resident
 		for step := 0; ; step++ {
@@ -69,7 +72,7 @@ func TestGGMLMeasureMemory(t *testing.T) {
 				break
 			}
 			qwen.StepBatch(b, d, live)
-			if step == gen/2 {
+			if step == midStep {
 				mid = settled(b)
 			}
 		}
@@ -86,7 +89,7 @@ func TestGGMLMeasureMemory(t *testing.T) {
 		runtime.KeepAlive(gens)
 		b.Close()
 	}
-	t.Logf("\nloaded and warmed up: %s\n\n| B | formula mid-reply, KiB | held mid-reply, KiB | ÷ formula | formula after, KiB | held after, KiB | ÷ formula |\n|---|---|---|---|---|---|---|\n%s", load, strings.Join(rows, "\n"))
+	t.Logf("\nloaded and warmed up: %s\n\n| B | formula at step 20, KiB | held at step 20, KiB | ÷ formula | formula after, KiB | held after, KiB | ÷ formula |\n|---|---|---|---|---|---|---|\n%s", load, strings.Join(rows, "\n"))
 }
 
 // settled is what the backend holds once the results nothing holds are
