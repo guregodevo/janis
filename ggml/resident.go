@@ -33,13 +33,13 @@ import (
 
 // What a buffer holds.
 const (
-	heldWeights   = "weights, repacked"    // Q4_1, Q4_K, Q8_0, NVFP4 or f16 copies of the model's packed weights
-	heldLeaves    = "leaves"               // tensors made from the host: the model's words, scales and small weights, inputs
-	heldCaches    = "caches"               // a conversation's keys and values
-	heldPools     = "pools"                // a batch's keys and values, B rows a buffer
-	heldBatches   = "batches"              // a flushed graph's results and intermediates
-	heldSteps     = "recorded steps"       // a recorded decode step's results and intermediates
-	heldSurvivors = "survivors"            // results moved to buffers of their own (own)
+	heldWeights   = "weights, repacked"     // Q4_1, Q4_K, Q8_0, NVFP4 or f16 copies of the model's packed weights
+	heldLeaves    = "leaves"                // tensors made from the host: the model's words, scales and small weights, inputs
+	heldCaches    = "caches"                // a conversation's keys and values
+	heldPools     = "pools"                 // a batch's keys and values, B rows a buffer
+	heldBatches   = "batches"               // a flushed graph's results and intermediates
+	heldSteps     = "recorded steps"        // a recorded decode step's results and intermediates
+	heldSurvivors = "survivors"             // results moved to buffers of their own (own)
 	heldSpare     = "survivor buffers kept" // freed survivors' buffers kept for the next (ownPool)
 )
 
@@ -196,4 +196,3 @@ func (b *Backend) logResident() {
 		}
 	})
 }
-
