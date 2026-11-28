@@ -167,6 +167,9 @@ type Backend struct {
 	// flash is whether attention is ggml's fused flash attention (SDPA);
 	// else the value cache is kept transposed (AppendValues).
 	flash bool
+	// kvQ8 is JANIS_KV=q8_0, read at New: the caches that can be are Q8_0
+	// (cacheType).
+	kvQ8 bool
 	// reserved is the positions a cache is made for (ReserveCache).
 	reserved int
 	// reservedFree is the device's free memory when the reservation was
@@ -282,7 +285,7 @@ func (b *Backend) newRec() {
 // New opens the CPU backend, or a GPU one when JANIS_GGML_DEVICE=gpu and a
 // device library (libggml-metal, libggml-cuda) sits next to the CPU one.
 func New() *Backend {
-	b := &Backend{}
+	b := &Backend{kvQ8: kvSetting()}
 	if strings.EqualFold(os.Getenv("JANIS_GGML_DEVICE"), "gpu") {
 		for _, lib := range []string{"libggml-metal.dylib", "libggml-cuda.so"} {
 			p := C.CString(libDir() + "/" + lib)
@@ -411,7 +414,8 @@ type tensor struct {
 	// those rows of the weight itself instead of reading the graph back.
 	host     []int32
 	gather   *gatherRef
-	cacheLen int // a cache view: tokens in use along the token axis
+	cacheLen int  // a cache view: tokens in use along the token axis
+	q8       bool // a copy of a Q8_0 cache, kept Q8_0 (kv8)
 }
 
 type quantCall struct{ groupSize, bits int }
@@ -1485,7 +1489,13 @@ func (b *Backend) DTypeOf(t engine.Tensor) engine.DType { return as(t).dt }
 func (b *Backend) Bytes(t engine.Tensor) []byte {
 	b.flush()
 	x := as(t)
-	if !C.ggml_is_contiguous(x.t) { // a cache view: its bytes in order
+	switch {
+	case x.kv8(): // a Q8_0 cache: the f16 it stands for
+		x = as(b.op(x.dt, x.shape, []*tensor{x}, func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor {
+			return C.ggml_cast(ctx, f32(ctx, x), ggmlType(x.dt))
+		}))
+		b.flush()
+	case !bool(C.ggml_is_contiguous(x.t)): // a cache view: its bytes in order
 		x = as(b.op(x.dt, x.shape, []*tensor{x}, func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor { return C.ggml_cont(ctx, x.t) }))
 		b.flush()
 	}
@@ -1644,6 +1654,15 @@ func (b *Backend) Reshape(x engine.Tensor, shape ...int) engine.Tensor {
 			shape[i] = n / known
 		}
 	}
+	if tx.kv8() {
+		return b.kv8Op(tx, shape, func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor {
+			m := ne(shape)
+			if t := tx.t; t.op != C.GGML_OP_NONE && bool(C.ggml_is_contiguous(t)) {
+				return C.ggml_reshape_4d(ctx, t, m[0], m[1], m[2], m[3])
+			}
+			return C.ggml_reshape_4d(ctx, contQ8(ctx, tx.t), m[0], m[1], m[2], m[3])
+		})
+	}
 	return b.op(tx.dt, shape, []*tensor{tx}, func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor {
 		return reshaped(ctx, tx.t, shape)
 	})
@@ -1714,8 +1733,12 @@ func (b *Backend) Transpose(x engine.Tensor, axes ...int) engine.Tensor {
 	// [1, heads, dim] and [heads, 1, dim] are the same memory. Then it is a
 	// reshape, a view; else the permuted copy.
 	if sameOrder(tx.shape, axes) {
-		return b.op(tx.dt, shape, []*tensor{tx}, func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor {
-			return reshaped(ctx, tx.t, shape)
+		return b.Reshape(x, shape...)
+	}
+	if tx.kv8() {
+		// A Q8_0 cache's blocks lie along its last axis: dequantized first.
+		return b.op(engine.F32, shape, []*tensor{tx}, func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor {
+			return C.ggml_cont(ctx, C.ggml_permute(ctx, f32(ctx, tx), dst[0], dst[1], dst[2], dst[3]))
 		})
 	}
 	return b.op(tx.dt, shape, []*tensor{tx}, func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor {
@@ -1755,7 +1778,8 @@ func (b *Backend) Concat(a, bb engine.Tensor, axis int) engine.Tensor {
 	})
 }
 
-// appendCache is Concat for the f16 KV cache along its token axis, in
+// appendCache is Concat for the f16 KV cache along its token axis (kept
+// Q8_0 under JANIS_KV=q8_0 where it can be, cacheType), in
 // place: the cache lives in a buffer with spare room (cacheGrow tokens
 // beyond what is used), the new keys or values are copied into that room
 // by a node the next flush runs first, and the result is a view of the
@@ -1787,6 +1811,11 @@ func (b *Backend) appendCache(ta, tb *tensor, axis int, vt bool) engine.Tensor {
 	}
 	if grp == nil || grp.base == nil || ta.cacheLen != n || grp.cap < need || grp.vt != vt {
 		// A new buffer with room: the old cache is copied in by the flush.
+		// The room is counted at f16's bytes a token whatever the type: a
+		// layer's keys and values must get the same room, and under
+		// JANIS_KV=q8_0 without flash attention the keys are Q8_0 and the
+		// values f16 (TestALayersKeysAndValuesGetTheSameRoom).
+		typ := b.cacheType(shape, vt)
 		spare := reservedSpare(need, b.reserved, numel(shape)/need*2, b.reservedFree)
 		capShape := append([]int(nil), shape...)
 		capShape[axis] = (need + spare + kvPad - 1) / kvPad * kvPad
@@ -1799,7 +1828,7 @@ func (b *Backend) appendCache(ta, tb *tensor, axis int, vt bool) engine.Tensor {
 		if vt {
 			cne[0], cne[1] = cne[1], cne[0]
 		}
-		base := C.janis_new(ctx, C.GGML_TYPE_F16, cne[0], cne[1], cne[2], cne[3])
+		base := C.janis_new(ctx, typ, cne[0], cne[1], cne[2], cne[3])
 		buf := C.ggml_backend_alloc_ctx_tensors(ctx, b.be)
 		if buf == nil {
 			C.ggml_free(ctx)
@@ -1809,7 +1838,7 @@ func (b *Backend) appendCache(ta, tb *tensor, axis int, vt bool) engine.Tensor {
 		// masked, and a masked garbage NaN would still poison the sum.
 		C.ggml_backend_buffer_clear(buf, 0)
 		grp = &batch{ctx: ctx, buf: buf, base: base, cap: capShape[axis], vt: vt, off: ta.firstPos()}
-		logAlloc("cache", C.ggml_nbytes(base), capShape)
+		logAlloc("cache "+typeName(typ), C.ggml_nbytes(base), capShape)
 		b.writeCache(grp, ta, 0)
 	}
 	b.writeCache(grp, tb, n)
@@ -1824,22 +1853,22 @@ func (b *Backend) appendCache(ta, tb *tensor, axis int, vt bool) engine.Tensor {
 	return out
 }
 
-// poolBuffer is a cleared f16 cache buffer of shape [B, H, room, D] and a
-// view of the whole of it, which holds it.
-func (b *Backend) poolBuffer(shape []int, vt bool) *tensor {
+// poolBuffer is a cleared cache buffer of shape [B, H, room, D], of type
+// typ, and a view of the whole of it, which holds it.
+func (b *Backend) poolBuffer(shape []int, vt bool, typ C.enum_ggml_type) *tensor {
 	ctx := C.janis_ctx(ctxMem + C.size_t(C.ggml_tensor_overhead())*64)
 	cne := ne(shape)
 	if vt {
 		cne[0], cne[1] = cne[1], cne[0]
 	}
-	base := C.janis_new(ctx, C.GGML_TYPE_F16, cne[0], cne[1], cne[2], cne[3])
+	base := C.janis_new(ctx, typ, cne[0], cne[1], cne[2], cne[3])
 	buf := C.ggml_backend_alloc_ctx_tensors(ctx, b.be)
 	if buf == nil {
 		C.ggml_free(ctx)
 		panic("ggml: no room on the device for a key and value pool")
 	}
 	C.ggml_backend_buffer_clear(buf, 0)
-	logAlloc("pool", C.ggml_nbytes(base), shape)
+	logAlloc("pool "+typeName(typ), C.ggml_nbytes(base), shape)
 	grp := &batch{ctx: ctx, buf: buf, base: base, cap: shape[2], vt: vt}
 	out := &tensor{shape: append([]int(nil), shape...), dt: engine.F16, grp: grp, cacheLen: shape[2], pin: true}
 	memMu.Lock()
@@ -2007,6 +2036,10 @@ func padTokens(shape []int, n int) []int {
 func (b *Backend) writeCache(grp *batch, x *tensor, off int) {
 	m := ne(x.shape)
 	base := grp.base
+	if base._type == C.GGML_TYPE_Q8_0 {
+		b.writeQ8(base, -1, x, off)
+		return
+	}
 	var dst *C.struct_ggml_tensor
 	if grp.vt {
 		d := C.ggml_view_4d(b.rec, base, m[1], m[0], m[2], m[3], base.nb[1], base.nb[2], base.nb[3], C.size_t(off)*C.size_t(base.nb[0]))
@@ -2016,11 +2049,7 @@ func (b *Backend) writeCache(grp *batch, x *tensor, off int) {
 		dst = C.ggml_view_4d(b.rec, base, m[0], m[1], m[2], m[3], base.nb[1], base.nb[2], base.nb[3], C.size_t(off)*C.size_t(base.nb[1]))
 	}
 	C.ggml_backend_view_init(dst)
-	srcT := x.t
-	if x.dt != engine.F16 {
-		srcT = C.ggml_cast(b.rec, srcT, C.GGML_TYPE_F16)
-	}
-	b.extra = append(b.extra, C.ggml_cpy(b.rec, srcT, dst))
+	b.extra = append(b.extra, C.ggml_cpy(b.rec, cacheSource(b.rec, x), dst))
 	b.extraDeps = append(b.extraDeps, x)
 }
 
@@ -2039,7 +2068,7 @@ func (b *Backend) Slice(x engine.Tensor, axis, start, end int) engine.Tensor {
 	shape := append([]int(nil), tx.shape...)
 	shape[axis] = end - start
 	g := nd - 1 - axis
-	return b.op(tx.dt, shape, []*tensor{tx}, func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor {
+	fn := func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor {
 		m := ne(shape)
 		t := tx.t
 		if C.ggml_is_transposed(t) { // a value cache view (AppendValues)
@@ -2056,8 +2085,15 @@ func (b *Backend) Slice(x engine.Tensor, axis, start, end int) engine.Tensor {
 		if t.op != C.GGML_OP_NONE && bool(C.ggml_is_contiguous(v)) {
 			return C.ggml_reshape_4d(ctx, v, m[0], m[1], m[2], m[3])
 		}
+		if tx.kv8() {
+			return contQ8(ctx, v)
+		}
 		return C.ggml_cont(ctx, v)
-	})
+	}
+	if tx.kv8() {
+		return b.kv8Op(tx, shape, fn)
+	}
+	return b.op(tx.dt, shape, []*tensor{tx}, fn)
 }
 
 // TakeAxis gathers along axis by integer indices; axis 0 on a matrix is the
@@ -2382,11 +2418,7 @@ func (b *Backend) SDPA(q, k, v engine.Tensor, scale float32, causal bool) engine
 		p := C.ggml_soft_max_ext(ctx, kq, mask, C.float(scale), 0)
 		// A value cache kept transposed (AppendValues) is read as it is;
 		// any other V is copied transposed.
-		vT := C.ggml_transpose(ctx, vv) // ne (Lk, Dv, Hk, B)
-		if !C.ggml_is_transposed(vv) {
-			vT = C.ggml_cont(ctx, vT)
-		}
-		return C.ggml_mul_mat(ctx, vT, p) // ne (Dv, Lq, H, B)
+		return C.ggml_mul_mat(ctx, valuesT(ctx, vv, tv.kv8()), p) // ne (Dv, Lq, H, B)
 	})
 }
 
@@ -2440,11 +2472,7 @@ func (b *Backend) SDPARows(q engine.Tensor, ks, vs []engine.Tensor, scale float3
 				mask = masks[j].t
 			}
 			p := C.ggml_soft_max_ext(ctx, kq, mask, C.float(scale), 0)
-			vT := C.ggml_transpose(ctx, vv)
-			if !C.ggml_is_transposed(vv) {
-				vT = C.ggml_cont(ctx, vT)
-			}
-			o := C.ggml_mul_mat(ctx, vT, p) // ne (Dv, 1, H, 1)
+			o := C.ggml_mul_mat(ctx, valuesT(ctx, vv, tv.kv8()), p) // ne (Dv, 1, H, 1)
 			if out == nil {
 				out = o
 			} else {

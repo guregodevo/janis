@@ -38,13 +38,17 @@ func (b *Backend) TrimFront(cache engine.Tensor, drop int) engine.Tensor {
 	tx := as(cache)
 	shape := append([]int(nil), tx.shape...)
 	shape[2] -= drop
-	out := b.op(tx.dt, shape, []*tensor{tx}, func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor {
+	out := b.kv8Op(tx, shape, func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor {
 		t := tx.t
 		if C.ggml_is_transposed(t) { // a value cache kept tokens innermost
 			t = C.ggml_cont(ctx, t)
 		}
 		m := ne(shape)
-		return C.ggml_cont(ctx, C.ggml_view_4d(ctx, t, m[0], m[1], m[2], m[3], t.nb[1], t.nb[2], t.nb[3], C.size_t(drop)*C.size_t(t.nb[1])))
+		v := C.ggml_view_4d(ctx, t, m[0], m[1], m[2], m[3], t.nb[1], t.nb[2], t.nb[3], C.size_t(drop)*C.size_t(t.nb[1]))
+		if tx.kv8() {
+			return contQ8(ctx, v)
+		}
+		return C.ggml_cont(ctx, v)
 	})
 	out.off = tx.firstPos() + drop
 	return out
