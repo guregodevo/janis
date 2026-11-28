@@ -36,8 +36,11 @@ func (b *Backend) PoolKV(ks, vs []engine.Tensor, hk, d, dv, room int) engine.Poo
 	B := len(ks)
 	room = (room + kvPad - 1) / kvPad * kvPad
 	p := &kvPool{b: b, rows: B, room: room, hk: hk, d: d, dv: dv}
-	p.k = b.poolBuffer([]int{B, hk, room, d}, false)
-	p.v = b.poolBuffer([]int{B, hk, room, dv}, !b.flash)
+	// Attend reads the values with v·scores, which takes them transposed:
+	// a pool's values stay f16 under JANIS_KV=q8_0, its keys need not.
+	kShape := []int{B, hk, room, d}
+	p.k = b.poolBuffer(kShape, false, b.cacheType(kShape, false))
+	p.v = b.poolBuffer([]int{B, hk, room, dv}, !b.flash, C.GGML_TYPE_F16)
 	b.mu.Lock()
 	if b.rec0 != nil {
 		// The copies would be nodes of the recorded step, run again at
@@ -63,6 +66,10 @@ func (b *Backend) PoolKV(ks, vs []engine.Tensor, hk, d, dv, room int) engine.Poo
 func (b *Backend) writeCacheRow(grp *batch, x *tensor, j int) {
 	m := ne(x.shape)
 	base := grp.base
+	if base._type == C.GGML_TYPE_Q8_0 {
+		b.writeQ8(base, j, x, 0)
+		return
+	}
 	var dst *C.struct_ggml_tensor
 	if grp.vt {
 		d := C.ggml_view_4d(b.rec, base, m[1], m[0], m[2], m[3], base.nb[1], base.nb[2], base.nb[3], C.size_t(j)*C.size_t(base.nb[3]))
@@ -72,11 +79,7 @@ func (b *Backend) writeCacheRow(grp *batch, x *tensor, j int) {
 		dst = C.ggml_view_4d(b.rec, base, m[0], m[1], m[2], m[3], base.nb[1], base.nb[2], base.nb[3], C.size_t(j)*C.size_t(base.nb[3]))
 	}
 	C.ggml_backend_view_init(dst)
-	src := x.t
-	if x.dt != engine.F16 {
-		src = C.ggml_cast(b.rec, src, C.GGML_TYPE_F16)
-	}
-	b.extra = append(b.extra, C.ggml_cpy(b.rec, src, dst))
+	b.extra = append(b.extra, C.ggml_cpy(b.rec, cacheSource(b.rec, x), dst))
 	b.extraDeps = append(b.extraDeps, x)
 }
 
@@ -127,6 +130,9 @@ func (p *kvPool) Append(k, v engine.Tensor, at []int) {
 	}
 	ctx := b.rec
 	src := C.ggml_cont(ctx, f32(ctx, tk)) // ne (D, 1, Hk, B)
+	if p.k.kv8() {
+		src = C.ggml_cont(ctx, q8Source(ctx, tk))
+	}
 	idx := C.ggml_reshape_3d(ctx, kIdx.t, 1, 1, C.int64_t(B))
 	b.extra = append(b.extra, C.ggml_set_rows(ctx, p.k.grp.base, src, idx))
 	b.extraDeps = append(b.extraDeps, tk, kIdx)
@@ -197,11 +203,7 @@ func (p *kvPool) Attend(q engine.Tensor, lens []int, scale float32) engine.Tenso
 		vv := cachePrefix(ctx, p.v.grp, vShape)     // ne (Dv, L, Hk, B)
 		kq := C.ggml_mul_mat(ctx, kk, f32(ctx, tq)) // ne (L, 1, H, B)
 		pr := C.ggml_soft_max_ext(ctx, kq, mask.t, C.float(scale), 0)
-		vT := C.ggml_transpose(ctx, vv)
-		if !C.ggml_is_transposed(vv) {
-			vT = C.ggml_cont(ctx, vT)
-		}
-		return C.ggml_mul_mat(ctx, vT, pr) // ne (Dv, 1, H, B)
+		return C.ggml_mul_mat(ctx, valuesT(ctx, vv, p.v.kv8()), pr) // ne (Dv, 1, H, B)
 	})
 }
 
@@ -222,7 +224,7 @@ func (p *kvPool) Row(j, n int) (engine.Tensor, engine.Tensor) {
 	b := p.b
 	row := func(t *tensor, D int) engine.Tensor {
 		shape := []int{1, p.hk, n, D}
-		return b.op(engine.F16, shape, []*tensor{t}, func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor {
+		return b.kv8Op(t, shape, func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor {
 			// The row is viewed on the buffer's own layout: a view takes its
 			// innermost stride to be the element size, which a value cache
 			// kept transposed (tokens innermost) only has before it is
@@ -234,6 +236,9 @@ func (p *kvPool) Row(j, n int) (engine.Tensor, engine.Tensor) {
 				return C.ggml_cont(ctx, C.ggml_permute(ctx, v, 1, 0, 2, 3))
 			}
 			v := C.ggml_view_4d(ctx, base, C.int64_t(D), C.int64_t(n), C.int64_t(p.hk), 1, base.nb[1], base.nb[2], base.nb[3], off)
+			if t.kv8() {
+				return contQ8(ctx, v)
+			}
 			return C.ggml_cont(ctx, v)
 		})
 	}

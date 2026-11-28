@@ -605,7 +605,9 @@ func (b *Backend) recordAppend(grp *batch, tb *tensor, shape []int, axis int) (*
 	base := grp.base
 	src := tb.t
 	hold := tb
-	if c := src.src[0]; src.op == C.GGML_OP_CPY && c != nil && c._type == C.GGML_TYPE_F32 {
+	if base._type == C.GGML_TYPE_Q8_0 {
+		src = q8Source(b.rec, tb) // the f16 values: the blocks of the step built afresh
+	} else if c := src.src[0]; src.op == C.GGML_OP_CPY && c != nil && c._type == C.GGML_TYPE_F32 {
 		// The model's cast of the new keys or values to the cache's f16: the
 		// write below takes f32 and rounds to f16 itself, the same values.
 		// Written from the cast's source, the cast and the cast back are two

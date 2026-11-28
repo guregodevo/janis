@@ -151,3 +151,37 @@ give the same logits bit for bit (`TestReplayedStepsLive`): a reply is the
 same whichever of its steps were replayed. `JANIS_GGML_PADDECODE=0` turns
 the padded reads off, `=1` on where no step is recorded.
 
+
+`JANIS_KV=q8_0` keeps the key and value caches in ggml's Q8_0, as
+llama.cpp's `-ctk q8_0 -ctv q8_0` do: 34 bytes for 32 values, where f16
+takes 64. The default is f16, and any other value stops the backend at its
+start. It is not measured on a GPU yet. A cache is Q8_0 where its read
+takes it and its head dimension is a multiple of 32:
+
+| Cache | Under `JANIS_KV=q8_0` | Why |
+|---|---|---|
+| Keys, every cache and pool | Q8_0 | k·q is a matmul (or flash attention), which reads Q8_0 |
+| Values, with flash attention (`JANIS_GGML_FLASH=1`, the CPU on x86) | Q8_0 | flash attention reads Q8_0 values |
+| Values, without flash attention (every GPU) | f16 | kept transposed, tokens innermost; a Q8_0 block would span 32 tokens, a step writes one |
+| Values of a batched step's pool | f16 | v·scores reads them transposed |
+| Inkling 2's values (`AppendValuesT`) | f16 | kept transposed for RelAttend |
+| A head dimension that is not a multiple of 32 | f16 | a Q8_0 block is 32 values |
+
+On a GPU that is the keys alone: a quarter of the bytes less, not half.
+
+| Model | Bytes a token, f16 | Keys Q8_0 | Keys and values Q8_0 |
+|---|---|---|---|
+| Qwen3.5-0.8B (6 attention layers, 2 key heads of 256), its buffers (`JANIS_GGML_MEMLOG=1`) | 12,288 | 9,408 (-23%) | 6,528 (-47%) |
+| Inkling 2 Mini (48 visits, 1,024 values a token), by count | 196,608 | 150,528 (-23%) | 104,448 (-47%) |
+
+Fed the same tokens, Qwen3.5-0.8B's next-token distributions over Q8_0
+keys are a mean KL of 0.001 to 0.003 nats a token from f16's, with the same
+top token at 95 of 96 steps (`TestTheNextTokenOverQ8CachesIsTheNextTokenOverF16OnesOnGGML`).
+A write into a Q8_0 cache is `set_rows` from the f16 values, on every path
+(a step alone, a batched step's pool, a recorded step): a token's blocks
+are the same whichever path wrote it, and a batched reply is the reply
+decoded alone. A snapshot (`Session.Save`) reads a Q8_0 cache as f16. The
+room a cache is made with is counted at f16's bytes a token, so a layer's
+keys and values get the same room; Inkling 2's prefill window
+(`cachedBytes`) counts the caches in f16 too, which under `JANIS_KV=q8_0`
+is more than they take.
