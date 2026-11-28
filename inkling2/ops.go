@@ -159,3 +159,37 @@ func (c *ctx) convWindow(x, tail engine.Tensor, k int) engine.Tensor {
 	}
 	return c.Concat(tail, c.f32(x), 1)
 }
+
+// row is conversation j's part of x [1, L, ...] in a forward of rows
+// conversations: all of x for one conversation (its L tokens), else its
+// one token.
+func (c *ctx) row(x engine.Tensor, j, rows int) engine.Tensor {
+	if rows == 1 {
+		return x
+	}
+	return c.Slice(x, 1, j, j+1)
+}
+
+// joinRows puts the conversations' parts back side by side on the token
+// axis, in order.
+func (c *ctx) joinRows(parts []engine.Tensor) engine.Tensor {
+	out := parts[0]
+	for _, p := range parts[1:] {
+		out = c.Concat(out, p, 1)
+	}
+	return out
+}
+
+// shortConvRows is shortConv for a forward of several conversations, x
+// [1, B, C] holding one token of each and caches their caches: each token
+// is filtered with its own conversation's tail. One cache is shortConv.
+func (c *ctx) shortConvRows(x, w engine.Tensor, caches []*VisitCache, slot int) engine.Tensor {
+	if len(caches) == 1 {
+		return c.shortConv(x, w, caches[0], slot)
+	}
+	parts := make([]engine.Tensor, len(caches))
+	for j, cache := range caches {
+		parts[j] = c.shortConv(c.row(x, j, len(caches)), w, cache, slot)
+	}
+	return c.joinRows(parts)
+}

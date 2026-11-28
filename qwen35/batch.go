@@ -124,6 +124,9 @@ func holdRows(b engine.Backend, caches [][]qwen.LayerCache, offsets []int, on []
 	}
 }
 
+// Ran is how the last Step ran (Last).
+func (d *BatchDecoder) Ran() string { return d.Last }
+
 // Settle ends the recorded step: each conversation's caches are viewed at
 // their real lengths. The scheduler calls it before anything else touches
 // the caches (a prefill, a conversation joining or leaving).

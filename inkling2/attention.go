@@ -220,10 +220,10 @@ func scaledRows(c *ctx, p projection, scale engine.Tensor) (projection, bool) {
 
 // dynamicConv is the full layers' short convolution: the filter of each
 // position is a static weight plus one its own input chooses, per head.
-// x is [1, L, C], in the layer input the projection x was made from.
-func (a *Attention) dynamicConv(c *ctx, x, in, static engine.Tensor, dyn projection, cache *VisitCache, slot int) engine.Tensor {
+// x is [1, L, C]; chosen [1, L, H*K] float32 is the dynamic part, the
+// projection of the layer input x was made from.
+func (a *Attention) dynamicConv(c *ctx, x, chosen, static engine.Tensor, cache *VisitCache, slot int) engine.Tensor {
 	L, K, H, D := x.Shape()[1], a.Kernel, a.KVHeads, a.HeadDim
-	chosen := c.f32(dyn.Forward(c, in)) // [1, L, H*K]
 	if window := c.tapWindow(x, cache.Conv[slot]); window != nil {
 		if out := c.rel.ConvTapsDyn(window, static, chosen); out != nil {
 			cache.Conv[slot] = window
@@ -254,7 +254,28 @@ func (a *Attention) dynamicConv(c *ctx, x, in, static engine.Tensor, dyn project
 // key and value inputs [1, L, hidden] (the same tensor on a sliding layer
 // outside the loop), reading and extending the visit's cache.
 func (a *Attention) Forward(c *ctx, qIn, kIn, vIn engine.Tensor, cache *VisitCache, pos int, masks *maskMaker, eps float32) engine.Tensor {
+	return a.forwardRows(c, qIn, kIn, vIn, []*VisitCache{cache}, []int{pos}, []*maskMaker{masks}, eps)
+}
+
+// forwardRows is Forward for a forward of several conversations: with one
+// cache, the L tokens of one conversation; with B caches, the inputs
+// [1, B, hidden] hold one token of each, conversation j at position pos[j]
+// on caches[j], with masks[j]. The projections read every token at once,
+// the weights once for all; the convolutions of the keys and values, the
+// caches and the attention itself are each conversation's own.
+func (a *Attention) forwardRows(c *ctx, qIn, kIn, vIn engine.Tensor, caches []*VisitCache, pos []int, masks []*maskMaker, eps float32) engine.Tensor {
 	L, H, G, D := qIn.Shape()[1], a.Heads, a.KVHeads, a.HeadDim
+	rows := len(caches)
+	n := L / rows // tokens of each conversation
+	cfg := masks[0].cfg
+	// each is part(j) of every conversation j, side by side.
+	each := func(part func(j int) engine.Tensor) engine.Tensor {
+		parts := make([]engine.Tensor, rows)
+		for j := range parts {
+			parts[j] = part(j)
+		}
+		return c.joinRows(parts)
+	}
 	var keys, values engine.Tensor
 	switch {
 	case a.KVConv != nil:
@@ -266,46 +287,70 @@ func (a *Attention) Forward(c *ctx, qIn, kIn, vIn engine.Tensor, cache *VisitCac
 		} else {
 			kv = c.Concat(c.f32(a.K.Forward(c, kIn)), c.f32(a.V.Forward(c, vIn)), 2)
 		}
-		kv = c.shortConv(kv, a.KVConv, cache, 0)
+		kv = c.shortConvRows(kv, a.KVConv, caches, 0)
 		ch := G * D
 		keys, values = c.Slice(kv, 2, 0, ch), c.Slice(kv, 2, ch, 2*ch)
 	case a.Window > 0:
-		keys = c.shortConv(a.K.Forward(c, kIn), a.KConv, cache, 0)
-		values = c.shortConv(a.V.Forward(c, vIn), a.VConv, cache, 1)
+		keys = c.shortConvRows(a.K.Forward(c, kIn), a.KConv, caches, 0)
+		values = c.shortConvRows(a.V.Forward(c, vIn), a.VConv, caches, 1)
 	default:
-		keys = a.dynamicConv(c, a.K.Forward(c, kIn), kIn, a.KStatic, a.KDyn, cache, 0)
-		values = a.dynamicConv(c, a.V.Forward(c, vIn), vIn, a.VStatic, a.VDyn, cache, 1)
+		dyn := func(x, in, static engine.Tensor, proj projection, slot int) engine.Tensor {
+			chosen := c.f32(proj.Forward(c, in))
+			return each(func(j int) engine.Tensor {
+				return a.dynamicConv(c, c.row(x, j, rows), c.row(chosen, j, rows), static, caches[j], slot)
+			})
+		}
+		keys = dyn(a.K.Forward(c, kIn), kIn, a.KStatic, a.KDyn, 0)
+		values = dyn(a.V.Forward(c, vIn), vIn, a.VStatic, a.VDyn, 1)
 	}
 	gate := a.Gate.Forward(c, qIn)
 	sinks := a.Sink.Forward(c, qIn) // [1, L, H]
 
 	qRaw := c.Reshape(a.Q.Forward(c, qIn), 1, L, H, D)
-	relRaw := c.Reshape(a.R.Forward(c, qIn), 1, L, H, masks.cfg.DRel)
+	relRaw := c.Reshape(a.R.Forward(c, qIn), 1, L, H, cfg.DRel)
 	if a.qIn != nil {
 		a.qIn.in, a.qIn.out = nil, nil // the four cuts are taken
 	}
-	k := c.model(c.l2clip(c.Reshape(keys, 1, L, G, D), nil, masks.cfg.QKClip))
+	k := c.model(c.l2clip(c.Reshape(keys, 1, L, G, D), nil, cfg.QKClip))
 	v := c.model(c.rms(c.f32(c.Reshape(values, 1, L, G, D)), eps))
-	k, v = cache.update(c, c.Transpose(k, 0, 2, 1, 3), c.Transpose(v, 0, 2, 1, 3), max(a.Window-1, 0))
-	S := k.Shape()[2]
-	scale := float32(1 / math.Sqrt(float64(D)))
 
 	// A backend that has the attention as an operation: it reads the caches
 	// in place, gathers the bias itself and takes the two clips' thresholds
 	// with its scales.
-	if c.rel != nil && a.RelProjFar != nil {
-		q, rel := c.l2unit(qRaw, a.QScale, masks.cfg.QKClip), c.l2unit(relRaw, a.RelScale, masks.cfg.RelClip)
-		if a.Window == 0 {
-			tau := masks.tau(pos, L)
-			q, rel = c.Mul(q, tau), c.Mul(rel, tau)
-		}
-		q = c.Transpose(q, 0, 2, 1, 3)
-		if out := c.rel.RelAttend(q, k, v, rel, a.RelProjFar, c.f32(sinks), pos, a.Window, scale*masks.cfg.QKClip, masks.cfg.RelClip); out != nil {
-			out = c.Reshape(c.Transpose(out, 0, 2, 1, 3), 1, L, H*D)
-			out = c.Mul(out, c.Sigmoid(c.f32(gate)))
-			return a.O.Forward(c, c.model(out))
-		}
+	fused := c.rel != nil && a.RelProjFar != nil
+	var qUnit, relUnit engine.Tensor
+	if fused {
+		qUnit, relUnit = c.l2unit(qRaw, a.QScale, cfg.QKClip), c.l2unit(relRaw, a.RelScale, cfg.RelClip)
 	}
+	out := each(func(j int) engine.Tensor {
+		kj, vj := caches[j].update(c, c.Transpose(c.row(k, j, rows), 0, 2, 1, 3), c.Transpose(c.row(v, j, rows), 0, 2, 1, 3), max(a.Window-1, 0))
+		sinksJ := c.row(sinks, j, rows)
+		if fused {
+			q, rel := c.row(qUnit, j, rows), c.row(relUnit, j, rows)
+			if a.Window == 0 {
+				tau := masks[j].tau(pos[j], n)
+				q, rel = c.Mul(q, tau), c.Mul(rel, tau)
+			}
+			q = c.Transpose(q, 0, 2, 1, 3)
+			if out := c.rel.RelAttend(q, kj, vj, rel, a.RelProjFar, c.f32(sinksJ), pos[j], a.Window, a.scale()*cfg.QKClip, cfg.RelClip); out != nil {
+				return c.Reshape(c.Transpose(out, 0, 2, 1, 3), 1, n, H*D)
+			}
+		}
+		return c.f32(a.attend(c, c.row(qRaw, j, rows), c.row(relRaw, j, rows), sinksJ, kj, vj, pos[j], masks[j]))
+	})
+	out = c.Mul(out, c.Sigmoid(c.f32(gate)))
+	return a.O.Forward(c, c.model(out))
+}
+
+func (a *Attention) scale() float32 { return float32(1 / math.Sqrt(float64(a.HeadDim))) }
+
+// attend is the attention of one conversation's L queries, on the model's
+// own operations: qRaw [1, L, H, D] and relRaw [1, L, H, d_rel] before
+// their clips, sinks [1, L, H], over the keys and values k, v
+// [1, G, S, D] the cache gave. It returns [1, L, H*D] in the model dtype.
+func (a *Attention) attend(c *ctx, qRaw, relRaw, sinks, k, v engine.Tensor, pos int, masks *maskMaker) engine.Tensor {
+	L, H, G, D := qRaw.Shape()[1], a.Heads, a.KVHeads, a.HeadDim
+	S := k.Shape()[2]
 	q := c.model(c.l2clip(qRaw, a.QScale, masks.cfg.QKClip))
 	rel := c.model(c.l2clip(relRaw, a.RelScale, masks.cfg.RelClip))
 	if a.Window == 0 {
@@ -327,13 +372,11 @@ func (a *Attention) Forward(c *ctx, qIn, kIn, vIn engine.Tensor, cache *VisitCac
 		c.Reshape(c.f32(q), 1, G, per, L, D),
 		c.Transpose(c.ExpandDims(c.f32(k), 2), 0, 1, 2, 4, 3),
 	) // [1, G, per, L, S]
-	scores = c.Add(c.ScalarMul(scores, scale), c.Reshape(bias, 1, G, per, L, S))
+	scores = c.Add(c.ScalarMul(scores, a.scale()), c.Reshape(bias, 1, G, per, L, S))
 	sink := c.Reshape(c.Transpose(c.f32(sinks), 0, 2, 1), 1, G, per, L, 1)
 	weights := c.Slice(c.Softmax(c.Concat(scores, sink, 4), 4), 4, 0, S)
 	out := c.MatMul(c.model(weights), c.ExpandDims(v, 2)) // [1, G, per, L, D]
-	out = c.Reshape(c.Transpose(c.Reshape(out, 1, H, L, D), 0, 2, 1, 3), 1, L, H*D)
-	out = c.Mul(c.f32(out), c.Sigmoid(c.f32(gate)))
-	return a.O.Forward(c, c.model(out))
+	return c.Reshape(c.Transpose(c.Reshape(out, 1, H, L, D), 0, 2, 1, 3), 1, L, H*D)
 }
 
 // mask is what the attention of one kind of layer adds to its scores in a

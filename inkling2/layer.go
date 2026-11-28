@@ -283,11 +283,24 @@ func loadLayer(c *ctx, st *safetensors.File, i int, cfg Config) (*Layer, error) 
 // [1, L, 4, hidden] for its query, key, value and MLP inputs. It returns
 // the new stream and block outputs.
 func (l *Layer) Forward(c *ctx, h engine.Tensor, blocks []engine.Tensor, cache *VisitCache, pos int, messages engine.Tensor, masks *maskMaker) (engine.Tensor, []engine.Tensor) {
-	eps := masks.cfg.Eps
-	if l.Sliding {
-		cache.trim(masks.cfg.Window)
+	return l.forwardRows(c, h, blocks, []*VisitCache{cache}, []int{pos}, messages, []*maskMaker{masks})
+}
+
+// forwardRows is Forward for a forward of several conversations: with one
+// cache, the L tokens of one conversation; with B caches, h holds one
+// token of each, conversation j at position pos[j] on caches[j]. Every
+// part of the layer reads all the tokens at once but the attention's
+// caches and the short convolutions, which are each conversation's own.
+func (l *Layer) forwardRows(c *ctx, h engine.Tensor, blocks []engine.Tensor, caches []*VisitCache, pos []int, messages engine.Tensor, masks []*maskMaker) (engine.Tensor, []engine.Tensor) {
+	cfg := masks[0].cfg
+	eps := cfg.Eps
+	n := h.Shape()[1] / len(caches) // tokens of each conversation
+	for _, cache := range caches {
+		if l.Sliding {
+			cache.trim(cfg.Window)
+		}
+		cache.begin(n)
 	}
-	cache.begin(h.Shape()[1])
 	hf := c.f32(h)
 	normed := c.rms(hf, defaultEps)
 
@@ -337,8 +350,8 @@ func (l *Layer) Forward(c *ctx, h engine.Tensor, blocks []engine.Tensor, cache *
 		q = c.model(l.InputNorm.Forward(c, q))
 		k, v = q, q
 	}
-	a := l.Attn.Forward(c, q, k, v, cache, pos, masks, eps)
-	a = c.shortConv(a, l.AttnConv, cache, 2)
+	a := l.Attn.forwardRows(c, q, k, v, caches, pos, masks, eps)
+	a = c.shortConvRows(a, l.AttnConv, caches, 2)
 
 	residual := c.f32(a)
 	if l.Boundary {
@@ -352,7 +365,9 @@ func (l *Layer) Forward(c *ctx, h engine.Tensor, blocks []engine.Tensor, cache *
 		x = l.MLPGate.Forward(c, x, c.pick(messages, 3))
 	}
 	x = l.MLP.Forward(c, c.model(l.PostNorm.Forward(c, x)))
-	x = c.shortConv(x, l.MLPConv, cache, 3)
-	cache.steps += h.Shape()[1]
+	x = c.shortConvRows(x, l.MLPConv, caches, 3)
+	for _, cache := range caches {
+		cache.steps += n
+	}
 	return c.model(c.Add(residual, c.f32(x))), blocks
 }

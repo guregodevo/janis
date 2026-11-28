@@ -269,7 +269,7 @@ func joinAndLeave(t *testing.T, maxTokens int) map[string]int {
 	}
 	step := func(live []Reply) {
 		e.StepChats(live)
-		kinds[e.slotDecoder.Last]++
+		kinds[e.slotDecoder.Ran()]++
 	}
 	ra := begin(a)
 	for i := 0; i < 6; i++ {
