@@ -302,10 +302,11 @@ type RelAttention interface {
 	// [1, 1, H*K] and static [H, C/H, K], the filter of head h's channels
 	// is static plus dyn's K values for h, both indexed by lag (0 the
 	// newest), and the result is divided by sqrt(2K+1). Nil when the
-	// filter is not a weight.
+	// filter is not a weight. A window of B rows [B, C, K] (with dyn
+	// [1, B, H*K]) gives B positions [1, B, C], row j filtered by window j.
 	ConvTaps(window, taps Tensor) Tensor
 	// ShiftIn is window [1, C, K] with its oldest input dropped and x
-	// [1, 1, C] as its newest.
+	// [1, 1, C] as its newest; [B, C, K] and x [1, B, C] for B rows.
 	ShiftIn(window, x Tensor) Tensor
 	ConvTapsDyn(window, static, dyn Tensor) Tensor
 	// RouteWeights is scores [1, L, E] at idx [1, L, k], divided by their
@@ -513,4 +514,44 @@ type Backend interface {
 
 	// Close releases backend-level resources (e.g. the default stream).
 	Close()
+}
+
+// RelRows is a backend that decodes B conversations of a relative-bias
+// attention (Inkling 2's) in one operation a layer: the B conversations'
+// keys and values of the layer are rows of one pool, each row's next token
+// at the same slot, so that the distance from the query to a slot is the
+// same for every row and one gather of the bias serves them all. The
+// short convolutions' windows of the B rows are one [B, C, K] tensor
+// (RelAttention's ShiftIn, ConvTaps and ConvTapsDyn take B rows).
+type RelRows interface {
+	// RelPool makes a pool of B rows of room slots and copies conversation
+	// j's keys ks[j] and values vs[j] [1, G, Lj, D] (nil: none) into row j
+	// at slots at-Lj..at-1. kp holds the keys [B, G, room, D] and vp the
+	// values, kept as RelAttendPool reads them.
+	RelPool(ks, vs []Tensor, at, room int) (kp, vp Tensor)
+	// RelPoolWrite writes k and v [1, B, G, D] at the slot slot holds
+	// (I32 [1]) of every row. cols (I32 [B*G*D]) are the value elements
+	// of the slot: slot + room*i.
+	RelPoolWrite(kp, vp, k, v, slot, cols Tensor)
+	// RelAttendPool is RelAttend for B queries, row j's over the slots
+	// from..to-1 of row j of the pool: q [B, H, 1, D], rel [B, 1, H,
+	// d_rel], sinks [B, 1, H]; idx (I32 [to-from]) is each slot's column
+	// of relProj, the same for every row, and hidden (F32 [B, 1, 1,
+	// to-from]) 0 where row j's query sees the slot, -inf where it does
+	// not. It returns [B, H, 1, D].
+	RelAttendPool(q, kp, vp, rel, relProj, sinks, idx, hidden Tensor, from, to int, scale, relScale float32) Tensor
+	// RelPoolRow is row j's slots from..to-1 as a key and a value cache of
+	// their own, whose first token is at position first; nil, nil when
+	// the range is empty.
+	RelPoolRow(kp, vp Tensor, j, from, to, first int) (k, v Tensor)
+	// PadRows reports whether a batched step computed as usual reads the
+	// slots a recorded one reads, the bucket's: the two then give the same
+	// bits whichever ran. Off, a sliding layer reads from its window's
+	// start, as a step of one conversation does.
+	PadRows() bool
+	// StepRowInts and StepRowFloats are f(offsets) as a tensor of shape;
+	// in a recorded batched step (BatchStepReplayer), an input the step
+	// fills with f of the offsets of each run.
+	StepRowInts(offsets []int, f func(offsets []int) []int32, shape ...int) Tensor
+	StepRowFloats(offsets []int, f func(offsets []int) []float32, shape ...int) Tensor
 }

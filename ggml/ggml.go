@@ -214,6 +214,8 @@ type Backend struct {
 	// lagOrder holds, per (heads, kernel), the index that puts a dynamic
 	// convolution's taps in the window's order (ConvTapsDyn).
 	lagOrder map[[2]int]*tensor
+	// lagOrderRows is lagOrder for B rows, per (heads, kernel, rows).
+	lagOrderRows map[[3]int]*tensor
 	// caps holds, per (width, gate cap, up cap), the inverses of the caps
 	// CappedSwiGLU multiplies both halves by.
 	caps map[[3]float32]*tensor
@@ -224,6 +226,8 @@ type Backend struct {
 	relPass [2]int
 	// rec0 is the decode step being recorded (replay.go), nil otherwise.
 	rec0 *recording
+	// stats are the graphs computed since TakeStats (stats.go).
+	stats Stats
 }
 
 type arena struct {
@@ -1021,6 +1025,7 @@ func (b *Backend) flushLocked() {
 		profAcc[pending[0].site] = e
 	}
 	runtime.KeepAlive(extraDeps)
+	b.stats.addGraph(int(C.ggml_graph_n_nodes(g)), len(pending), len(live), int64(b.lastBatch.bytes), int64(total), time.Since(t2))
 	if check {
 		for _, p := range live {
 			if p.dt != engine.F32 {
@@ -1812,34 +1817,7 @@ func (b *Backend) appendCache(ta, tb *tensor, axis int, vt bool) engine.Tensor {
 	}
 	if grp == nil || grp.base == nil || ta.cacheLen != n || grp.cap < need || grp.vt != vt {
 		// A new buffer with room: the old cache is copied in by the flush.
-		// The room is counted at f16's bytes a token whatever the type: a
-		// layer's keys and values must get the same room, and under
-		// JANIS_KV=q8_0 without flash attention the keys are Q8_0 and the
-		// values f16 (TestALayersKeysAndValuesGetTheSameRoom).
-		typ := b.cacheType(shape, vt)
-		spare := reservedSpare(need, b.reserved, numel(shape)/need*2, b.reservedFree)
-		capShape := append([]int(nil), shape...)
-		capShape[axis] = (need + spare + kvPad - 1) / kvPad * kvPad
-		// The buffer's context also holds every prefix view made over its
-		// life (one a step, up to spare of them, two tensors each for a
-		// transposed value cache): it must outlive the recording contexts
-		// those steps flush.
-		ctx := C.janis_ctx(ctxMem + C.size_t(C.ggml_tensor_overhead())*C.size_t(2*(spare+64)))
-		cne := ne(capShape)
-		if vt {
-			cne[0], cne[1] = cne[1], cne[0]
-		}
-		base := C.janis_new(ctx, typ, cne[0], cne[1], cne[2], cne[3])
-		buf := C.ggml_backend_alloc_ctx_tensors(ctx, b.be)
-		if buf == nil {
-			C.ggml_free(ctx)
-			panic("ggml: no room on the device for the cache")
-		}
-		// Zeros past the cache: a prompt chunk reads up to kvPad of them,
-		// masked, and a masked garbage NaN would still poison the sum.
-		C.ggml_backend_buffer_clear(buf, 0)
-		grp = &batch{ctx: ctx, buf: buf, base: base, cap: capShape[axis], vt: vt, off: ta.firstPos()}
-		logAlloc("cache "+typeName(typ), C.ggml_nbytes(base), capShape)
+		grp = b.newCacheBuffer(shape, axis, vt, ta.firstPos())
 		b.writeCache(grp, ta, 0)
 	}
 	b.writeCache(grp, tb, n)
@@ -1852,6 +1830,41 @@ func (b *Backend) appendCache(ta, tb *tensor, axis int, vt bool) engine.Tensor {
 	b.track(out)
 	b.mu.Lock()
 	return out
+}
+
+// newCacheBuffer is a cleared cache buffer for need = shape[axis] tokens
+// and the room past them, as appendCache makes one, whose first token is
+// at position off. Called with b.mu held.
+func (b *Backend) newCacheBuffer(shape []int, axis int, vt bool, off int) *batch {
+	need := shape[axis]
+	// The room is counted at f16's bytes a token whatever the type: a
+	// layer's keys and values must get the same room, and under
+	// JANIS_KV=q8_0 without flash attention the keys are Q8_0 and the
+	// values f16 (TestALayersKeysAndValuesGetTheSameRoom).
+	typ := b.cacheType(shape, vt)
+	spare := reservedSpare(need, b.reserved, numel(shape)/need*2, b.reservedFree)
+	capShape := append([]int(nil), shape...)
+	capShape[axis] = (need + spare + kvPad - 1) / kvPad * kvPad
+	// The buffer's context also holds every prefix view made over its
+	// life (one a step, up to spare of them, two tensors each for a
+	// transposed value cache): it must outlive the recording contexts
+	// those steps flush.
+	ctx := C.janis_ctx(ctxMem + C.size_t(C.ggml_tensor_overhead())*C.size_t(2*(spare+64)))
+	cne := ne(capShape)
+	if vt {
+		cne[0], cne[1] = cne[1], cne[0]
+	}
+	base := C.janis_new(ctx, typ, cne[0], cne[1], cne[2], cne[3])
+	buf := C.ggml_backend_alloc_ctx_tensors(ctx, b.be)
+	if buf == nil {
+		C.ggml_free(ctx)
+		panic("ggml: no room on the device for the cache")
+	}
+	// Zeros past the cache: a prompt chunk reads up to kvPad of them,
+	// masked, and a masked garbage NaN would still poison the sum.
+	C.ggml_backend_buffer_clear(buf, 0)
+	logAlloc("cache "+typeName(typ), C.ggml_nbytes(base), capShape)
+	return &batch{ctx: ctx, buf: buf, base: base, cap: capShape[axis], vt: vt, off: off}
 }
 
 // poolBuffer is a cleared cache buffer of shape [B, H, room, D], of type

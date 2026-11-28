@@ -114,6 +114,24 @@ janis serve --model Inkling-2-Mini-4bit
 OLLAMA_CONTEXT_LENGTH=16384 ollama serve    # ollama pull inkling-2-mini
 ```
 
+With `JANIS_PARALLEL=N` the replies decode in one forward. By default a
+batched step reads each conversation's caches on their own and is built
+every step: about 1,350 nodes a conversation on the tiny test model, and on
+an RTX 5090 slower than one stream (42 tok/s at 4, out of memory at 16).
+`JANIS_INKLING_ROWS=1` pools the rows (`inkling2/rows.go`): for each layer
+visit the conversations' keys and values are rows of one buffer, every
+row's next token at the same slot, and their convolution windows one
+[B, C, K] tensor. The attention, the cache writes and the convolutions are
+then a few nodes a visit for all the rows, and the step is recorded and
+replayed. Off by default until it is measured on a GPU.
+
+| Tiny model, CPU, a batched step | B=4 | B=8 | B=16 | B=32 |
+|---|---|---|---|---|
+| nodes, each conversation's caches | 6,411 | 10,751 | 19,466 | 36,884 |
+| nodes, pooled rows | 2,970 | 2,969 | 2,968 | 2,968 |
+| host ms, built every step, each conversation's caches | 5.9 | 10.8 | 22.4 | 46.7 |
+| host ms, pooled rows, replayed | 0.07 | 0.12 | 0.31 | 0.54 |
+
 MoE runs resident (`JANIS_MOE_RESIDENT=1`): every expert of a layer is
 stacked once on the device and the gather picks them by index
 (`ggml_mul_mat_id`), the shape of MoE on a GPU with room for the whole

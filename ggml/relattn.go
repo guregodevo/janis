@@ -60,7 +60,11 @@ func (b *Backend) StepFloats(pos int, f func(pos int) []float32, shape ...int) e
 	b.mu.Lock()
 	rs := b.rec0
 	b.mu.Unlock()
-	if rs == nil || rs.offs != nil {
+	if rs == nil {
+		return b.FromFloats(f(pos), shape...)
+	}
+	if rs.offs != nil {
+		rs.spoil("a position input of one row in a batched step") // StepRowFloats is the batch's
 		return b.FromFloats(f(pos), shape...)
 	}
 	if pos != rs.offset {
@@ -573,9 +577,10 @@ func (b *Backend) ConvTaps(window, taps engine.Tensor) engine.Tensor {
 	if w == nil {
 		return nil
 	}
-	return b.op(engine.F32, []int{1, 1, C_}, []*tensor{tw, w}, func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor {
-		sum := C.ggml_sum_rows(ctx, C.ggml_mul(ctx, f32(ctx, tw), w.t)) // ne (1, C)
-		return C.ggml_reshape_3d(ctx, sum, C.int64_t(C_), 1, 1)
+	B := tw.shape[0] // rows, each its own window (RelRows)
+	return b.op(engine.F32, []int{1, B, C_}, []*tensor{tw, w}, func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor {
+		sum := C.ggml_sum_rows(ctx, C.ggml_mul(ctx, f32(ctx, tw), w.t)) // ne (1, C, B)
+		return C.ggml_reshape_3d(ctx, sum, C.int64_t(C_), C.int64_t(B), 1)
 	})
 }
 
@@ -583,7 +588,15 @@ func (b *Backend) ConvTaps(window, taps engine.Tensor) engine.Tensor {
 // concat of the K-1 newest inputs, read where they are, and x.
 func (b *Backend) ShiftIn(window, x engine.Tensor) engine.Tensor {
 	tw, tx := as(window), as(x)
-	C_, K := tw.shape[1], tw.shape[2]
+	B, C_, K := tw.shape[0], tw.shape[1], tw.shape[2]
+	if B > 1 {
+		// B rows' windows in one concat, row j's input x's row j.
+		return b.op(engine.F32, []int{B, C_, K}, []*tensor{tw, tx}, func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor {
+			w := f32(ctx, tw)
+			newest := C.ggml_view_3d(ctx, w, C.int64_t(K-1), C.int64_t(C_), C.int64_t(B), w.nb[1], w.nb[2], w.nb[0])
+			return C.ggml_concat(ctx, newest, C.ggml_reshape_3d(ctx, contig(ctx, f32(ctx, tx)), 1, C.int64_t(C_), C.int64_t(B)), 0)
+		})
+	}
 	return b.op(engine.F32, []int{1, C_, K}, []*tensor{tw, tx}, func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor {
 		w := f32(ctx, tw)
 		newest := C.ggml_view_2d(ctx, w, C.int64_t(K-1), C.int64_t(C_), w.nb[1], w.nb[0])
@@ -633,6 +646,9 @@ func (b *Backend) ConvTapsDyn(window, static, dyn engine.Tensor) engine.Tensor {
 		b.mu.Unlock()
 	}
 	scale := float32(1 / math.Sqrt(float64(2*K+1)))
+	if B := tw.shape[0]; B > 1 {
+		return b.convTapsDynRows(tw, w, td, B, H, D, K, scale)
+	}
 	return b.op(engine.F32, []int{1, 1, C_}, []*tensor{tw, w, td, order}, func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor {
 		cK, cD, cH := C.int64_t(K), C.int64_t(D), C.int64_t(H)
 		d := C.ggml_get_rows(ctx, C.ggml_reshape_2d(ctx, contig(ctx, f32(ctx, td)), 1, cH*cK), order.t) // ne (1, H*K), newest last
@@ -640,6 +656,43 @@ func (b *Backend) ConvTapsDyn(window, static, dyn engine.Tensor) engine.Tensor {
 		win := C.ggml_reshape_3d(ctx, contig(ctx, f32(ctx, tw)), cK, cD, cH)
 		sum := C.ggml_scale(ctx, C.ggml_sum_rows(ctx, C.ggml_mul(ctx, win, filter)), C.float(scale)) // ne (1, D, H)
 		return C.ggml_reshape_3d(ctx, sum, C.int64_t(C_), 1, 1)
+	})
+}
+
+// convTapsDynRows is ConvTapsDyn for B rows, window [B, C, K] and dyn
+// [1, B, H*K]: the dynamic taps of every row put in the window's order by
+// one gather, then added to the static ones per row, as for one row.
+func (b *Backend) convTapsDynRows(tw, w, td *tensor, B, H, D, K int, scale float32) engine.Tensor {
+	key := [3]int{H, K, B}
+	b.mu.Lock()
+	order := b.lagOrderRows[key]
+	b.mu.Unlock()
+	if order == nil {
+		idx := make([]int32, B*H*K)
+		for j := 0; j < B; j++ {
+			for h := 0; h < H; h++ {
+				for k := 0; k < K; k++ {
+					idx[(j*H+h)*K+k] = int32((j*H+h)*K + K - 1 - k)
+				}
+			}
+		}
+		order = b.kept(as(b.FromInt32(idx, B*H*K)))
+		b.mu.Lock()
+		if b.lagOrderRows == nil {
+			b.lagOrderRows = map[[3]int]*tensor{}
+		}
+		b.lagOrderRows[key] = order
+		b.mu.Unlock()
+	}
+	return b.op(engine.F32, []int{1, B, H * D}, []*tensor{tw, w, td, order}, func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor {
+		cK, cD, cH, cB := C.int64_t(K), C.int64_t(D), C.int64_t(H), C.int64_t(B)
+		d := C.ggml_get_rows(ctx, C.ggml_reshape_2d(ctx, contig(ctx, f32(ctx, td)), 1, cB*cH*cK), order.t) // ne (1, B*H*K), newest last
+		win := C.ggml_reshape_4d(ctx, contig(ctx, f32(ctx, tw)), cK, cD, cH, cB)
+		// Each row's dynamic taps for each of its channels, then the static
+		// ones added: the filter of one row, B times.
+		filter := C.ggml_add(ctx, C.ggml_repeat(ctx, C.ggml_reshape_4d(ctx, d, cK, 1, cH, cB), win), w.t) // ne (K, D, H, B)
+		sum := C.ggml_scale(ctx, C.ggml_sum_rows(ctx, C.ggml_mul(ctx, win, filter)), C.float(scale))      // ne (1, D, H, B)
+		return C.ggml_reshape_3d(ctx, sum, cH*cD, cB, 1)
 	})
 }
 

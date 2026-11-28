@@ -1,0 +1,257 @@
+//go:build ggml
+
+package ggml
+
+/*
+#include "ggml.h"
+#include "ggml-backend.h"
+*/
+import "C"
+
+import (
+	"fmt"
+	"os"
+
+	"github.com/guregodevo/janis/engine"
+)
+
+// A batched Inkling 2 step read each conversation's own caches: per layer
+// visit and per conversation, the cache appends, the bias gather, the
+// scores, the softmax and the product with the values, about forty
+// kernels a conversation a visit, every one recorded and launched (a step
+// of 16 rows of the published model, 48 visits, was 165 ms at 26% GPU
+// busy on an RTX 5090, 2026-11-28). A pool keeps the B rows of a visit in
+// one buffer with every row's next token at the same slot: a row's keys
+// end where the others' do, its first slots empty when it is shorter. The
+// distance from the query to a slot is then the same in every row, and
+// one gather of the bias, one k·q, one softmax with a [B, n] mask and one
+// v·scores read every row.
+
+// RelPool makes a pool of B rows of room slots (engine.RelRows): the keys
+// as a cache of their type (Q8_0 under JANIS_KV=q8_0), the values f16 and
+// kept tokens innermost, as RelAttendPool multiplies by them.
+func (b *Backend) RelPool(ks, vs []engine.Tensor, at, room int) (engine.Tensor, engine.Tensor) {
+	B := len(ks)
+	var G, D int
+	for _, k := range ks {
+		if k != nil {
+			s := as(k).shape
+			G, D = s[1], s[3]
+			break
+		}
+	}
+	if G == 0 {
+		panic("ggml: a pool of rows that hold nothing")
+	}
+	shape := []int{B, G, room, D}
+	kp := b.poolBuffer(shape, false, b.cacheType(shape, false))
+	vp := b.poolBuffer(shape, true, C.GGML_TYPE_F16)
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.rec0 != nil {
+		b.rec0.spoil("a pool made while a step is recorded")
+	}
+	if b.rec == nil {
+		b.newRec()
+	}
+	for j := range ks {
+		if ks[j] == nil {
+			continue
+		}
+		n := as(ks[j]).shape[2]
+		b.writeCacheRowAt(kp.grp, as(ks[j]), j, at-n)
+		b.writeCacheRowAt(vp.grp, as(vs[j]), j, at-n)
+	}
+	return kp, vp
+}
+
+// RelPoolWrite writes k, v [1, B, G, D] at the slot of every row
+// (engine.RelRows): one set_rows for the keys, one for the values.
+func (b *Backend) RelPoolWrite(kp, vp, k, v, slot, cols engine.Tensor) {
+	tkp, tvp, tk, tv, ts, tc := as(kp), as(vp), as(k), as(v), as(slot), as(cols)
+	B, G, D := tk.shape[1], tk.shape[2], tk.shape[3]
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.rec == nil {
+		b.newRec()
+	}
+	ctx := b.rec
+	cD, cG, cB := C.int64_t(D), C.int64_t(G), C.int64_t(B)
+	var src *C.struct_ggml_tensor
+	if tkp.kv8() {
+		src = C.ggml_cont(ctx, q8Source(ctx, tk))
+	} else {
+		src = C.ggml_cont(ctx, f32(ctx, tk))
+	}
+	src = C.ggml_reshape_4d(ctx, src, cD, 1, cG, cB) // ne (D, 1, G, B): a row a slot
+	b.extra = append(b.extra, C.ggml_set_rows(ctx, tkp.grp.base, src, C.ggml_reshape_3d(ctx, ts.t, 1, 1, 1)))
+	// Values, tokens innermost: element (slot, d, g, j) is
+	// slot + room*(d + D*(g + G*j)), the i-th of v's in order at slot + room*i.
+	base := tvp.grp.base
+	dst := C.ggml_view_2d(ctx, base, 1, C.int64_t(numel(shapeOf(base))), base.nb[0], 0)
+	C.ggml_backend_view_init(dst)
+	vs := C.ggml_reshape_2d(ctx, C.ggml_cont(ctx, f32(ctx, tv)), 1, cD*cG*cB)
+	b.extra = append(b.extra, C.ggml_set_rows(ctx, dst, vs, tc.t))
+	b.extraDeps = append(b.extraDeps, tk, tv, ts, tc, tkp, tvp)
+}
+
+// RelAttendPool is RelAttend for the B rows of a pool (engine.RelRows):
+// the bias of each head at each distance for every row in one matmul, one
+// gather by the slots' distances (the same in every row), then one k·q,
+// one softmax with each row's mask and the sink, and one v·scores.
+func (b *Backend) RelAttendPool(q, kp, vp, rel, relProj, sinks, idx, hidden engine.Tensor, from, to int, scale, relScale float32) engine.Tensor {
+	tq, tkp, tvp, tr, tsk, ti, th := as(q), as(kp), as(vp), as(rel), as(sinks), as(idx), as(hidden)
+	tp := as(relProj)
+	dr, R1 := tp.shape[0], tp.shape[1]
+	proj := b.madeOf(tp, fmt.Sprintf("T*%g", relScale), func(v []float32) ([]float32, []int) {
+		out := make([]float32, len(v))
+		for k := 0; k < dr; k++ {
+			for n := 0; n < R1; n++ {
+				out[n*dr+k] = v[k*R1+n] * relScale
+			}
+		}
+		return out, []int{R1, dr}
+	})
+	B, H, D := tq.shape[0], tq.shape[1], tq.shape[3]
+	G := tkp.shape[1]
+	per := H / G
+	n := to - from
+	zero := b.zeroSinks(H)
+	f32read := os.Getenv("JANIS_GGML_REL_F32") == "1"
+	return b.op(engine.F32, []int{B, H, 1, D}, []*tensor{tq, tkp, tvp, tr, tp, proj, tsk, ti, th, zero}, func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor {
+		cn, cH, cG, cper, cD, cB := C.int64_t(n), C.int64_t(H), C.int64_t(G), C.int64_t(per), C.int64_t(D), C.int64_t(B)
+		// The slots from.. of every row: the keys ne (D, n, G, B), the
+		// values tokens innermost ne (n, D, G, B).
+		kb, vb := tkp.grp.base, tvp.grp.base
+		kk := C.ggml_view_4d(ctx, kb, cD, cn, cG, cB, kb.nb[1], kb.nb[2], kb.nb[3], C.size_t(from)*C.size_t(kb.nb[1]))
+		C.ggml_backend_view_init(kk)
+		vT := C.ggml_view_4d(ctx, vb, cn, cD, cG, cB, vb.nb[1], vb.nb[2], vb.nb[3], C.size_t(from)*C.size_t(vb.nb[0]))
+		C.ggml_backend_view_init(vT)
+		if f32read {
+			// For tests, as RelAttend: the query is not rounded to f16.
+			if tkp.kv8() {
+				kk = C.ggml_cast(ctx, kk, C.GGML_TYPE_F32)
+			} else {
+				kk = C.ggml_cast(ctx, C.ggml_cont(ctx, kk), C.GGML_TYPE_F32)
+			}
+			vT = C.ggml_cast(ctx, C.ggml_cont(ctx, vT), C.GGML_TYPE_F32)
+		}
+		var pT *C.struct_ggml_tensor
+		if proj != nil {
+			pT = proj.t
+		} else {
+			pT = C.ggml_scale(ctx, C.ggml_cont(ctx, C.ggml_transpose(ctx, f32(ctx, tp))), C.float(relScale))
+		}
+		// The bias of each row's heads at each distance, ne (H*B, extent+1),
+		// less each row's sink logit (RelAttend), then each slot's: rows of
+		// that table by the slot's distance, ne (H*B, n), turned to
+		// (n, 1, H, B).
+		rows := C.ggml_mul_mat(ctx, C.ggml_reshape_2d(ctx, contig(ctx, f32(ctx, tr)), C.int64_t(dr), cH*cB), pT)
+		rows = C.ggml_sub(ctx, rows, C.ggml_reshape_2d(ctx, contig(ctx, f32(ctx, tsk)), cH*cB, 1))
+		bias := C.ggml_get_rows(ctx, C.ggml_reshape_3d(ctx, rows, cH*cB, C.int64_t(R1), 1), C.ggml_reshape_2d(ctx, ti.t, cn, 1))
+		bias = C.ggml_reshape_4d(ctx, C.ggml_cont(ctx, C.ggml_transpose(ctx, C.ggml_reshape_2d(ctx, bias, cH*cB, cn))), cn, 1, cH, cB)
+		qq := C.ggml_reshape_4d(ctx, contig(ctx, f32(ctx, tq)), cD, cper, cG, cB)
+		kq := C.ggml_reshape_4d(ctx, C.ggml_mul_mat(ctx, kk, qq), cn, 1, cH, cB) // ne (n, per, G, B) -> (n, 1, H, B)
+		scores := C.ggml_add(ctx, C.ggml_scale(ctx, kq, C.float(scale)), bias)
+		p := C.ggml_soft_max_ext(ctx, scores, th.t, 1, 0) // th ne (n, 1, 1, B)
+		C.ggml_soft_max_add_sinks(p, zero.t)
+		out := C.ggml_mul_mat(ctx, vT, C.ggml_reshape_4d(ctx, p, cn, cper, cG, cB)) // ne (D, per, G, B)
+		return C.ggml_reshape_4d(ctx, out, cD, 1, cH, cB)
+	})
+}
+
+// RelPoolRow is row j's slots from..to-1 of a pool as a key and a value
+// cache of their own (engine.RelRows), in buffers with room as
+// appendCache makes them, whose first token is at position first.
+func (b *Backend) RelPoolRow(kp, vp engine.Tensor, j, from, to, first int) (engine.Tensor, engine.Tensor) {
+	n := to - from
+	if n <= 0 {
+		return nil, nil
+	}
+	return b.poolRowCache(as(kp), j, from, n, first, false), b.poolRowCache(as(vp), j, from, n, first, true)
+}
+
+func (b *Backend) poolRowCache(p *tensor, j, from, n, first int, vt bool) *tensor {
+	G, D := p.shape[1], p.shape[3]
+	shape := []int{1, G, n, D}
+	row := b.kv8Op(p, shape, func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor {
+		base := p.grp.base
+		off := C.size_t(j) * C.size_t(base.nb[3])
+		if p.grp.vt {
+			v := C.ggml_view_4d(ctx, base, C.int64_t(n), C.int64_t(D), C.int64_t(G), 1, base.nb[1], base.nb[2], base.nb[3], off+C.size_t(from)*C.size_t(base.nb[0]))
+			return C.ggml_cont(ctx, C.ggml_permute(ctx, v, 1, 0, 2, 3))
+		}
+		v := C.ggml_view_4d(ctx, base, C.int64_t(D), C.int64_t(n), C.int64_t(G), 1, base.nb[1], base.nb[2], base.nb[3], off+C.size_t(from)*C.size_t(base.nb[1]))
+		if p.kv8() {
+			return contQ8(ctx, v)
+		}
+		return C.ggml_cont(ctx, v)
+	})
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	grp := b.newCacheBuffer(shape, 2, vt, first)
+	b.writeCache(grp, row, 0)
+	out := &tensor{shape: shape, dt: engine.F16, grp: grp, cacheLen: n}
+	memMu.Lock()
+	grp.refs++
+	memMu.Unlock()
+	out.t = b.cacheView(grp, shape)
+	b.mu.Unlock()
+	b.track(out)
+	b.mu.Lock()
+	return out
+}
+
+// PadRows is padDecode (engine.RelRows): on where steps are recorded.
+func (b *Backend) PadRows() bool { return b.padDecode() }
+
+// StepRowInts is f(offsets) as an I32 tensor of shape (engine.RelRows):
+// in a batched step being recorded, an input filled with f of each run's
+// offsets.
+func (b *Backend) StepRowInts(offsets []int, f func([]int) []int32, shape ...int) engine.Tensor {
+	b.mu.Lock()
+	rs := b.rec0
+	b.mu.Unlock()
+	if rs == nil || rs.offs == nil {
+		return b.FromInt32(f(offsets), shape...)
+	}
+	t := b.replayInput(engine.I32, shape...)
+	setInt32(t, f(rs.offs))
+	b.mu.Lock()
+	rs.rowIns = append(rs.rowIns, rowInput{t: t, ints: f})
+	b.mu.Unlock()
+	return t
+}
+
+// StepRowFloats is StepRowInts for F32 (engine.RelRows).
+func (b *Backend) StepRowFloats(offsets []int, f func([]int) []float32, shape ...int) engine.Tensor {
+	b.mu.Lock()
+	rs := b.rec0
+	b.mu.Unlock()
+	if rs == nil || rs.offs == nil {
+		return b.FromFloats(f(offsets), shape...)
+	}
+	t := b.replayInput(engine.F32, shape...)
+	setFloat32(t, f(rs.offs))
+	b.mu.Lock()
+	rs.rowIns = append(rs.rowIns, rowInput{t: t, floats: f})
+	b.mu.Unlock()
+	return t
+}
+
+// rowInput is a batched step's input made of the rows' offsets.
+type rowInput struct {
+	t      *tensor
+	ints   func([]int) []int32
+	floats func([]int) []float32
+}
+
+func (in rowInput) fill(offs []int) {
+	if in.ints != nil {
+		setInt32(in.t, in.ints(offs))
+	} else {
+		setFloat32(in.t, in.floats(offs))
+	}
+}
+
+var _ engine.RelRows = (*Backend)(nil)

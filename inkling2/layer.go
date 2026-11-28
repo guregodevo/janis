@@ -295,9 +295,13 @@ func (l *Layer) forwardRows(c *ctx, h engine.Tensor, blocks []engine.Tensor, cac
 	cfg := masks[0].cfg
 	eps := cfg.Eps
 	n := h.Shape()[1] / len(caches) // tokens of each conversation
+	_, pool := pooledRows(caches)
 	for _, cache := range caches {
-		if l.Sliding {
-			cache.trim(cfg.Window)
+		if pool == nil {
+			cache.own() // lent to a batch of other rows: back first
+		}
+		if l.Sliding && pool == nil {
+			cache.trim(cfg.Window) // a pool reads only the window
 		}
 		cache.begin(n)
 	}

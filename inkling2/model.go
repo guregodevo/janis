@@ -117,6 +117,9 @@ func LoadModel(b engine.Backend, st *safetensors.File, cfg Config) (*Model, erro
 		// Such a backend computes in float32 whatever the checkpoint holds:
 		// a cast to the checkpoint's dtype and back is two copies a use.
 		c.dtype = engine.F32
+		if rowsOn() {
+			c.rows, _ = b.(engine.RelRows)
+		}
 	}
 	c.one = b.FromFloats([]float32{1}, 1)
 	if cfg.StreamExperts {
