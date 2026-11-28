@@ -176,3 +176,18 @@ func TestEvalWritesTheScore(t *testing.T) {
 		t.Fatal("no --out was not refused")
 	}
 }
+
+func TestFailuresPrintsTheCounts(t *testing.T) {
+	dir := t.TempDir()
+	p := writeScore(t, dir, "s.json", true, false, false)
+	var out bytes.Buffer
+	if err := evalCmd([]string{"failures", "--each", "1", p}, &out); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(out.String(), "wrong 2/3: at cap 0, finished wrong 2\n") || strings.Count(out.String(), "problem ") != 1 {
+		t.Fatalf("%s", out.String())
+	}
+	if err := evalCmd([]string{"failures"}, &bytes.Buffer{}); err == nil {
+		t.Fatal("no score file and no error")
+	}
+}

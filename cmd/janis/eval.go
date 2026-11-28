@@ -25,6 +25,9 @@ func evalCmd(args []string, out io.Writer) error {
 	if len(args) > 0 && args[0] == "compare" {
 		return compareCmd(args[1:], out)
 	}
+	if len(args) > 0 && args[0] == "failures" {
+		return failuresCmd(args[1:], out)
+	}
 	fs := flag.NewFlagSet("eval", flag.ContinueOnError)
 	u := fs.String("url", defaultURL, "the janis server")
 	model := fs.String("model", "", "the model to ask (none: the one the server has loaded)")
@@ -100,6 +103,27 @@ func compareCmd(args []string, out io.Writer) error {
 		fmt.Fprintf(out, "gained %d  lost %d  p %.4f  %s  (one-sided exact sign test, alpha %g)\n\n", p.Gained, p.Lost, p.P, v, *alpha)
 	}
 	fmt.Fprintln(out, verdict)
+	return nil
+}
+
+// failuresCmd prints what a score's wrong answers show: the counts, and a
+// sample of each kind spread over the whole set, short enough for a model to
+// read where the score file is not.
+func failuresCmd(args []string, out io.Writer) error {
+	fs := flag.NewFlagSet("eval failures", flag.ContinueOnError)
+	each := fs.Int("each", 10, "wrong answers shown of each kind: at the cap, finished wrong")
+	chars := fs.Int("chars", 600, "the last characters of each one's tail")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() != 1 {
+		return errors.New("janis eval failures [--each 10] [--chars 600] SCORE.json")
+	}
+	var s evals.Score
+	if err := readJSON(fs.Arg(0), &s); err != nil {
+		return err
+	}
+	fmt.Fprint(out, evals.Failures(s, *each, *chars))
 	return nil
 }
 
