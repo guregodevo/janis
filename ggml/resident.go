@@ -176,6 +176,14 @@ var residentTimer struct {
 	t *time.Timer
 }
 
+// LogResident prints what is held now, after what, with JANIS_GGML_MEMLOG=1
+// (a slot's prefill and join on fixed rows: where a batch's memory grows).
+func (b *Backend) LogResident(after string) {
+	if memLog {
+		fmt.Fprintf(os.Stderr, "ggml resident after %s: %s\n", after, b.Resident())
+	}
+}
+
 // logResident arms the timer. Called at every flush.
 func (b *Backend) logResident() {
 	if !memLog {

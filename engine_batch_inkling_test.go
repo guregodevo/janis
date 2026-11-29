@@ -51,8 +51,10 @@ func withParallel(t *testing.T, n int) {
 // session, unless that session reads pictures. Three replies begun on the
 // slots and stepped by StepChats, each dropped from the batch when done as
 // the server's loop drops it, are the replies of sessions decoding alone.
-// JANIS_FIXED_ROWS=1 is Qwen3.5's: on Inkling 2 the slots decode as
-// without it. The same with JANIS_INKLING_ROWS=1, the rows pooled on a
+// JANIS_FIXED_ROWS=1 holds no row on Inkling 2's per-conversation batch:
+// the slots decode as without it unless the rows are pooled
+// (TestOnFixedRowsInklingRepliesThatJoinAndLeaveAreTheRepliesAlone). The
+// same with JANIS_INKLING_ROWS=1, the rows pooled on a
 // backend that pools them (ggml): each change of the replies takes them
 // back from the batch (Engine.settleSlots); and with the steps recorded
 // as well (JANIS_GGML_REPLAY=cpu), where the backend records them: each
@@ -80,10 +82,10 @@ func inklingSlotsTogether(t *testing.T, replay bool) {
 	}
 	old := fixedRows
 	fixedRows = true
-	t.Cleanup(func() { fixedRows = old })
-	if e.fixedRowsOn() {
-		t.Error("fixed rows are on for Inkling 2")
+	if got := e.fixedRowsOn(); got != m.PoolsRows() {
+		t.Errorf("JANIS_FIXED_ROWS=1: fixed rows on %v for Inkling 2, its rows pooled %v", got, m.PoolsRows())
 	}
+	fixedRows = old
 	e.slotSessions()
 	if _, ok := e.slotDecoder.(*inkling2.BatchDecoder); !ok {
 		t.Fatalf("the slots decode with %T", e.slotDecoder)
@@ -159,3 +161,94 @@ func inklingSlotsTogether(t *testing.T, replay bool) {
 type noDrafts struct{}
 
 func (noDrafts) Propose(engine.Backend, int32, []qwen.LayerCache) []int32 { return nil }
+
+// ON FIXED ROWS, INKLING 2'S REPLIES THAT JOIN AND LEAVE ARE THE REPLIES
+// ALONE.
+//
+// JANIS_FIXED_ROWS=1 with JANIS_INKLING_ROWS=1 on a backend that pools
+// rows (ggml: JANIS_BACKEND=ggml with -tags ggml on a Mac), the step
+// recorded (JANIS_GGML_REPLAY=cpu): three slots, four replies begun one a
+// step as the server begins them, of 3 to 14 tokens of prompt, past the
+// tiny model's window of 8 and inside it; the first ends while the others
+// decode and its slot takes the fourth. The rows are pooled once: each
+// reply after the first joins its slot's row in place (Engine.beginSlot:
+// qwen.Reclaim, BeginLate, qwen.Relend), a reply that ends leaves it
+// (finishSlot settles nothing), and every step after the first is the
+// recorded one run again. Each reply is the one a session generates alone,
+// the attention read in f32.
+func TestOnFixedRowsInklingRepliesThatJoinAndLeaveAreTheRepliesAlone(t *testing.T) {
+	t.Setenv("JANIS_INKLING_ROWS", "1")
+	t.Setenv("JANIS_GGML_REPLAY", "cpu")
+	t.Setenv("JANIS_GGML_REL_F32", "1")
+	e, m := inklingEngine(t)
+	if !m.PoolsRows() {
+		t.Skip("the backend does not pool rows: JANIS_BACKEND=ggml with -tags ggml")
+	}
+	withParallel(t, 3)
+	old := fixedRows
+	fixedRows = true
+	t.Cleanup(func() { fixedRows = old })
+	if !e.fixedRowsOn() {
+		t.Fatal("fixed rows are off for Inkling 2 on pooled rows")
+	}
+	mlxComputeMu.Lock()
+	e.slotSessions()
+	mlxComputeMu.Unlock()
+	prompts := []struct {
+		ids  []int32
+		gen  int
+		slot int
+	}{
+		{[]int32{5, 17, 3}, 5, 0},
+		{[]int32{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11}, 14, 1},
+		{[]int32{9, 40, 3, 99, 42, 7, 1, 2, 3, 4, 5, 6, 7, 8}, 12, 2},
+		{[]int32{8, 6, 4, 2, 1, 3}, 9, 0},
+	}
+	got := make([][]int32, len(prompts))
+	var live []*chatGen
+	next := 0
+	ran := map[string]int{}
+	for steps := 0; next < len(prompts) || len(live) > 0; steps++ {
+		if steps > 100 {
+			t.Fatal("the replies do not end")
+		}
+		if next < len(prompts) && !e.slotBusy[prompts[next].slot] {
+			p := prompts[next]
+			mlxComputeMu.Lock()
+			g := e.beginSlot(p.slot, p.ids, p.gen, qwen.SampleParams{})
+			mlxComputeMu.Unlock()
+			if g == nil {
+				t.Fatalf("reply %d did not begin", next)
+			}
+			live = append(live, &chatGen{slot: p.slot, g: g})
+			next++
+		}
+		rs := make([]Reply, len(live))
+		for i, c := range live {
+			rs[i] = c
+		}
+		e.StepChats(rs)
+		ran[e.slotDecoder.Ran()]++
+		for i := len(live) - 1; i >= 0; i-- {
+			if c := live[i]; c.Done() {
+				for j, p := range prompts {
+					if p.slot == c.slot && got[j] == nil && j < next {
+						got[j] = e.finishSlot(c)
+						break
+					}
+				}
+				live = append(live[:i], live[i+1:]...)
+			}
+		}
+	}
+	t.Logf("steps %v", ran)
+	if ran["record"] != 1 || ran["plain"] != 0 {
+		t.Errorf("the steps ran %v, want one recording (a pool records its step) and the others replayed", ran)
+	}
+	for i, p := range prompts {
+		want := m.NewBatchSession().Generate(e.bk, p.ids, p.gen, qwen.SampleParams{})
+		if fmt.Sprint(got[i]) != fmt.Sprint(want) {
+			t.Errorf("reply %d: on fixed rows %v, alone %v", i, got[i], want)
+		}
+	}
+}

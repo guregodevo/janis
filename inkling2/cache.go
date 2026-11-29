@@ -1,6 +1,11 @@
 package inkling2
 
-import "github.com/guregodevo/janis/engine"
+import (
+	"os"
+
+	"github.com/guregodevo/janis/engine"
+	"github.com/guregodevo/janis/qwen"
+)
 
 // convSlots is the number of short convolutions in a layer: the keys', the
 // values', the one after attention and the one after the MLP.
@@ -36,6 +41,11 @@ type VisitCache struct {
 
 	marks map[int]visitMark
 
+	// upTo is the most tokens the conversation holds by the end of the
+	// reply being decoded, 0 when not told (qwen.LengthHinter): a full
+	// visit's ring on fixed rows is made long enough for it.
+	upTo int
+
 	// last is what the last forward of more than one token read, kept so
 	// the cache can be cut back inside it: a run of drafted tokens is
 	// verified in one pass, and the ones the model would not have written
@@ -68,6 +78,29 @@ type visitSpan struct {
 type visitMark struct {
 	k, v engine.Tensor
 	conv [convSlots]engine.Tensor
+	// hk, hv are k and v in host memory instead (hostMarks): what a
+	// sliding layer keeps of its window at a mark, read only when a turn
+	// returns there.
+	hk, hv engine.HostCopy
+}
+
+// kept reports whether the mark holds the window its keys were dropped
+// from, on the device or in host memory.
+func (m visitMark) kept() bool { return m.k != nil || m.hk != nil }
+
+// hostMarks (JANIS_INKLING_HOST_MARKS=1) keeps a sliding layer's window at
+// a mark in host memory: 160 MiB a conversation on the device for Inkling
+// 2 Mini, read back only when a turn returns to the mark.
+var hostMarks = os.Getenv("JANIS_INKLING_HOST_MARKS") == "1"
+
+// window is the mark's window on the device, made again from host memory
+// when it was kept there.
+func (m visitMark) window(b engine.Backend) (engine.Tensor, engine.Tensor) {
+	if m.hk != nil {
+		hk := b.(engine.HostKeeper)
+		return hk.FromHost(m.hk), hk.FromHost(m.hv)
+	}
+	return m.k, m.v
 }
 
 func (c *VisitCache) Len() int { return c.steps }
@@ -78,7 +111,7 @@ func (c *VisitCache) CanTruncate(n int) bool {
 	}
 	if c.rel != nil && n < c.reach() {
 		m, ok := c.marks[n]
-		return ok && m.k != nil // the keys it reads were dropped, unless it kept them
+		return ok && m.kept() // the keys it reads were dropped, unless it kept them
 	}
 	if c.last != nil && n > c.steps-c.last.n {
 		return true
@@ -134,10 +167,11 @@ func (c *VisitCache) Truncate(b engine.Backend, n int) {
 	if m, ok := c.marks[n]; ok && c.rel != nil && n >= c.reach() {
 		k, v := c.cut(b, n)
 		c.K, c.V, c.Conv, c.steps = k, v, m.conv, n
-	} else if ok && c.rel != nil && m.k != nil {
+	} else if ok && c.rel != nil && m.kept() {
 		// The window the mark kept: the keys from its start.
-		c.K, c.V, c.Conv, c.steps = m.k, m.v, m.conv, n
-		c.first = n - m.k.Shape()[2]
+		k, v := m.window(b)
+		c.K, c.V, c.Conv, c.steps = k, v, m.conv, n
+		c.first = n - k.Shape()[2]
 	} else if ok && c.rel == nil {
 		c.K, c.V, c.Conv, c.steps = m.k, m.v, m.conv, n
 	} else {
@@ -278,7 +312,7 @@ func (c *VisitCache) keepMarks(first int) {
 	}
 	reach := func(at int) int { return max(0, at-(c.window-1)) }
 	for at, m := range c.marks {
-		if reach(at) >= first || m.k != nil {
+		if reach(at) >= first || m.kept() {
 			continue
 		}
 		if at != latest || reach(at) < c.first || c.K == nil {
@@ -288,6 +322,16 @@ func (c *VisitCache) keepMarks(first int) {
 		lo, b := reach(at), c.rel.(engine.Backend)
 		m.k = c.rel.TrimFront(b.Slice(c.K, 2, 0, at-c.first), lo-c.first)
 		m.v = c.rel.TrimFront(b.Slice(c.V, 2, 0, at-c.first), lo-c.first)
+		if hk, ok := b.(engine.HostKeeper); ok && hostMarks {
+			if m.hk, m.hv = hk.ToHost(m.k), hk.ToHost(m.v); m.hk != nil && m.hv != nil {
+				if fr, ok := b.(engine.Freer); ok {
+					fr.Free(m.k, m.v)
+				}
+				m.k, m.v = nil, nil
+			} else {
+				m.hk, m.hv = nil, nil
+			}
+		}
 		c.marks[at] = m
 	}
 }
@@ -363,9 +407,86 @@ func (c *VisitCache) Settle(rp engine.StepReplayer, n int) {
 }
 
 // own takes the cache back from the batch it is lent to, and with it every
-// other row of that batch (rowBatch.release).
+// other row of that batch (rowBatch.release); on fixed rows, its row
+// alone (rowBatch.takeRow).
 func (c *VisitCache) own() {
 	if c.lent != nil {
-		c.lent.batch.release()
+		c.lent.batch.takeRow(c.lent.row)
+	}
+}
+
+// WillReach keeps the most tokens the conversation holds by the end of
+// its reply (qwen.LengthHinter).
+func (c *VisitCache) WillReach(tokens int) { c.upTo = tokens }
+
+// Lent reports whether the cache is a row of a batch (qwen.Relend).
+func (c *VisitCache) Lent() bool { return c.lent != nil }
+
+// CanJoin: sib is a row of a batch on fixed rows, of rows rows, whose row
+// j holds no conversation, and the cache fits the visit's pool: its keys,
+// the window's on a sliding visit, leave a slot for the next token
+// (qwen.RowJoiner).
+func (c *VisitCache) CanJoin(b engine.Backend, sib qwen.LayerCache, j, rows int) bool {
+	s, ok := sib.(*VisitCache)
+	if !ok || s.lent == nil || c.lent != nil || c.rel == nil || c.K == nil || c.V == nil {
+		return false
+	}
+	rb := s.lent.batch
+	if rb.gone || !rb.fixed || len(rb.rows) != rows || rb.rows[j] != nil {
+		return false
+	}
+	if _, ok := b.(engine.RowWriter); !ok {
+		return false
+	}
+	vr := rb.visits[s.lent.visit]
+	held := c.K.Shape()[2]
+	if held != c.steps-c.first {
+		return false
+	}
+	for slot := range c.Conv {
+		if (c.Conv[slot] == nil) != (vr.conv[slot] == nil) {
+			return false
+		}
+	}
+	if vr.window > 0 {
+		held = min(held, vr.window-1)
+	} else if c.upTo >= vr.room {
+		return false // the ring would fill before the reply ends
+	}
+	return held < vr.room
+}
+
+// Join writes the cache into row j of sib's batch, its keys and values
+// ending at the batch's next slot and its convolution windows at row j,
+// and lends it there: the batch's pools and its recorded step stay
+// (qwen.RowJoiner). A sliding visit keeps only its window, as poolRows.
+func (c *VisitCache) Join(b engine.Backend, sib qwen.LayerCache, j int) {
+	l := sib.(*VisitCache).lent
+	rb, vr := l.batch, l.batch.visits[l.visit]
+	s := vr.at + rb.t
+	if vr.window > 0 {
+		c.window = vr.window
+		c.keepMarks(c.steps)
+		c.dropFront(vr.window, c.K.Shape()[2]-(vr.window-1))
+	}
+	held := c.K.Shape()[2]
+	rb.c.rows.RelPoolSetRow(vr.kp, vr.vp, c.K, c.V, j, s)
+	vr.starts[j] = s - held
+	w := b.(engine.RowWriter)
+	for slot, win := range vr.conv {
+		if win != nil {
+			w.WriteRow(win, j, c.Conv[slot])
+		}
+	}
+	homes := []engine.Tensor{c.K, c.V}
+	c.K, c.V, c.Conv, c.last = nil, nil, [convSlots]engine.Tensor{}, nil
+	c.lent = &rowLent{batch: rb, row: j, visit: l.visit}
+	if rb.rows[j] == nil {
+		rb.rows[j] = make([]qwen.LayerCache, len(rb.visits))
+	}
+	rb.rows[j][l.visit] = c
+	rb.base[j] = c.steps - rb.t
+	if fr, ok := b.(engine.Freer); ok {
+		fr.Free(homes...) // written into the pool now
 	}
 }

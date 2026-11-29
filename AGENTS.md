@@ -67,6 +67,6 @@ Batched decode on pooled sliding rings is not always bit-identical to a step alo
 | Family | Batched decode | Measured share of the ceiling |
 |---|---|---|
 | `qwen35` (Qwen3.5, Qwen3.8) | yes (`qwen35.BatchDecoder`) | not measured against a ceiling |
-| `inkling2` (Inkling 2) | pooled rows, recorded (`JANIS_INKLING_ROWS=1`, #83); per-conversation rows without it (#75) | RTX 5090: 1 stream 18%; pooled 4 and 8 streams 25% (161, 196 tok/s); per-conversation 6%. With Q8_0 8-bit experts, flat convolutions and parallel sampling (opt-in): a decode step of 32 rows 45% (611 tok/s); the server's sweep at 32 requests 19% (258 tok/s), prefill and rows joining or ending the rest |
+| `inkling2` (Inkling 2) | pooled rows, recorded (`JANIS_INKLING_ROWS=1`, #83); per-conversation rows without it (#75) | RTX 5090: 1 stream 18%; pooled 4 and 8 streams 25% (161, 196 tok/s); per-conversation 6%. With Q8_0 8-bit experts, flat convolutions and parallel sampling (opt-in): a decode step of 32 rows 45% (611 tok/s); the server's sweep at 32 requests 19% (258 tok/s), prefill and rows joining or ending the rest. With fixed rows and host marks (`JANIS_FIXED_ROWS=1 JANIS_INKLING_HOST_MARKS=1`): 32 requests 26% (349 tok/s, $0.40/M at $0.50/h), 40 requests 24% (373 tok/s, $0.37/M) |
 | `qwen` (Qwen3) | no | — |
 | `gemma` | no | — |

@@ -25,6 +25,21 @@ type Tensor interface {
 	Shape() []int
 }
 
+// HostKeeper moves a tensor's bytes to host memory and back, for what is
+// kept but seldom read (a sliding layer's window at a mark). ToHost
+// returns nil for a tensor it cannot make again as it was.
+type HostKeeper interface {
+	ToHost(t Tensor) HostCopy
+	FromHost(h HostCopy) Tensor
+}
+
+// DeviceMemory reports the device's free bytes, -1 when the backend
+// cannot tell (the CPU).
+type DeviceMemory interface{ DeviceFree() int64 }
+
+// HostCopy is a tensor's bytes in host memory (HostKeeper).
+type HostCopy interface{ Size() int }
+
 // AsyncEvaler is implemented by backends that can schedule evaluation without
 // blocking the caller, so the decode loop can build the next step while the GPU
 // works on the current one. Optional; callers fall back to Eval.
@@ -545,6 +560,10 @@ type RelRows interface {
 	// the range is empty. A slot past the pool's room is at its place mod
 	// room (a ring).
 	RelPoolRow(kp, vp Tensor, j, from, to, first int) (k, v Tensor)
+	// RelPoolSetRow writes k and v [1, G, n, D] into row j of a pool at the
+	// slots end-n..end-1, each at its place mod room, now: a conversation
+	// joining a batch's row while the other rows stay.
+	RelPoolSetRow(kp, vp, k, v Tensor, j, end int)
 	// PadRows reports whether a batched step computed as usual reads the
 	// slots a recorded one reads, the bucket's: the two then give the same
 	// bits whichever ran. Off, a sliding layer reads from its window's

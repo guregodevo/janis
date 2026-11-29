@@ -303,7 +303,9 @@ func (l *Layer) forwardRows(c *ctx, h engine.Tensor, blocks []engine.Tensor, cac
 		if l.Sliding && pool == nil {
 			cache.trim(cfg.Window) // a pool reads only the window
 		}
-		cache.begin(n)
+		if pool == nil || cache.lent != nil {
+			cache.begin(n) // not a fixed row's with no conversation, which stays
+		}
 	}
 	hf := c.f32(h)
 	normed := c.rms(hf, defaultEps)
@@ -371,7 +373,9 @@ func (l *Layer) forwardRows(c *ctx, h engine.Tensor, blocks []engine.Tensor, cac
 	x = l.MLP.Forward(c, c.model(l.PostNorm.Forward(c, x)))
 	x = c.shortConvRows(x, l.MLPConv, caches, 3)
 	for _, cache := range caches {
-		cache.steps += n
+		if pool == nil || cache.lent != nil {
+			cache.steps += n
+		}
 	}
 	return c.model(c.Add(residual, c.f32(x))), blocks
 }

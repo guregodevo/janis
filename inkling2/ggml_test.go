@@ -359,6 +359,47 @@ func TestATrimmedCacheGoesBackOnlyToWhatItHolds(t *testing.T) {
 // off a fresh session's by 80% of the largest (main at 3f56556). The
 // latest mark now keeps a copy of its window, and the logits are a fresh
 // session's.
+// JANIS_INKLING_HOST_MARKS=1: the window a sliding layer keeps at a mark
+// is in host memory, not on the device, and the next turn returning there
+// reads it back: the logits of TestGGMLATrimKeepsTheNextTurnsMark.
+func TestGGMLAMarkKeptInHostMemoryGivesTheNextTurnsLogits(t *testing.T) {
+	t.Setenv("JANIS_GGML_REL_F32", "1")
+	oldSlack, oldHost := trimSlack, hostMarks
+	trimSlack, hostMarks = 3, true
+	defer func() { trimSlack, hostMarks = oldSlack, oldHost }()
+	b := ggml.New()
+	t.Cleanup(b.Close)
+	m, want := loadTiny(t, b, "f32", false)
+	b.PinAll()
+	x := wantTokens(t, want)
+	prompt := append(append([]int32{}, x[:4]...), 41, 42, 43, 44, 45, 46, 47)
+	s := m.NewBatchSession()
+	s.Generate(b, x[:6], 3, qwen.SampleParams{})
+	s.Generate(b, prompt, 6, qwen.SampleParams{})
+	host, device := 0, 0
+	for _, c := range s.Caches {
+		for _, mk := range c.(*VisitCache).marks {
+			if mk.hk != nil {
+				host++
+			}
+			if mk.k != nil {
+				device++
+			}
+		}
+	}
+	if host == 0 || device != 0 {
+		t.Fatalf("marks kept: %d in host memory, %d on the device; want them all in host memory", host, device)
+	}
+	again := append(append([]int32{}, prompt...), 90, 91)
+	next := s.Prefill(b, again, nil)
+	fresh := m.NewBatchSession().Prefill(b, again, nil)
+	diff, scale := maxDiff(next, fresh)
+	if diff > 2e-3*scale || math.IsNaN(diff) {
+		t.Errorf("the next prompt's logits are off by %.3g from a fresh session's (largest %.3g)", diff, scale)
+	}
+	t.Logf("%d marks in host memory; the next prompt: off by %.3g of the largest logit from a fresh session", host, diff/scale)
+}
+
 func TestGGMLATrimKeepsTheNextTurnsMark(t *testing.T) {
 	t.Setenv("JANIS_GGML_REL_F32", "1")
 	old := trimSlack

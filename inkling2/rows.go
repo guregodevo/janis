@@ -59,6 +59,13 @@ type rowBatch struct {
 	base []int
 	t    int
 	gone bool // released: the rows are their caches' again
+	// fixed: a row a slot, held while the slot has no reply (fixedRows).
+	// rows[j] is nil for a row that holds no conversation: it is computed
+	// with the others and read by no one, its slots masked, until a
+	// conversation joins it (VisitCache.Join). A conversation that leaves
+	// takes back its row alone (takeRow), and the pools and the recorded
+	// step stay.
+	fixed bool
 	// onRelease ends what reads the pools (the recorded step).
 	onRelease func()
 
@@ -82,6 +89,10 @@ type visitRows struct {
 	// history and of the pool's spare, up to 2,816 a row for a window of
 	// 1,024 on the published model (2026-11-28).
 	ring bool
+	// window is the visit's sliding window, 0 on a full one. On fixed rows
+	// a full visit's pool is a ring too, of its rows' longest and the
+	// spare: a conversation joins it whatever slot the batch is at.
+	window int
 	// starts is each row's first slot that holds a position.
 	starts []int
 	// conv is each convolution's windows, [B, C, K]; nil for one the
@@ -117,43 +128,65 @@ func (cfg Config) visitLayers() []int {
 // order; nil when the backend does not pool or a conversation has nothing
 // to pool yet. The caches move: their keys and values are freed once the
 // pool holds them, visit by visit, so that the two are never all held at
-// once.
-func (m *Model) poolRows(caches [][]qwen.LayerCache) *rowBatch {
+// once. With on (fixed rows), a row whose on is false holds no
+// conversation: its caches stay as they are, its slots are masked and its
+// convolution windows are zeros; every visit's pool is a ring.
+func (m *Model) poolRows(caches [][]qwen.LayerCache, on []bool) *rowBatch {
 	c := m.c
 	if c.rows == nil || len(caches) < 2 {
 		return nil
 	}
 	B := len(caches)
-	for _, cs := range caches {
+	live := func(j int) bool { return on == nil || on[j] }
+	first := -1
+	for j, cs := range caches {
+		if !live(j) {
+			continue
+		}
+		if first < 0 {
+			first = j
+		}
 		for _, x := range cs {
 			x.(*VisitCache).own()
 		}
 	}
+	if first < 0 {
+		return nil
+	}
 	layers := m.Cfg.visitLayers()
 	for v := range layers {
-		first := caches[0][v].(*VisitCache)
-		for _, cs := range caches {
+		head := caches[first][v].(*VisitCache)
+		for j, cs := range caches {
+			if !live(j) {
+				continue
+			}
 			x := cs[v].(*VisitCache)
 			if x.K == nil || x.V == nil || x.K.Shape()[2] != x.steps-x.first {
 				return nil
 			}
 			for slot := range x.Conv {
-				if (x.Conv[slot] == nil) != (first.Conv[slot] == nil) {
+				if (x.Conv[slot] == nil) != (head.Conv[slot] == nil) {
 					return nil
 				}
 			}
 		}
 	}
-	rb := &rowBatch{c: c, rows: caches, base: make([]int, B)}
+	rb := &rowBatch{c: c, rows: make([][]qwen.LayerCache, B), base: make([]int, B), fixed: on != nil}
 	for j, cs := range caches {
-		rb.base[j] = cs[0].Len()
+		if live(j) {
+			rb.rows[j] = cs
+			rb.base[j] = cs[0].Len()
+		}
 	}
 	for v, li := range layers {
 		l := m.Layers[li]
 		ks, vs := make([]engine.Tensor, B), make([]engine.Tensor, B)
 		held := make([]int, B)
-		at := 0
-		for j, cs := range caches {
+		at, upTo := 0, 0
+		for j, cs := range rb.rows {
+			if cs == nil {
+				continue
+			}
 			x := cs[v].(*VisitCache)
 			if l.Sliding {
 				// The pool is a ring of the window, what a token reads: a
@@ -165,24 +198,39 @@ func (m *Model) poolRows(caches [][]qwen.LayerCache) *rowBatch {
 			}
 			ks[j], vs[j], held[j] = x.K, x.V, x.K.Shape()[2]
 			at = max(at, held[j])
+			upTo = max(upTo, x.upTo)
 		}
-		room := (at + rowSpare() + rowBucket - 1) / rowBucket * rowBucket
-		ring := l.Sliding
-		if ring {
-			room = (m.Cfg.Window + ringPad - 1) / ringPad * ringPad
+		room := at + rowSpare()
+		if rb.fixed {
+			// A full visit's ring holds every row's reply to its end: a
+			// ring that fills makes every row's pool again, the old ones
+			// held meanwhile.
+			room = max(room, upTo+1)
 		}
+		room = (room + rowBucket - 1) / rowBucket * rowBucket
+		ring := l.Sliding || rb.fixed
 		vr := &visitRows{at: at, room: room, ring: ring, starts: make([]int, B)}
-		vr.kp, vr.vp = c.rows.RelPool(ks, vs, at, room)
+		if l.Sliding {
+			vr.room = (m.Cfg.Window + ringPad - 1) / ringPad * ringPad
+			vr.window = m.Cfg.Window
+		}
+		vr.kp, vr.vp = c.rows.RelPool(ks, vs, at, vr.room)
 		for j := range caches {
 			vr.starts[j] = at - held[j]
 		}
+		head := caches[first][v].(*VisitCache)
 		for slot := range vr.conv {
-			for _, cs := range caches {
-				w := cs[v].(*VisitCache).Conv[slot]
-				if w == nil {
-					break
+			if head.Conv[slot] == nil {
+				continue
+			}
+			for j, cs := range rb.rows {
+				w := head.Conv[slot]
+				if cs != nil {
+					w = cs[v].(*VisitCache).Conv[slot]
+				} else {
+					w = c.FromFloats(make([]float32, numel(w.Shape())), w.Shape()...)
 				}
-				if vr.conv[slot] == nil {
+				if j == 0 {
 					vr.conv[slot] = w
 				} else {
 					vr.conv[slot] = c.Concat(vr.conv[slot], w, 0)
@@ -190,7 +238,10 @@ func (m *Model) poolRows(caches [][]qwen.LayerCache) *rowBatch {
 			}
 		}
 		var homes []engine.Tensor
-		for j, cs := range caches {
+		for j, cs := range rb.rows {
+			if cs == nil {
+				continue
+			}
 			x := cs[v].(*VisitCache)
 			homes = append(homes, x.K, x.V)
 			// A step of the batch is a forward of one token, which keeps
@@ -204,6 +255,14 @@ func (m *Model) poolRows(caches [][]qwen.LayerCache) *rowBatch {
 		}
 	}
 	return rb
+}
+
+func numel(shape []int) int {
+	n := 1
+	for _, d := range shape {
+		n *= d
+	}
+	return n
 }
 
 // release gives every row its caches back: its keys and values from the
@@ -224,33 +283,9 @@ func (rb *rowBatch) release() {
 	sw, _ := c.Backend.(engine.Sweeper)
 	fr, _ := c.Backend.(engine.Freer)
 	for v, vr := range rb.visits {
-		s := vr.at + rb.t
 		var made []engine.Tensor
-		for j, cs := range rb.rows {
-			x := cs[v].(*VisitCache)
-			if x.steps != x.first+s-vr.starts[j] {
-				panic(fmt.Sprintf("inkling2: row %d of a batch at %d tokens of visit %d holds %d", j, x.steps, v, x.first+s-vr.starts[j]))
-			}
-			from := vr.starts[j]
-			if vr.ring {
-				// The ring's last window-1 slots: what the next token reads.
-				from = max(from, s-(x.window-1))
-				x.keepMarks(x.first + from - vr.starts[j])
-				x.first += from - vr.starts[j]
-			}
-			x.K, x.V = c.rows.RelPoolRow(vr.kp, vr.vp, j, from, s, x.first)
-			for slot, w := range vr.conv {
-				if w != nil {
-					x.Conv[slot] = c.Slice(w, 0, j, j+1)
-				}
-			}
-			x.lent = nil
-			made = append(made, x.K, x.V)
-			for _, w := range x.Conv {
-				if w != nil {
-					made = append(made, w)
-				}
-			}
+		for j := range rb.rows {
+			made = append(made, rb.giveBack(v, vr, j)...)
 		}
 		if fr != nil {
 			fr.Free(vr.kp, vr.vp) // after the rows' copies, which it computes first
@@ -267,26 +302,170 @@ func (rb *rowBatch) release() {
 	rb.visits = nil
 }
 
+// giveBack gives row j of visit v its cache back, the keys and values
+// from the pool and the convolution windows, and returns the tensors made;
+// none for a row with no conversation.
+func (rb *rowBatch) giveBack(v int, vr *visitRows, j int) []engine.Tensor {
+	cs := rb.rows[j]
+	if cs == nil {
+		return nil
+	}
+	c := rb.c
+	s := vr.at + rb.t
+	x := cs[v].(*VisitCache)
+	if x.steps != x.first+s-vr.starts[j] {
+		panic(fmt.Sprintf("inkling2: row %d of a batch at %d tokens of visit %d holds %d", j, x.steps, v, x.first+s-vr.starts[j]))
+	}
+	from := vr.starts[j]
+	if vr.window > 0 {
+		// The ring's last window-1 slots: what the next token reads.
+		from = max(from, s-(x.window-1))
+		x.keepMarks(x.first + from - vr.starts[j])
+		x.first += from - vr.starts[j]
+	}
+	x.K, x.V = c.rows.RelPoolRow(vr.kp, vr.vp, j, from, s, x.first)
+	for slot, w := range vr.conv {
+		if w != nil {
+			x.Conv[slot] = c.Slice(w, 0, j, j+1)
+		}
+	}
+	x.lent = nil
+	made := []engine.Tensor{x.K, x.V}
+	for _, w := range x.Conv {
+		if w != nil {
+			made = append(made, w)
+		}
+	}
+	return made
+}
+
+// takeRow gives row j of a batch on fixed rows its caches back and leaves
+// the row with no conversation, its slots masked from the next one on: the
+// other rows, the pools and the recorded step stay. The copies are
+// computed now, before a step writes the pools and the windows in place
+// again. The last row taken back releases the batch.
+func (rb *rowBatch) takeRow(j int) {
+	if rb.gone || rb.rows[j] == nil {
+		return
+	}
+	if !rb.fixed {
+		rb.release()
+		return
+	}
+	if !rb.roomToGiveBack(j) {
+		rb.dropRow(j)
+	} else {
+		var made []engine.Tensor
+		for v, vr := range rb.visits {
+			made = append(made, rb.giveBack(v, vr, j)...)
+			vr.starts[j] = vr.at + rb.t
+		}
+		rb.rows[j] = nil
+		rb.c.Eval(made...)
+		if sw, ok := rb.c.Backend.(engine.Sweeper); ok {
+			sw.Pin(made...)
+		}
+	}
+	for _, cs := range rb.rows {
+		if cs != nil {
+			return
+		}
+	}
+	rb.release()
+}
+
+// giveBackReserve is the device memory a row given back leaves free: a
+// prefill's working memory and the step's.
+const giveBackReserve = 1 << 30
+
+// roomToGiveBack reports whether the device holds row j's caches out of
+// the pool, the reserve left free. A pool on fixed rows keeps every row:
+// a row given back is its caches twice, ~230 MiB a conversation of
+// Inkling 2 Mini at 2,400 tokens, and 32 replies ending together ran an
+// RTX 5090 out of memory. True when the backend cannot tell.
+func (rb *rowBatch) roomToGiveBack(j int) bool {
+	free := deviceFree(rb.c.Backend)
+	if free < 0 {
+		return true
+	}
+	var need int64
+	s := rb.t
+	for _, vr := range rb.visits {
+		sh := vr.kp.Shape()
+		n := vr.at + s - vr.starts[j]
+		if vr.window > 0 {
+			n = min(n, vr.window-1)
+		}
+		need += 2 * int64(n) * int64(sh[1]) * int64(sh[3]) * 2 // keys and values, f16
+	}
+	return free >= need+giveBackReserve
+}
+
+// deviceFree is the backend's free device memory, -1 unknown
+// (engine.DeviceMemory); a test sets another.
+var deviceFree = func(b engine.Backend) int64 {
+	if dm, ok := b.(engine.DeviceMemory); ok {
+		return dm.DeviceFree()
+	}
+	return -1
+}
+
+// dropRow takes row j out of the batch without its caches: the
+// conversation is gone, and its next prompt is read from its start.
+func (rb *rowBatch) dropRow(j int) {
+	for v, vr := range rb.visits {
+		x := rb.rows[j][v].(*VisitCache)
+		x.K, x.V, x.Conv, x.last, x.marks, x.lent = nil, nil, [convSlots]engine.Tensor{}, nil, nil, nil
+		x.steps, x.first = 0, 0
+		vr.starts[j] = vr.at + rb.t
+	}
+	rb.rows[j] = nil
+}
+
 // holds reports whether the batch is these conversations' caches, in this
-// order, each at its offset.
-func (rb *rowBatch) holds(caches [][]qwen.LayerCache, offsets []int) bool {
-	if rb == nil || rb.gone || len(caches) != len(rb.rows) {
+// order, each at its offset. On fixed rows, on[j] false is a row with no
+// conversation (nil: every row has one).
+func (rb *rowBatch) holds(caches [][]qwen.LayerCache, offsets []int, on []bool) bool {
+	if rb == nil || rb.gone || len(caches) != len(rb.rows) || (on != nil) != rb.fixed {
 		return false
 	}
 	for j, cs := range caches {
+		if on != nil && !on[j] {
+			if rb.rows[j] != nil {
+				return false
+			}
+			continue
+		}
 		x, ok := cs[0].(*VisitCache)
-		if !ok || cs[0] != rb.rows[j][0] || x.lent == nil || x.lent.batch != rb || offsets[j] != rb.base[j]+rb.t {
+		if !ok || rb.rows[j] == nil || cs[0] != rb.rows[j][0] || x.lent == nil || x.lent.batch != rb || offsets[j] != rb.base[j]+rb.t {
 			return false
 		}
 	}
 	return true
 }
 
-// full reports whether a pool has no slot left for the next token.
+// lends reports whether row j of the batch is caches'.
+func (rb *rowBatch) lends(j int, caches []qwen.LayerCache) bool {
+	return rb != nil && !rb.gone && rb.rows[j] != nil && len(caches) > 0 && rb.rows[j][0] == caches[0]
+}
+
+// full reports whether a pool has no slot left for the next token: a
+// line's room is passed, or a ring of a full visit would write over the
+// first slot a row reads.
 func (rb *rowBatch) full() bool {
 	for _, vr := range rb.visits {
-		if !vr.ring && vr.at+rb.t >= vr.room {
-			return true
+		s := vr.at + rb.t
+		switch {
+		case !vr.ring:
+			if s >= vr.room {
+				return true
+			}
+		case vr.window == 0:
+			for j, cs := range rb.rows {
+				if cs != nil && s-vr.starts[j] >= vr.room {
+					return true
+				}
+			}
 		}
 	}
 	return false
@@ -309,7 +488,7 @@ func (rb *rowBatch) limit() int {
 func (rb *rowBatch) advance() {
 	rb.t++
 	for _, cs := range rb.rows {
-		for _, x := range cs {
+		for _, x := range cs { // none for a row with no conversation
 			x.(*VisitCache).steps++
 		}
 	}
@@ -365,23 +544,37 @@ func (rb *rowBatch) floats(key string, f func([]int) []float32, shape ...int) en
 	return t
 }
 
-// slot is the slot of the rows' next token at offsets.
-func (rb *rowBatch) slot(vr *visitRows, offsets []int) int {
-	return vr.at + offsets[0] - rb.base[0]
+// slot is the slot of the rows' next token: the batch's step t, which
+// is offsets[j]-base[j] for every row with a conversation.
+func (rb *rowBatch) slot(vr *visitRows, _ []int) int {
+	return vr.at + rb.t
 }
 
 // pooledRows is the batch caches are the rows of, in order, and the visit
-// they are of; nil when they are not a batch's.
+// they are of; nil when they are not a batch's. On fixed rows the cache of
+// a row with no conversation is any, lent to no batch.
 func pooledRows(caches []*VisitCache) (*rowBatch, *visitRows) {
-	if len(caches) < 2 || caches[0].lent == nil {
+	if len(caches) < 2 {
 		return nil, nil
 	}
-	l := caches[0].lent
+	var l *rowLent
+	for _, x := range caches {
+		if x.lent != nil {
+			l = x.lent
+			break
+		}
+	}
+	if l == nil {
+		return nil, nil
+	}
 	rb := l.batch
 	if rb.gone || len(rb.rows) != len(caches) {
 		return nil, nil
 	}
 	for j, x := range caches {
+		if x.lent == nil && rb.fixed && rb.rows[j] == nil {
+			continue
+		}
 		if x.lent == nil || x.lent.batch != rb || x.lent.row != j || x.lent.visit != l.visit {
 			return nil, nil
 		}
@@ -499,7 +692,8 @@ func (a *Attention) attendPool(c *ctx, cfg Config, rb *rowBatch, vr *visitRows, 
 // attendRing is attendPool's read of a ring: every slot, each at its
 // distance from the next token, (s - slot) mod room, masked where its row
 // holds no key yet or the window does not reach. Every step reads the
-// same slots: the step is recorded again only for the full visits.
+// same slots: the step is recorded again only for the full visits, unless
+// they are rings too (fixed rows), whose window is the whole ring.
 func (a *Attention) attendRing(c *ctx, cfg Config, rb *rowBatch, vr *visitRows, geo string, qUnit, relUnit, sinks engine.Tensor) engine.Tensor {
 	B, room, extent, window := len(rb.rows), vr.room, a.RelExtent, a.Window
 	slot := func(offs []int) int { return rb.slot(vr, offs) }
@@ -520,7 +714,7 @@ func (a *Attention) attendRing(c *ctx, cfg Config, rb *rowBatch, vr *visitRows, 
 		ninf := float32(math.Inf(-1))
 		for j := 0; j < B; j++ {
 			for i := 0; i < room; i++ {
-				if d := dist(s, i); s-d < starts[j] || d >= window {
+				if d := dist(s, i); s-d < starts[j] || (window > 0 && d >= window) {
 					out[j*room+i] = ninf
 				}
 			}
