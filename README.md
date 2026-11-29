@@ -156,6 +156,31 @@ another installed model swaps it. `/v1/models` carries each model's
 Memdoor connects it with `memdoor connect local --base http://localhost:8090/v1`,
 no key, on this machine or on a box reached over ssh.
 
+### Many requests on one GPU
+
+`JANIS_PARALLEL=N` decodes up to N requests together on a GPU. A step reads
+the weights once for all of them, so the box's tokens a second grow with N
+until the card's memory is full. One RTX 5090, ~1,400-token prompts, 1,024
+tokens out, 2026-11-29 ([docs/performance.md](docs/performance.md)):
+
+| Model | Streams | Box tok/s | $/M out | Cheapest OpenRouter host |
+|---|---|---|---|---|
+| Qwen3.8-27B 4-bit | 12 | 312.8 | 0.435 at $0.49/h | StreamLake, $1.05 |
+| Inkling 2 Mini 4-bit | 40 | 462.5 | 0.378 at $0.63/h | Darkbloom, $0.105 |
+
+$/M is $/h ÷ (3,600 · box tok/s) · 10⁶. Setup and idle time are not in it.
+The first request after a start takes ~26 s: the weights are repacked on
+first use.
+
+```bash
+# Qwen3.8-27B: the defaults
+JANIS_PARALLEL=12 JANIS_GGML_DEVICE=gpu janis serve --model Qwen3.8-27B-4bit
+# Inkling 2 Mini: the row above, its settings opt-in
+JANIS_PARALLEL=40 JANIS_GGML_DEVICE=gpu JANIS_INKLING_ROWS=1 JANIS_FIXED_ROWS=1 \
+  JANIS_INKLING_HOST_MARKS=1 JANIS_GGML_FLATCONV=1 JANIS_PARALLEL_SAMPLE=1 \
+  JANIS_GGML_MXFP8=q8_0 JANIS_GGML_SHORTDOTS=1 janis serve --model Inkling-2-Mini-4bit
+```
+
 ### Decisions (a local Jev)
 
 The same server answers typed questions the way a System One / Jev decision

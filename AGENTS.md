@@ -41,16 +41,17 @@ Every model family janis serves (`qwen`, `qwen35`, `gemma`, `inkling2`, and the 
 
 ## Inkling 2 Mini on an RTX 5090 (2026-11-29)
 
-One box, $0.59/h. Settings: `JANIS_INKLING_ROWS=1 JANIS_GGML_FLATCONV=1 JANIS_PARALLEL_SAMPLE=1 JANIS_GGML_MXFP8=q8_0`. Requests: ~1,400-token prompts, 1,024 out. Fixed rows are #90 (`JANIS_FIXED_ROWS=1 JANIS_INKLING_HOST_MARKS=1`).
+One box, billed $0.63/h ($0.59 listed, plus disk). Settings: `JANIS_INKLING_ROWS=1 JANIS_GGML_FLATCONV=1 JANIS_PARALLEL_SAMPLE=1 JANIS_GGML_MXFP8=q8_0`. Requests: ~1,400-token prompts, 1,024 out. Fixed rows are #90 (`JANIS_FIXED_ROWS=1 JANIS_INKLING_HOST_MARKS=1`).
 
 | | Without short dots | `JANIS_GGML_SHORTDOTS=1` |
 |---|---|---|
 | Prefill, 2,201 tokens | 1,085 ms | 853 ms |
 | 32 streams, pooled rows | 290.5 tok/s | 306.3 tok/s |
 | 32 streams, fixed rows | 383.7 tok/s | 418.9 tok/s |
-| 40 streams, fixed rows | 404.5 tok/s, $0.405/M | 446.7 tok/s, $0.367/M |
+| 40 streams, fixed rows | 404.5 tok/s, $0.433/M | 446.7 tok/s, $0.392/M |
+| 40 streams, fixed rows, + #92 (replies streamed by their tail) | | 462.5 tok/s, $0.378/M |
 
-OpenRouter's cheapest host for this model (Darkbloom) is $0.105/M out: 3.5× under the best figure here.
+OpenRouter's cheapest host for this model (Darkbloom) is $0.105/M out: 3.6× under the best figure here.
 
 Where the time goes, with short dots and fixed rows:
 
@@ -67,7 +68,7 @@ Batched decode on pooled sliding rings is not always bit-identical to a step alo
 
 | Family | Batched decode | Measured share of the ceiling |
 |---|---|---|
-| `qwen35` (Qwen3.5, Qwen3.8) | yes (`qwen35.BatchDecoder`) | not measured against a ceiling |
-| `inkling2` (Inkling 2) | pooled rows, recorded (`JANIS_INKLING_ROWS=1`, #83); per-conversation rows without it (#75) | RTX 5090: 1 stream 18%; pooled 4 and 8 streams 25% (161, 196 tok/s); per-conversation 6%. With Q8_0 8-bit experts, flat convolutions and parallel sampling (opt-in): a decode step of 32 rows 45% (611 tok/s); the server's sweep at 32 requests 19% (258 tok/s), prefill and rows joining or ending the rest. With fixed rows and host marks (`JANIS_FIXED_ROWS=1 JANIS_INKLING_HOST_MARKS=1`): 32 requests 26% (349 tok/s, $0.40/M at $0.50/h), 40 requests 24% (373 tok/s, $0.37/M) |
+| `qwen35` (Qwen3.5, Qwen3.8) | yes (`qwen35.BatchDecoder`) | Qwen3.8-27B on an RTX 5090 (2026-11-29), ~1,400-token prompts: 1 stream 69%, 4 streams 52%, 12 streams 36% (312.8 tok/s, $0.435/M at $0.49/h); 16 out of memory (#95). 16k prompts: 2 streams bf16, 4 with `JANIS_KV=q8_0` (docs/performance.md) |
+| `inkling2` (Inkling 2) | pooled rows, recorded (`JANIS_INKLING_ROWS=1`, #83); per-conversation rows without it (#75) | RTX 5090: 1 stream 18%; pooled 4 and 8 streams 25% (161, 196 tok/s); per-conversation 6%. With Q8_0 8-bit experts, flat convolutions and parallel sampling (opt-in): a decode step of 32 rows 45% (611 tok/s); the server's sweep at 32 requests 19% (258 tok/s), prefill and rows joining or ending the rest. With fixed rows and host marks (`JANIS_FIXED_ROWS=1 JANIS_INKLING_HOST_MARKS=1`): 32 requests 26% (349 tok/s, $0.40/M at $0.50/h), 40 requests 24% (373 tok/s, $0.37/M). With short dots and #92 (2026-11-29): 40 requests 30% (462.5 tok/s, $0.378/M at $0.63/h) |
 | `qwen` (Qwen3) | no | — |
 | `gemma` | no | — |
