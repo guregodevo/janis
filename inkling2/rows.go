@@ -182,7 +182,7 @@ func (m *Model) poolRows(caches [][]qwen.LayerCache, on []bool) *rowBatch {
 		l := m.Layers[li]
 		ks, vs := make([]engine.Tensor, B), make([]engine.Tensor, B)
 		held := make([]int, B)
-		at := 0
+		at, upTo := 0, 0
 		for j, cs := range rb.rows {
 			if cs == nil {
 				continue
@@ -198,8 +198,16 @@ func (m *Model) poolRows(caches [][]qwen.LayerCache, on []bool) *rowBatch {
 			}
 			ks[j], vs[j], held[j] = x.K, x.V, x.K.Shape()[2]
 			at = max(at, held[j])
+			upTo = max(upTo, x.upTo)
 		}
-		room := (at + rowSpare() + rowBucket - 1) / rowBucket * rowBucket
+		room := at + rowSpare()
+		if rb.fixed {
+			// A full visit's ring holds every row's reply to its end: a
+			// ring that fills makes every row's pool again, the old ones
+			// held meanwhile.
+			room = max(room, upTo+1)
+		}
+		room = (room + rowBucket - 1) / rowBucket * rowBucket
 		ring := l.Sliding || rb.fixed
 		vr := &visitRows{at: at, room: room, ring: ring, starts: make([]int, B)}
 		if l.Sliding {
