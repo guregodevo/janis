@@ -33,6 +33,12 @@ func rowsOn() bool { return os.Getenv("JANIS_INKLING_ROWS") == "1" }
 // a one-conversation step's caches (its replayBucket).
 const rowBucket = 256
 
+// ringPad is the slot multiple of a ring: a ring of the tiny model's
+// window of 8 read 8 slots, and the f16 product over so few gave other
+// sums on the CPU than a step alone (3% of the largest logit at the first
+// step); over 32 or more the same bits (measured).
+const ringPad = 32
+
 // rowSpare is the room a pool has past its longest row, in slots
 // (JANIS_POOL_SPARE, 512 unset, as Qwen3.5's pools): a batch whose rows
 // fill it is pooled again.
@@ -70,6 +76,12 @@ type visitRows struct {
 	// at is the slot of the rows' next token when they were pooled, room
 	// the slots a row has.
 	at, room int
+	// ring: a sliding visit's pool is a ring of its window's slots, the
+	// token of slot s at s mod room. It holds what the window reaches and
+	// never fills: kept as a line, every row kept the slots of its whole
+	// history and of the pool's spare, up to 2,816 a row for a window of
+	// 1,024 on the published model (2026-11-28).
+	ring bool
 	// starts is each row's first slot that holds a position.
 	starts []int
 	// conv is each convolution's windows, [B, C, K]; nil for one the
@@ -144,13 +156,22 @@ func (m *Model) poolRows(caches [][]qwen.LayerCache) *rowBatch {
 		for j, cs := range caches {
 			x := cs[v].(*VisitCache)
 			if l.Sliding {
-				x.trim(m.Cfg.Window)
+				// The pool is a ring of the window, what a token reads: a
+				// mark's window is gone once the ring passes it, so the
+				// latest keeps a copy and the others go.
+				x.window = m.Cfg.Window
+				x.keepMarks(x.steps)
+				x.dropFront(m.Cfg.Window, x.K.Shape()[2]-(m.Cfg.Window-1))
 			}
 			ks[j], vs[j], held[j] = x.K, x.V, x.K.Shape()[2]
 			at = max(at, held[j])
 		}
 		room := (at + rowSpare() + rowBucket - 1) / rowBucket * rowBucket
-		vr := &visitRows{at: at, room: room, starts: make([]int, B)}
+		ring := l.Sliding
+		if ring {
+			room = (m.Cfg.Window + ringPad - 1) / ringPad * ringPad
+		}
+		vr := &visitRows{at: at, room: room, ring: ring, starts: make([]int, B)}
 		vr.kp, vr.vp = c.rows.RelPool(ks, vs, at, room)
 		for j := range caches {
 			vr.starts[j] = at - held[j]
@@ -210,7 +231,14 @@ func (rb *rowBatch) release() {
 			if x.steps != x.first+s-vr.starts[j] {
 				panic(fmt.Sprintf("inkling2: row %d of a batch at %d tokens of visit %d holds %d", j, x.steps, v, x.first+s-vr.starts[j]))
 			}
-			x.K, x.V = c.rows.RelPoolRow(vr.kp, vr.vp, j, vr.starts[j], s, x.first)
+			from := vr.starts[j]
+			if vr.ring {
+				// The ring's last window-1 slots: what the next token reads.
+				from = max(from, s-(x.window-1))
+				x.keepMarks(x.first + from - vr.starts[j])
+				x.first += from - vr.starts[j]
+			}
+			x.K, x.V = c.rows.RelPoolRow(vr.kp, vr.vp, j, from, s, x.first)
 			for slot, w := range vr.conv {
 				if w != nil {
 					x.Conv[slot] = c.Slice(w, 0, j, j+1)
@@ -257,7 +285,7 @@ func (rb *rowBatch) holds(caches [][]qwen.LayerCache, offsets []int) bool {
 // full reports whether a pool has no slot left for the next token.
 func (rb *rowBatch) full() bool {
 	for _, vr := range rb.visits {
-		if vr.at+rb.t >= vr.room {
+		if !vr.ring && vr.at+rb.t >= vr.room {
 			return true
 		}
 	}
@@ -265,11 +293,14 @@ func (rb *rowBatch) full() bool {
 }
 
 // limit is the steps of the batch the last step's reads stay right for:
-// until a row's next token passes the slots read.
+// until a row's next token passes the slots read. A ring reads all of its
+// slots every step.
 func (rb *rowBatch) limit() int {
 	n := math.MaxInt
 	for _, vr := range rb.visits {
-		n = min(n, vr.to-vr.at)
+		if !vr.ring {
+			n = min(n, vr.to-vr.at)
+		}
 	}
 	return n
 }
@@ -389,13 +420,20 @@ func (a *Attention) dynamicConvPool(c *ctx, vr *visitRows, x, chosen, static eng
 // masked where it holds no key or its query does not reach. It returns
 // [1, B, H*D] float32.
 func (a *Attention) attendPool(c *ctx, cfg Config, rb *rowBatch, vr *visitRows, k, v, qUnit, relUnit, sinks engine.Tensor) engine.Tensor {
-	B, H, G, D := len(rb.rows), a.Heads, a.KVHeads, a.HeadDim
+	B, G, D := len(rb.rows), a.KVHeads, a.HeadDim
 	room := vr.room
 	slot := func(offs []int) int { return rb.slot(vr, offs) }
+	// at is where a slot lies in the buffer: itself, or in a ring its
+	// place mod room.
+	at := func(s int) int { return s }
 	geo := fmt.Sprint(vr.at, room)
-	slotT := rb.ints("slot "+geo, func(offs []int) []int32 { return []int32{int32(slot(offs))} }, 1)
+	if vr.ring {
+		at = func(s int) int { return s % room }
+		geo = "ring " + geo
+	}
+	slotT := rb.ints("slot "+geo, func(offs []int) []int32 { return []int32{int32(at(slot(offs)))} }, 1)
 	colsT := rb.ints(fmt.Sprint("cols ", geo, G*D), func(offs []int) []int32 {
-		s := slot(offs)
+		s := at(slot(offs))
 		out := make([]int32, B*G*D)
 		for i := range out {
 			out[i] = int32(s + room*i)
@@ -403,6 +441,9 @@ func (a *Attention) attendPool(c *ctx, cfg Config, rb *rowBatch, vr *visitRows, 
 		return out
 	}, B*G*D)
 	c.rows.RelPoolWrite(vr.kp, vr.vp, k, v, slotT, colsT)
+	if vr.ring {
+		return a.attendRing(c, cfg, rb, vr, geo, qUnit, relUnit, sinks)
+	}
 
 	// The slots read are those to the end of the bucket the next token is
 	// in, from the window's start. A step that is recorded, or computed as
@@ -452,6 +493,47 @@ func (a *Attention) attendPool(c *ctx, cfg Config, rb *rowBatch, vr *visitRows, 
 		return out
 	}, B, 1, 1, n)
 
+	return a.attendRead(c, cfg, rb, vr, qUnit, relUnit, sinks, idx, hidden, from, to)
+}
+
+// attendRing is attendPool's read of a ring: every slot, each at its
+// distance from the next token, (s - slot) mod room, masked where its row
+// holds no key yet or the window does not reach. Every step reads the
+// same slots: the step is recorded again only for the full visits.
+func (a *Attention) attendRing(c *ctx, cfg Config, rb *rowBatch, vr *visitRows, geo string, qUnit, relUnit, sinks engine.Tensor) engine.Tensor {
+	B, room, extent, window := len(rb.rows), vr.room, a.RelExtent, a.Window
+	slot := func(offs []int) int { return rb.slot(vr, offs) }
+	dist := func(s, i int) int { return ((s-i)%room + room) % room }
+	vr.to = room
+	idx := rb.ints(fmt.Sprint("idx ", geo, " ", extent), func(offs []int) []int32 {
+		s := slot(offs)
+		out := make([]int32, room)
+		for i := range out {
+			out[i] = int32(min(dist(s, i), extent))
+		}
+		return out
+	}, room)
+	starts := vr.starts
+	hidden := rb.floats(fmt.Sprint("hidden ", geo, " ", starts), func(offs []int) []float32 {
+		s := slot(offs)
+		out := make([]float32, B*room)
+		ninf := float32(math.Inf(-1))
+		for j := 0; j < B; j++ {
+			for i := 0; i < room; i++ {
+				if d := dist(s, i); s-d < starts[j] || d >= window {
+					out[j*room+i] = ninf
+				}
+			}
+		}
+		return out
+	}, B, 1, 1, room)
+	return a.attendRead(c, cfg, rb, vr, qUnit, relUnit, sinks, idx, hidden, 0, room)
+}
+
+// attendRead is attendPool's attention over the slots from..to-1 of the
+// pool, idx each slot's bias column and hidden the rows' masks.
+func (a *Attention) attendRead(c *ctx, cfg Config, rb *rowBatch, vr *visitRows, qUnit, relUnit, sinks, idx, hidden engine.Tensor, from, to int) engine.Tensor {
+	B, H, D := len(rb.rows), a.Heads, a.HeadDim
 	q, rel := qUnit, relUnit
 	if a.Window == 0 {
 		tau := rb.floats("tau", func(offs []int) []float32 {

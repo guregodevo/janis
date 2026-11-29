@@ -47,8 +47,84 @@ Requests: N at once, each its own ~1,400-token prompt, 1,024 tokens out, streame
 | RTX 5090 | #83 | 12, 16, 32 | out of memory (cache buffers of 2–4.5 MiB) | | | | |
 | RTX 5090 | #83 + `JANIS_KV=q8_0` | 8 | 162 | 777 | 21% | 1.06 | 29,170 |
 | RTX 5090 | #83 + `JANIS_KV=q8_0` | 12 | 150 | 870 | 17% | 1.15 | 31,544 |
+| RTX 5090 ($0.66/h) | #88 + `JANIS_GGML_MXFP8=q8_0` | 8 | 177 | 775 | 23% | 1.04 | 19,438 (17,142 idle) |
+| RTX 5090 | #88 + `JANIS_GGML_MXFP8=q8_0` | 16 | 198 | 973 | 20% | 0.93 | 21,454 |
+| RTX 5090 | #88 + `JANIS_GGML_MXFP8=q8_0` | 32 | 187 | 1,350 | 14% | 0.98 | 28,128 |
+| RTX 5090 | + `JANIS_GGML_FLATCONV=1 JANIS_PARALLEL_SAMPLE=1` | 8 | 225 | 775 | 29% | 0.82 | 19,450 |
+| RTX 5090 | + `JANIS_GGML_FLATCONV=1 JANIS_PARALLEL_SAMPLE=1` | 16 | 262 | 973 | 27% | 0.70 | 21,454 |
+| RTX 5090 | + `JANIS_GGML_FLATCONV=1 JANIS_PARALLEL_SAMPLE=1` | 32 | 258 | 1,350 | 19% | 0.71 | 28,202 |
+| RTX 5090 | + both, 48 | 48 | out of memory (a key and value pool) | 1,729 | | | |
 
 OpenRouter's cheapest Inkling host, Darkbloom (nvfp4), lists $0.02625/M in and $0.105/M out; its measured speed a stream was 51.6 tok/s (median of 38 calls; p10 36.9, p90 73.2).
+
+## Where a batched step's time goes (Inkling 2 Mini, RTX 5090, 2026-11-29)
+
+A replayed batched step of the real model, measured apart from the server: `TestGGMLMeasureRealBatchedSteps` (`JANIS_MEASURE_INKLING=<model dir>`), B conversations of ~1,400-token prompts joined one by one as the server joins them, 40 greedy steps timed, experts Q8_0 where 8-bit (`JANIS_GGML_MXFP8=q8_0`), $0.66/h.
+
+| How | What it gives |
+|---|---|
+| The test's timing | a step's wall time, its graph calls (the device) and the rest (the host) |
+| nsys, `--capture-range=cudaProfilerApi --cuda-graph-trace=node`, `JANIS_MEASURE_NCU=1` | every kernel of the timed steps; ncu reads GPU counters, which the vast host refused (`ERR_NVGPUCTRPERM`) |
+| `JANIS_MEASURE_CPUPROF=<path>` | the host's profile of the timed steps |
+| `JANIS_MEASURE_HASH=1` | a hash of every row's logits over the timed steps, to hold a change to the same bits |
+
+| B | Step ms | Graph calls ms | Host ms | Box tok/s |
+|---|---|---|---|---|
+| 8 | 24.5 | 20.4 | 4.2 | 326 |
+| 16 | 41.7 | 31.9 | 9.8 | 384 |
+| 32 | 69.6 | 51.1 | 18.5 | 460 |
+
+From 8 to 32 rows a step grows 45 ms: 31 on the device, 14 on the host. The ceiling grows 13.4 ms (10.3 to 23.7).
+
+Kernels a step (nsys, 5 steps):
+
+| Kernel | B = 8, ms | B = 32, ms | What |
+|---|---|---|---|
+| Routed experts: `mul_mat_vec_q_moe` (8 tokens), `mul_mat_q` + stream-k fixup (32) | 4.75 | 18.6 | at 32: 44 NVFP4 passes, 22 GB in 15.1 ms, the card's bandwidth |
+| Dense projections (Q4_1) | 1.75 | 1.54 | |
+| `concat_f32_non_cont` | 1.52 | 4.88 | `ShiftIn`: the windows' 4 taps innermost, a block of 256 threads for 4 values |
+| `reduce_rows_f32` | 1.34 | 4.90 | `ConvTaps`: a sum over 4 taps, a warp a row |
+| `mul_mat_f` (f16) | 1.21 | 4.42 | attention over the pooled caches |
+| `mul_mat_vec_f` (f32) | 0.94 | 3.38 | `WeightedSum`, `DepthMix`: dots of 8 |
+| cuBLAS | 0.18 | 1.97 | |
+| Logits, device to host | 0.90 | 3.62 | 25.7 MB at 32 rows |
+| All kernels | 18.55 | 47.46 | 4,896 and 5,290 a step |
+
+The host at 32 rows (pprof, 100 steps): the graph call 53 ms a step, the logits read 3.9 ms, each row's argmax in turn 5.1 ms, a 25.7 MB slice of logits made and cleared every step and the collections it causes (1 s of 6.9).
+
+What changed, opt-in:
+
+| Env | Change | Bits |
+|---|---|---|
+| `JANIS_GGML_FLATCONV=1` | `ShiftIn` of B > 1 rows: the concat with the channels innermost, then a copy back. `ConvTaps` and `ConvTapsDyn` of B > 1 rows on a GPU: the taps summed by element-wise adds in the order `reduce_rows_f32` adds them (`warpSum`) | the same on the GPU (`TestTheFlatConvolutionGivesTheBitsOfTheConcatAndTheRowSum`, and the rows' logits hash at 8 and 32 rows); the CPU backend keeps its row sum, which adds in double precision |
+| `JANIS_PARALLEL_SAMPLE=1` | a batched step's rows drawn in parallel, committed in row order; a recorded step's logits read into one buffer it keeps | the same tokens: each row draws from its own random source |
+
+| B | Step ms before | after | Graph calls before | after | Host before | after | Box tok/s before | after | Ceiling | Share before | after | $/M out before | after |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| 8 | 24.5 | 23.1 | 20.4 | 19.9 | 4.2 | 3.2 | 326 | 347 | 775 | 42% | 45% | 0.56 | 0.53 |
+| 16 | 41.7 | 33.4 | 31.9 | 28.6 | 9.8 | 4.8 | 384 | 479 | 973 | 39% | 49% | 0.48 | 0.38 |
+| 32 | 69.6 | 52.4 | 51.1 | 42.3 | 18.5 | 10.0 | 460 | 611 | 1,350 | 34% | 45% | 0.40 | 0.30 |
+
+These are decode steps alone. The server's sweep (below) also holds the prompts' prefill, replies joining and ending, and sampling at the model's temperature.
+
+`janis serve`, `JANIS_INKLING_ROWS=1 JANIS_GGML_MXFP8=q8_0 JANIS_PARALLEL=N`, N requests of ~1,400-token prompts and 1,024 tokens out, streamed, temperature 1.0 (`sweep.py`); after = `JANIS_GGML_FLATCONV=1 JANIS_PARALLEL_SAMPLE=1`:
+
+| N | Wall s before | after | Box tok/s before | after | Ceiling | Share before | after | $/M out before | after | Last first token s before | after | Decoded together s before | after |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| 8 | 46.0 | 36.2 | 177 | 225 | 775 | 23% | 29% | 1.04 | 0.82 | 7.3 | 7.4 | 37.2 | 27.5 |
+| 16 | 82.2 | 62.1 | 198 | 262 | 973 | 20% | 27% | 0.93 | 0.70 | 16.4 | 16.2 | 61.0 | 40.8 |
+| 32 | 172.7 | 126.4 | 187 | 258 | 1,350 | 14% | 19% | 0.98 | 0.71 | 43.9 | 42.4 | 87.8 | 63.0 |
+
+The first token comes ~1.3 s later for each request: the prompts are prefilled one at a time, and the replies decode together once begun (rule 6). Where the 32-request sweep went (`JANIS_BATCH_STATS=1`, seconds of the run):
+
+| Phase | Before | After |
+|---|---|---|
+| Decode steps (987) | 105.3 (107 ms a step) | 60.8 (62 ms a step) |
+| Prefills (32) | 23.3 | 23.0 |
+| Rows taken back from the pools (`settle`) | 23.6 (124×) | 21.9 (108×) |
+| Steps recorded again | 20.2 (65×) | 17.6 (57×) |
+
+A step of the server took 107 ms against the test's 70: each row's draw at temperature 1.0, in turn, is ~1.2 ms. Drawn in parallel, 62 ms. Each reply that joins or ends costs every row's copy out of the pools and a new recording, ~0.5 s: 40 s of the 126.
 
 ## Findings
 
@@ -69,6 +145,19 @@ OpenRouter's cheapest Inkling host, Darkbloom (nvfp4), lists $0.02625/M in and $
 | 13 | A repacked stack of experts kept its scales beside the repack | 1,336 MiB of the 5090's idle memory (20 × 60.75 + 4 × 30.4 MiB of U8 scales) | scales and zero points freed with the words |
 | 14 | 640 MiB of arenas were made at start and never used | no flush has placed a batch in one since a4fa082 | arenas removed |
 | 15 | Freed survivor buffers were kept up to 1 GiB, in sizes that never came back | 46–54% of what 4 to 32 conversations of the tiny model held (`TestGGMLMeasureMemory`) | freed after 64 graphs not taken |
+| 16 | A pooled sliding visit held its rows' whole history and the pool's spare | `pool f16 [8 8 2304 128]` for a window of 1,024 on the 5090; pools of 8 rows of the tiny model 10.5 MiB | a ring of the window's slots: 3.3 MiB |
+| 17 | Rows taken back from a pool got half their length again of room | an ended conversation's caches `[1 8 3264 128]` for 2,176 tokens on the 5090 | the rows' tokens and no more: 6.1 → 1.1 MiB for 8 ended conversations of the tiny model |
+| 18 | A trim kept a mark with fewer keys than its window | the next prompt from the end-of-prompt mark: logits off a fresh session's by 80% of the largest (tiny model, main) | the latest mark keeps a copy of its window (`TestGGMLATrimKeepsTheNextTurnsMark`) |
+| 19 | A prompt's last pass keeps its convolutions' whole inputs until its first decode step | 4 windows of [n, channels] f32 a visit: about 1.5 GB at 1,169 tokens of Inkling 2 Mini (from the code, not measured); 1.6 MiB a conversation of the tiny model, the larger part of what is held at a batch's 20th step | open |
+| 20 | The routed experts' matmuls read at the card's bandwidth | at 32 rows the NVFP4 `mul_mat_q` read 22 GB in 15.1 ms (1,457 GB/s); at 8 rows `mul_mat_vec_q_moe` took 4.75 ms, under uniform routing's 7.6 | not the per-stream cost |
+| 21 | A batched step's cost per stream is small kernels and the host | 8 to 32 rows: +29 ms of kernels, 13.7 of them the experts touched (u(B)), 3.4 the windows' concat, 3.6 the taps' sum, 3.2 attention, 2.4 f32 dots of 8; +14 ms on the host: each row's argmax in turn, a 25.7 MB logits slice made each step | `JANIS_GGML_FLATCONV`, `JANIS_PARALLEL_SAMPLE`: 69.6 → 52.4 ms at 32 |
+| 22 | ggml-cuda (b8640) gives up CUDA graphs for a `MUL_MAT_ID` of more than 8 tokens, or of f16 experts | `ggml_cuda_graph_check_compability`; at 8 rows with Q8_0 experts a replayed step took 20.7 ms of graph call with graphs, 20.1 with `GGML_CUDA_DISABLE_GRAPHS=1` | open: past 8 rows the step's 11,684 nodes launch one by one; the device was busy so far |
+| 23 | The server samples a step's rows in turn | 107 ms a step at 32 rows against 70 decoding greedy in the test | `JANIS_PARALLEL_SAMPLE=1`: 62 ms |
+| 24 | Each reply that joins or ends takes every row back from the pools and records the step again | 32 requests: 22 s of `settle` and 18 s of recording in a 126 s sweep, ~0.5 s a change | open (1c) |
+| 25 | Prefilling every waiting request before the next step runs out of memory past 8 | 8 requests: 34.0 s, 239 tok/s against 225; 16 and 32: out of memory, each prefill holding its last pass's convolution inputs until its first step (finding 19) | dropped until 1d |
+| 26 | ggml-cuda's `SET` writes an input of [1, C, B] wrong | its copy takes a source with ne0 = 1 for a transpose; the flat shift's first form gave other values than the concat on the GPU, the same on the CPU | the shift is a concat with the channels innermost |
+| 27 | Prompts of different lengths begun one after another, then joined, failed with a CUDA misaligned address in a `CONT` of a prefill | the measuring test with `Begin`, lengths 1,400 + (37 j mod 101); not seen in the server's sweeps, whose prompts differ in length too | open; the test runs equal lengths (`JANIS_MEASURE_SPREAD=1`) |
+| 28 | Logits read into page-locked memory did not shorten the step | 53.1 against 52.4 ms at 32 rows | dropped |
 
 ## Against OpenRouter (ceilings, 16k context)
 
@@ -87,10 +176,16 @@ Break-even share = ceiling $/M ÷ the host's $/M: 57% on 2× RTX 5090 with Q8_0 
 
 | # | Work | Target |
 |---|---|---|
-| 1 | Memory a stream to the formula: trim sliding layers while pooled, size pools by length | 0.75 → ~0.22 GB a stream; 8 → ~25 streams on 32 GB |
+| 1 | Memory a stream to the formula, measured on a GPU after findings 16–17 | pooled: ~0.23 GB a stream at 2,193 tokens (the formula 0.22): sliding rings 160 MiB, full visits' rows 72 MiB |
+| 1a | Rows of different lengths pad to the longest in a full visit's pool | one 16k row beside seven 1k rows: 7 × 15k slots × 8 visits × 4 KB, 3.4 GB |
+| 1b | A conversation decoding alone keeps a sliding layer's keys up to 1,023 + 4,096 (`trimSlack`) | 5× the window a layer |
+| 1c | A reply joining or ending copies every row out of the pools and back | 7,488 cache and 1,344 pool buffers made in one 8-stream run on the 5090 |
+| 1d | Finding 19: the last pass's convolution inputs | keep what a cut back into the pass needs, not the whole inputs |
 | 2 | janis's idle memory beyond the weights | measured on a GPU after findings 13–15: the `ggml resident` line of `JANIS_GGML_MEMLOG=1` says what each buffer holds and how much of the device's use is outside them (CUDA context, ggml-cuda's pool) |
 | 2a | `JANIS_GGML_MXFP8=q8_0` on a GPU: speed, and a quality check against f16 experts | 3,645 MiB less idle on Inkling 2 Mini; on by default once measured |
-| 3 | The share at many streams | ≥ 57% for the 2-GPU setup |
+| 1e | Replies joining and ending without taking every row back (fixed rows, as `JANIS_FIXED_ROWS` for Qwen3.5) | finding 24: 40 s of a 126 s sweep at 32 requests |
+| 1f | Prefill: ~1.3 s a 1,400-token prompt on the RTX 5090, ~1,000 tok/s | 23 s of the 126 s sweep |
+| 3 | The share at many streams | ≥ 57% for the 2-GPU setup; a decode step at 32 rows: 45% (611 against 1,350 tok/s); f32 dots of 8 (`WeightedSum`, `DepthMix`) 3.4 ms, CUDA graphs past 8 rows (finding 22) |
 | 4 | Inkling's values Q8_0 (RelAttend on untransposed values) | the cache a token −47% |
 | 5 | Experts split across GPUs | bandwidth and memory add up |
 | 6 | Measure Qwen3.8-27B's pooled batching against its ceiling | its break-even share is ~27% |
@@ -104,3 +199,5 @@ Break-even share = ceiling $/M ÷ the host's $/M: 57% on 2× RTX 5090 with Q8_0 
 | Cut-off downloads | `make tokenizer-lib` keeps the archive only when whole (#78) |
 | `pkill -f "janis serve"` over ssh | kills the ssh shell running it (its command line matches): stop janis by `pgrep -x janis` in a script on the box |
 | Cost of these measurements | ~$0.20–0.40 a sweep on a $0.62/h RTX 5090, box destroyed after |
+| GPU counters | ncu on a vast host: `ERR_NVGPUCTRPERM`. nsys needs none: `apt-get install cuda-nsight-systems-12-9` on the box, `nsys profile --capture-range=cudaProfilerApi --cuda-graph-trace=node` with `JANIS_MEASURE_NCU=1` |
+| Stopping a measuring loop | `kill -9` the loop's bash first: a SIGTERM'd bash waits for its child, and the loop runs on |

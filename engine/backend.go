@@ -542,7 +542,8 @@ type RelRows interface {
 	RelAttendPool(q, kp, vp, rel, relProj, sinks, idx, hidden Tensor, from, to int, scale, relScale float32) Tensor
 	// RelPoolRow is row j's slots from..to-1 as a key and a value cache of
 	// their own, whose first token is at position first; nil, nil when
-	// the range is empty.
+	// the range is empty. A slot past the pool's room is at its place mod
+	// room (a ring).
 	RelPoolRow(kp, vp Tensor, j, from, to, first int) (k, v Tensor)
 	// PadRows reports whether a batched step computed as usual reads the
 	// slots a recorded one reads, the bucket's: the two then give the same

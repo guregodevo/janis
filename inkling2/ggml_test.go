@@ -348,3 +348,40 @@ func TestATrimmedCacheGoesBackOnlyToWhatItHolds(t *testing.T) {
 		}
 	}
 }
+
+// A TRIM KEEPS THE MARK A NEXT PROMPT GOES BACK TO.
+//
+// A session marks a prompt one token short of its end (qwen.Session's
+// endMark): a next prompt that repeats it and parts after goes back there.
+// A sliding layer that drops its old keys while the reply is decoded
+// (trimSlack 3) kept that mark with 2 of the 7 keys before it: the next
+// prompt read on from it with a window short of 5, and its logits were
+// off a fresh session's by 80% of the largest (main at 3f56556). The
+// latest mark now keeps a copy of its window, and the logits are a fresh
+// session's.
+func TestGGMLATrimKeepsTheNextTurnsMark(t *testing.T) {
+	t.Setenv("JANIS_GGML_REL_F32", "1")
+	old := trimSlack
+	trimSlack = 3
+	defer func() { trimSlack = old }()
+	b := ggml.New()
+	t.Cleanup(b.Close)
+	m, want := loadTiny(t, b, "f32", false)
+	b.PinAll()
+	x := wantTokens(t, want)
+	prompt := append(append([]int32{}, x[:4]...), 41, 42, 43, 44, 45, 46, 47)
+	s := m.NewBatchSession()
+	s.Generate(b, x[:6], 3, qwen.SampleParams{})
+	s.Generate(b, prompt, 6, qwen.SampleParams{})
+	if first := s.Caches[0].(*VisitCache).first; first <= len(prompt)-1-7 {
+		t.Fatalf("the sliding layer dropped %d keys, want more than the mark's window lets", first)
+	}
+	again := append(append([]int32{}, prompt...), 90, 91)
+	next := s.Prefill(b, again, nil)
+	fresh := m.NewBatchSession().Prefill(b, again, nil)
+	diff, scale := maxDiff(next, fresh)
+	if diff > 2e-3*scale || math.IsNaN(diff) {
+		t.Errorf("the next prompt's logits are off by %.3g from a fresh session's (largest %.3g)", diff, scale)
+	}
+	t.Logf("the next prompt: off by %.3g of the largest logit from a fresh session", diff/scale)
+}

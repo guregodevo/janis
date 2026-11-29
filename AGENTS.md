@@ -25,6 +25,6 @@ Every model family janis serves (`qwen`, `qwen35`, `gemma`, `inkling2`, and the 
 | Family | Batched decode | Measured share of the ceiling |
 |---|---|---|
 | `qwen35` (Qwen3.5, Qwen3.8) | yes (`qwen35.BatchDecoder`) | not measured against a ceiling |
-| `inkling2` (Inkling 2) | pooled rows, recorded (`JANIS_INKLING_ROWS=1`, #83); per-conversation rows without it (#75) | RTX 5090: 1 stream 18%; pooled 4 and 8 streams 25% (161, 196 tok/s); per-conversation 6%; 12+ streams out of memory |
+| `inkling2` (Inkling 2) | pooled rows, recorded (`JANIS_INKLING_ROWS=1`, #83); per-conversation rows without it (#75) | RTX 5090: 1 stream 18%; pooled 4 and 8 streams 25% (161, 196 tok/s); per-conversation 6%. With Q8_0 8-bit experts, flat convolutions and parallel sampling (opt-in): a decode step of 32 rows 45% (611 tok/s); the server's sweep at 32 requests 19% (258 tok/s), prefill and rows joining or ending the rest |
 | `qwen` (Qwen3) | no | — |
 | `gemma` | no | — |
