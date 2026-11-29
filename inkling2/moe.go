@@ -292,6 +292,29 @@ func (e *expertStack) forward(c *ctx, x engine.Tensor, r routed) engine.Tensor {
 	return c.model(c.Mul(c.f32(y), g))
 }
 
+// all is forward for every expert on every row (engine.DenseExperts): x
+// [1, L, 1, 1, in] or [1, L, E, 1, in] -> [1, L, E, 1, out], each expert's
+// own scale on its rows with global.
+func (e *expertStack) all(c *ctx, d engine.DenseExperts, x engine.Tensor, global bool) engine.Tensor {
+	y := d.ModeMatmulAll(x, e.W, e.Scales, e.GroupSize, e.Bits, e.Mode)
+	if !global || e.Global == nil {
+		return c.model(y)
+	}
+	E := e.Global.Shape()[0]
+	return c.model(c.Mul(c.f32(y), c.Reshape(e.Global, 1, 1, E, 1, 1)))
+}
+
+// denseOK is whether every expert of the block can run on every row: the
+// stacks on the device, in a mode with no zero points.
+func (m *MoE) denseOK() bool {
+	for _, e := range []*expertStack{m.GateUp, m.Gate, m.Up, m.Down} {
+		if e != nil && (e.stream != nil || e.Mode == "affine" || e.W == nil) {
+			return false
+		}
+	}
+	return true
+}
+
 // routed is where a step's tokens were sent: idx [1, L, k] names an expert
 // of the layer for each of a token's k places. With the experts on disk,
 // ids is idx read back and experts the distinct ones.
@@ -377,21 +400,38 @@ func (m *MoE) Forward(c *ctx, x engine.Tensor) engine.Tensor {
 
 	r := m.route(c, idx)
 	xe := c.Reshape(x, 1, L, 1, 1, hidden)
+	// A step of a few rows on a backend that runs every expert (DenseExperts):
+	// the activations of every expert on every row, each token's k taken
+	// after the down experts.
+	dense, _ := c.Backend.(engine.DenseExperts)
+	if dense == nil || !fused || !m.denseOK() || !dense.DenseExpertsFor(L) {
+		dense = nil
+	}
+	kk := k // the experts each row's activations are of
+	up1 := func(e *expertStack) engine.Tensor {
+		if dense != nil {
+			return e.all(c, dense, xe, true)
+		}
+		return e.forward(c, xe, r)
+	}
+	if dense != nil {
+		kk = m.RouterT.Shape()[1]
+	}
 	var act engine.Tensor
 	if fused && m.GateUp != nil && m.GateUp.paired {
-		act = c.rel.CappedSwiGLU(c.f32(m.GateUp.forward(c, xe, r)), m.GateCap, m.UpCap)
+		act = c.rel.CappedSwiGLU(c.f32(up1(m.GateUp)), m.GateCap, m.UpCap)
 	} else {
 		var gate, up engine.Tensor
 		switch {
 		case m.GateUp != nil && m.GateUp.paired:
-			gu := m.GateUp.forward(c, xe, r) // [1, L, k, 1, 2I]: gate's rows, then up's
+			gu := up1(m.GateUp) // [1, L, kk, 1, 2I]: gate's rows, then up's
 			gate, up = c.f32(c.Slice(gu, 4, 0, I)), c.f32(c.Slice(gu, 4, I, 2*I))
 		case m.GateUp != nil:
-			gu := c.Reshape(m.GateUp.forward(c, xe, r), 1, L, k, I, 2)
-			gate = c.f32(c.Reshape(c.Slice(gu, 4, 0, 1), 1, L, k, 1, I))
-			up = c.f32(c.Reshape(c.Slice(gu, 4, 1, 2), 1, L, k, 1, I))
+			gu := c.Reshape(up1(m.GateUp), 1, L, kk, I, 2)
+			gate = c.f32(c.Reshape(c.Slice(gu, 4, 0, 1), 1, L, kk, 1, I))
+			up = c.f32(c.Reshape(c.Slice(gu, 4, 1, 2), 1, L, kk, 1, I))
 		default:
-			gate, up = c.f32(m.Gate.forward(c, xe, r)), c.f32(m.Up.forward(c, xe, r))
+			gate, up = c.f32(up1(m.Gate)), c.f32(up1(m.Up))
 		}
 		// SwiGLU with both branches softly capped: tanh(x/cap)*cap.
 		if fused {
@@ -407,7 +447,13 @@ func (m *MoE) Forward(c *ctx, x engine.Tensor) engine.Tensor {
 		if g := m.Down.Global; g != nil {
 			weights = c.Mul(weights, c.Reshape(c.TakeAxis(g, idx, 0), 1, L, k))
 		}
-		out := c.f32(c.Reshape(m.Down.matmul(c, c.model(act), m.Down.W, m.Down.Scales, m.Down.Biases, idx), 1, L, k, hidden))
+		var out engine.Tensor
+		if dense != nil {
+			all := c.Reshape(m.Down.all(c, dense, c.model(act), false), 1, L, kk, hidden)
+			out = c.f32(dense.TakeExperts(all, idx))
+		} else {
+			out = c.f32(c.Reshape(m.Down.matmul(c, c.model(act), m.Down.W, m.Down.Scales, m.Down.Biases, idx), 1, L, k, hidden))
+		}
 		return c.model(c.rel.WeightedSum(out, weights))
 	}
 	out := c.f32(c.Reshape(m.Down.forward(c, c.model(act), r), 1, L, k, hidden))

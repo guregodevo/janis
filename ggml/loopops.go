@@ -13,6 +13,7 @@ import (
 	"math"
 	"os"
 	"runtime"
+	"strconv"
 	"sync"
 
 	"github.com/guregodevo/janis/engine"
@@ -315,6 +316,69 @@ func (b *Backend) GatherModeMatmul(x, w, scales, rhsIndices engine.Tensor, group
 		return C.ggml_reshape_4d(ctx, r, m[0], m[1], m[2], m[3])
 	})
 }
+
+// allExperts (JANIS_GGML_ALL_EXPERTS=1) runs every expert on every row
+// of a step of more than ggml-cuda's vector-kernel batch of rows (8), up to
+// allExpertsMax: a mul_mat_id past those rows synchronizes the stream to
+// sort the rows by expert, and ggml-cuda then launches the step kernel by
+// kernel instead of as a CUDA graph. At 32 rows of Inkling 2 Mini on an
+// RTX 5090 a step was ~6,400 launches and 86 synchronizations, the GPU busy
+// 75% of it (2026-11-29, nsys); at 32 rows 112 of 128 experts are read
+// anyway, so every expert reads a seventh more. Opt-in until measured.
+// JANIS_GGML_ALL_EXPERTS_MIN sets the least rows (for tests).
+func allExperts() bool { return os.Getenv("JANIS_GGML_ALL_EXPERTS") == "1" }
+
+const allExpertsMax = 64
+
+// DenseExpertsFor is whether a step of rows tokens takes every expert
+// (engine.DenseExperts).
+func (b *Backend) DenseExpertsFor(rows int) bool {
+	least := 9
+	if v, err := strconv.Atoi(os.Getenv("JANIS_GGML_ALL_EXPERTS_MIN")); err == nil && v > 0 {
+		least = v
+	}
+	return allExperts() && rows >= least && rows <= allExpertsMax
+}
+
+// ModeMatmulAll is GatherModeMatmul for every expert of the stack, one
+// batched mul_mat over the experts (engine.DenseExperts).
+func (b *Backend) ModeMatmulAll(x, w, scales engine.Tensor, groupSize, bits int, mode string) engine.Tensor {
+	tx := as(x)
+	q := b.modeStack(as(w), as(scales), groupSize, bits, mode)
+	xs := tx.shape
+	in, A, L := xs[len(xs)-1], xs[len(xs)-3], xs[len(xs)-4]
+	E, out := q.shape[0], q.shape[1]
+	if A != 1 && A != E {
+		panic(fmt.Sprintf("ggml: ModeMatmulAll of %v over %d experts", xs, E))
+	}
+	return b.op(engine.F32, []int{1, L, E, 1, out}, []*tensor{tx, q, as(w)}, func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor {
+		cin, cL, cE := C.int64_t(in), C.int64_t(L), C.int64_t(E)
+		xb := contig(ctx, f32(ctx, tx))
+		var xe *C.struct_ggml_tensor // ne (in, L, E)
+		if A == 1 {
+			xe = C.ggml_repeat_4d(ctx, C.ggml_reshape_3d(ctx, xb, cin, cL, 1), cin, cL, cE, 1)
+		} else {
+			xe = C.ggml_cont(ctx, C.ggml_permute(ctx, C.ggml_reshape_3d(ctx, xb, cin, cE, cL), 0, 2, 1, 3))
+		}
+		r := C.ggml_mul_mat(ctx, q.t, xe)                        // ne (out, L, E)
+		r = C.ggml_cont(ctx, C.ggml_permute(ctx, r, 0, 2, 1, 3)) // ne (out, E, L)
+		return C.ggml_reshape_4d(ctx, r, C.int64_t(out), 1, cE, cL)
+	})
+}
+
+// TakeExperts gathers each token's k experts' rows (engine.DenseExperts).
+func (b *Backend) TakeExperts(y, idx engine.Tensor) engine.Tensor {
+	ty, ti := as(y), as(idx)
+	L, E, D := ty.shape[1], ty.shape[2], ty.shape[3]
+	k := ti.shape[2]
+	return b.op(engine.F32, []int{1, L, k, D}, []*tensor{ty, ti}, func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor {
+		yy := C.ggml_reshape_3d(ctx, contig(ctx, f32(ctx, ty)), C.int64_t(D), C.int64_t(E), C.int64_t(L))
+		ids := C.ggml_reshape_2d(ctx, contig(ctx, ti.t), C.int64_t(k), C.int64_t(L))
+		return C.ggml_get_rows(ctx, yy, ids) // ne (D, k, L)
+	})
+}
+
+var _ engine.DenseExperts = (*Backend)(nil)
 
 var _ engine.LoopOps = (*Backend)(nil)
 
