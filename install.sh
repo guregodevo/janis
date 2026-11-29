@@ -7,6 +7,9 @@
 # changes where the binary goes. Linux (amd64, arm64): one file. macOS (Apple
 # silicon): the binary, and the three MLX files it loads into ../lib/janis
 # beside it (~/.local/lib/janis). Nothing else is installed or changed.
+# JANIS_CUDA=1 (Linux amd64 with an NVIDIA GPU and the CUDA 12 runtime) takes
+# the build with ggml's CUDA kernels: the binary, and the ggml libraries into
+# ../lib/janis. Serve with JANIS_GGML_DEVICE=gpu.
 set -eu
 
 repo=https://github.com/guregodevo/janis
@@ -26,6 +29,9 @@ esac
 if [ "$os" = darwin ]; then
   [ "$arch" = arm64 ] || { echo "janis on a Mac needs Apple silicon (MLX has no Metal on Intel): $repo#build" >&2; exit 1; }
   asset=janis-darwin-arm64.tar.gz
+elif [ "${JANIS_CUDA:-}" = 1 ]; then
+  [ "$arch" = amd64 ] || { echo "the CUDA build is for linux/amd64 only" >&2; exit 1; }
+  asset=janis-linux-amd64-cuda.tar.gz
 else
   asset=janis-linux-$arch
 fi
@@ -62,6 +68,14 @@ if [ "$os" = darwin ]; then
   mv "$tmp/x/libmlx.dylib" "$tmp/x/libmlxc.dylib" "$tmp/x/mlx.metallib" "$libdir/"
   mv "$tmp/x/janis" "$dir/janis"
   placed="$dir/janis (MLX in $libdir)"
+elif [ "${JANIS_CUDA:-}" = 1 ]; then
+  libdir=$(cd "$dir/.." && pwd)/lib/janis
+  mkdir -p "$libdir" "$tmp/x"
+  tar -xzf "$tmp/$asset" -C "$tmp/x"
+  rm -f "$libdir"/libggml*.so*
+  mv "$tmp/x"/libggml*.so* "$libdir/"
+  mv "$tmp/x/janis" "$dir/janis"
+  placed="$dir/janis (ggml with CUDA in $libdir)"
 else
   chmod +x "$tmp/$asset"
   mv "$tmp/$asset" "$dir/janis"

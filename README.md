@@ -78,6 +78,22 @@ curl -s localhost:8090/v1/chat/completions -H 'Content-Type: application/json' \
   -d '{"model": "Qwen3-8B-4bit", "messages": [{"role": "user", "content": "2+3?"}]}'
 ```
 
+Linux amd64 with an NVIDIA GPU: `JANIS_CUDA=1` takes the build with ggml's
+CUDA kernels, so nothing is compiled on the host. The ggml libraries go to
+`~/.local/lib/janis`.
+
+```bash
+curl -fsSL https://github.com/guregodevo/janis/releases/latest/download/install.sh | JANIS_CUDA=1 sh
+JANIS_GGML_DEVICE=gpu janis serve
+```
+
+| The CUDA build | |
+|---|---|
+| Asset | `janis-linux-amd64-cuda.tar.gz` |
+| GPU architectures | A100, RTX 30 and A6000, RTX 40 and Ada and L40S, H100, RTX 50 (compute capability 8.0, 8.6, 8.9, 9.0, 12.0) |
+| The host brings | the CUDA 12 runtime (`nvidia/cuda:12.x` runtime or devel image), the NVIDIA driver, `libgomp1` |
+| Another GPU or CUDA version | build from source: `scripts/fetch-ggml.sh --cuda` |
+
 `janis start` (or `janis serve --detach`) is for a CI job or a script: the
 model is pulled when missing, the server runs in the background (its output
 appended to `janis-8090.log` in the temp directory, or `--log`), and the

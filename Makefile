@@ -1,4 +1,4 @@
-.PHONY: all tokenizer-lib install-lib build test vet dist dist-check help
+.PHONY: all tokenizer-lib install-lib build test vet dist dist-check dist-cuda dist-check-cuda help
 
 # janis — local inference for open-weight models on Apple Silicon (MLX),
 # with a pure-Go CPU fallback. The MLX backend links mlx-c from Homebrew and
@@ -67,6 +67,22 @@ endif
 	@cd $(DIST) && $(SHA256) $(ASSET) > $(ASSET).sha256
 	@ls -la $(DIST)/$(ASSET) $(DIST)/$(ASSET).sha256
 
+# dist-cuda builds the Linux asset for an NVIDIA GPU, on a machine with the
+# CUDA toolkit: dist/janis-linux-amd64-cuda.tar.gz, the binary with ggml's
+# shared libraries, the CUDA kernels among them (scripts/bundle-cuda.sh).
+CUDA_ASSET := janis-linux-amd64-cuda.tar.gz
+dist-cuda: tokenizer-lib
+	@mkdir -p $(DIST)
+	@VERSION=$(VERSION) bash scripts/bundle-cuda.sh $(DIST)/$(CUDA_ASSET)
+	@cd $(DIST) && $(SHA256) $(CUDA_ASSET) > $(CUDA_ASSET).sha256
+	@ls -la $(DIST)/$(CUDA_ASSET) $(DIST)/$(CUDA_ASSET).sha256
+
+# dist-check-cuda runs that archive from an empty directory, asked for the
+# GPU: one answer from the GPU, or from the CPU on a machine with none.
+dist-check-cuda:
+	@d=$$(mktemp -d) && tar -xzf $(DIST)/$(CUDA_ASSET) -C $$d && \
+	 JANIS_GGML_DEVICE=gpu bash scripts/smoke.sh $$d/janis $(PORT)
+
 # dist-check runs the asset as a user gets it, from an empty directory: the
 # archive extracted on macOS, the file copied on Linux; then one answer from
 # Qwen3-0.6B-4bit (scripts/smoke.sh). PORT= picks another port than 8090.
@@ -83,4 +99,6 @@ help:
 	@echo "make test           run the tests"
 	@echo "make dist           the release asset for this OS and arch, into dist/ (with its .sha256)"
 	@echo "make dist-check     run that asset from an empty directory: one answer from Qwen3-0.6B-4bit"
+	@echo "make dist-cuda      the Linux archive for an NVIDIA GPU (needs the CUDA toolkit), into dist/"
+	@echo "make dist-check-cuda  run that archive from an empty directory, asked for the GPU"
 	@echo "CGO_ENABLED=0 go build ./...   the cgo-free build (no MLX, no tokenizer lib)"

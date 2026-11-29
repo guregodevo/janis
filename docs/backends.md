@@ -12,7 +12,9 @@ about fifty ops); a backend is an implementation of it. Three exist:
 The ggml backend (package `ggml`, 2026-10-25) links ggml at llama.cpp's
 pinned tag (`scripts/fetch-ggml.sh`: the prebuilt libraries on a Mac; on
 Linux built with cmake, about a minute for the CPU, `--cuda` about 20 minutes
-once for the GPU present, `--static` for the one-file release). Ops are
+once for the GPU present, `--static` for the one-file release; the
+release's CUDA archive, `make dist-cuda`, holds that build for five GPU
+architectures). Ops are
 recorded and flushed as one graph per step, tensors stay on the device, and
 the engine's pin/sweep protocol frees each step's temporaries. MLX's 4-bit
 weights are repacked once: on a GPU into ggml's Q4_1 (the same affine
