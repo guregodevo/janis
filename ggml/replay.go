@@ -833,8 +833,20 @@ func (s *step) RunRows(toks []int32, offs []int) []float32 {
 		setFloat32(e.out, dequantRows(e.w, e.s, e.b, toks, e.groupSize, e.bits))
 	}
 	s.rs.fillRows(offs)
+	if keepRowLogits {
+		// The rows' logits are sampled before the next step reads them
+		// again (qwen.ParallelSample): 25.7 MB a step at 32 rows of
+		// Inkling 2 Mini, otherwise made and cleared each step.
+		if s.out == nil {
+			s.out = make([]float32, s.vocab)
+		}
+		return s.computeInto(s.out)
+	}
 	return s.compute()
 }
+
+// keepRowLogits is JANIS_PARALLEL_SAMPLE=1's part here (qwen.ParallelSample).
+var keepRowLogits = os.Getenv("JANIS_PARALLEL_SAMPLE") == "1"
 
 func (s *step) Run(tok int32, offset int) []float32 {
 	if timing {
