@@ -153,6 +153,8 @@ import (
 // Backend is one ggml backend (CPU, or the device JANIS_GGML_DEVICE names)
 // behind the engine's interface. One generation at a time, as the others.
 type Backend struct {
+	// pre is what the op being built puts before its result (pendingRef.pre).
+	pre []*C.struct_ggml_tensor
 	// spreads are affine8's spread matrices, by the number of groups.
 	spreads map[int]*tensor
 	be      C.ggml_backend_t
@@ -547,6 +549,46 @@ type pendingRef struct {
 	strong *tensor
 	bytes  C.size_t
 	site   string // JANIS_GGML_PROF: the backend method that recorded it
+	// pre are nodes of the op that go into the graph before its result,
+	// when it computes there (laneDot's views): ggml-cuda fuses only nodes
+	// that lie one after another.
+	pre []*C.struct_ggml_tensor
+}
+
+// expandPre expands into g, before the results, each pending op's pre when
+// the op computes in the graph of extra and live: a probe graph of those,
+// made apart, says which do. Nothing when no op has pre.
+func expandPre(g *C.struct_ggml_cgraph, nodes int, extra []*C.struct_ggml_tensor, pending []pendingRef, live []*tensor) {
+	any := false
+	for _, p := range pending {
+		if len(p.pre) > 0 {
+			any = true
+			break
+		}
+	}
+	if !any {
+		return
+	}
+	ctx := C.janis_ctx(C.ggml_graph_overhead_custom(C.size_t(nodes), false))
+	defer C.ggml_free(ctx)
+	probe := C.ggml_new_graph_custom(ctx, C.size_t(nodes), false)
+	for _, e := range extra {
+		C.ggml_build_forward_expand(probe, e)
+	}
+	for _, t := range live {
+		C.ggml_build_forward_expand(probe, t.t)
+	}
+	in := make(map[*C.struct_ggml_tensor]bool, int(C.ggml_graph_n_nodes(probe)))
+	for i := 0; i < int(C.ggml_graph_n_nodes(probe)); i++ {
+		in[C.ggml_graph_node(probe, C.int(i))] = true
+	}
+	for _, p := range pending {
+		if len(p.pre) > 0 && in[p.node] {
+			for _, v := range p.pre {
+				C.ggml_build_forward_expand(g, v)
+			}
+		}
+	}
 }
 
 // reuseAbove is the batch size, in bytes, from which a flush asks the
@@ -925,7 +967,10 @@ func (b *Backend) op(dt engine.DType, shape []int, inputs []*tensor, fn func(ctx
 	if b.rec == nil {
 		b.newRec()
 	}
+	b.pre = nil
 	node := fn(b.rec)
+	pre := b.pre
+	b.pre = nil
 	out := &tensor{t: node, shape: append([]int(nil), shape...), dt: dt}
 	if check {
 		_, file, line, _ := runtime.Caller(1)
@@ -957,7 +1002,7 @@ func (b *Backend) op(dt engine.DType, shape []int, inputs []*tensor, fn func(ctx
 	if out.via != nil {
 		out.via.deps = out.deps
 	}
-	ref := pendingRef{node: node, wp: weak.Make(out), bytes: C.ggml_nbytes(node)}
+	ref := pendingRef{node: node, wp: weak.Make(out), bytes: C.ggml_nbytes(node), pre: pre}
 	if check {
 		ref.strong = out
 	}
@@ -1024,6 +1069,7 @@ func (b *Backend) flushLocked() {
 	for _, e := range extra {
 		C.ggml_build_forward_expand(g, e) // first in the graph: the cache writes
 	}
+	expandPre(g, b.recCap, extra, pending, live)
 	for _, t := range live {
 		C.ggml_build_forward_expand(g, t.t) // a dropped result nothing reads is not computed at all
 	}

@@ -512,9 +512,9 @@ func (b *Backend) relAttendRows(tq, tk, tv, tr, tp, proj, tsk *tensor, pos, wind
 // as llama.cpp builds it: the scores are one matmul against the queries,
 // the softmax takes the scale, and the states are copied transposed once
 // for the product with the weights. With shortDots every length takes the
-// chunk's way, its product laneDot once per query, so that a token's product
-// is the same alone, in a batch and in a prompt (the scores' matmul is too
-// on the CPU; on a GPU it is cuBLAS's, TF32, for several tokens).
+// chunk's way, its scores a matmul with the states as rows and its product
+// laneDot once per query, so that a token's mix is the same alone, in a
+// batch and in a prompt.
 func (b *Backend) DepthMix(stack, queryT engine.Tensor) engine.Tensor {
 	ts := as(stack)
 	S, D := ts.shape[2], ts.shape[3]
@@ -527,11 +527,27 @@ func (b *Backend) DepthMix(stack, queryT engine.Tensor) engine.Tensor {
 		return b.op(engine.F32, []int{1, L, Q, D}, []*tensor{ts, tq, q}, func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor {
 			cD, cS, cL, cQ := C.int64_t(D), C.int64_t(S), C.int64_t(L), C.int64_t(Q)
 			st := contig(ctx, f32(ctx, ts))
-			scores := C.ggml_mul_mat(ctx, transposed(ctx, tq, q), C.ggml_reshape_2d(ctx, st, cD, cS*cL)) // ne (Q, S*L)
-			if Q == 1 {
-				scores = C.ggml_reshape_3d(ctx, scores, cS, 1, cL)
+			var scores *C.struct_ggml_tensor // ne (S, Q, L)
+			if shortDots() {
+				// The states as the rows and the queries as the columns: each
+				// score is one state's dot with a query, the same kernel
+				// whatever the tokens (mul_mat_vec_f on a GPU, for up to 8
+				// queries). The states as the columns took a kernel by their
+				// number: a token alone and in a chunk of 4 rounded apart on
+				// the CPU (4 queries), and cuBLAS's TF32 on a GPU.
+				scores = C.ggml_mul_mat(ctx, C.ggml_reshape_2d(ctx, st, cD, cS*cL), transposed(ctx, tq, q)) // ne (S*L, Q)
+				if Q == 1 {
+					scores = C.ggml_reshape_3d(ctx, scores, cS, 1, cL)
+				} else {
+					scores = C.ggml_cont(ctx, C.ggml_permute(ctx, C.ggml_reshape_3d(ctx, scores, cS, cL, cQ), 0, 2, 1, 3))
+				}
 			} else {
-				scores = C.ggml_cont(ctx, C.ggml_permute(ctx, C.ggml_reshape_3d(ctx, scores, cQ, cS, cL), 1, 0, 2, 3))
+				scores = C.ggml_mul_mat(ctx, transposed(ctx, tq, q), C.ggml_reshape_2d(ctx, st, cD, cS*cL)) // ne (Q, S*L)
+				if Q == 1 {
+					scores = C.ggml_reshape_3d(ctx, scores, cS, 1, cL)
+				} else {
+					scores = C.ggml_cont(ctx, C.ggml_permute(ctx, C.ggml_reshape_3d(ctx, scores, cQ, cS, cL), 1, 0, 2, 3))
+				}
 			}
 			p := C.ggml_soft_max_ext(ctx, scores, nil, C.float(1/math.Sqrt(float64(D))), 0) // ne (S, Q, L)
 			if shortDots() {
@@ -544,7 +560,7 @@ func (b *Backend) DepthMix(stack, queryT engine.Tensor) engine.Tensor {
 					} else {
 						pq = C.ggml_cont(ctx, C.ggml_view_3d(ctx, p, 1, cS, cL, p.nb[0], p.nb[2], C.size_t(i)*p.nb[1]))
 					}
-					o := laneDot(ctx, st3, pq)
+					o := b.laneDot(ctx, st3, pq)
 					if out == nil {
 						out = o
 					} else {
@@ -575,7 +591,7 @@ func (b *Backend) WeightedSum(y, w engine.Tensor) engine.Tensor {
 		if shortDots() {
 			yy := C.ggml_reshape_3d(ctx, contig(ctx, f32(ctx, ty)), cD, cK, cL)
 			ww := C.ggml_reshape_3d(ctx, contig(ctx, f32(ctx, tw)), 1, cK, cL)
-			return C.ggml_reshape_3d(ctx, laneDot(ctx, yy, ww), cD, cL, 1)
+			return C.ggml_reshape_3d(ctx, b.laneDot(ctx, yy, ww), cD, cL, 1)
 		}
 		yT := C.ggml_cont(ctx, C.ggml_permute(ctx, C.ggml_reshape_3d(ctx, contig(ctx, f32(ctx, ty)), cD, cK, cL), 1, 0, 2, 3)) // ne (K, D, L)
 		ww := C.ggml_reshape_3d(ctx, contig(ctx, f32(ctx, tw)), cK, 1, cL)
@@ -678,50 +694,32 @@ func warpSum(ctx *C.struct_ggml_context, x *C.struct_ggml_tensor) *C.struct_ggml
 // warp for its few products: at 2,200-token prompts of Inkling 2 Mini on an
 // RTX 5090 those matmuls took 886 ms of 3,718 ms of kernels, 0.58 ms each
 // for the 151 MB of a 2,048-token chunk (2026-11-29, nsys). Not the same
-// bits: the matmul fuses a lane's second product into its add. Opt-in until
-// measured.
+// bits: the matmul fuses each product into its add. Opt-in until measured.
 func shortDots() bool { return os.Getenv("JANIS_GGML_SHORTDOTS") == "1" }
 
-// laneDot is x ne (D, S, L) times w ne (1, S, L) summed over S, ne (D, 1, L),
-// in the order of ggml-cuda's mul_mat_vec_f for f32: lane t adds the
-// products of the pairs t, t+32, ... in turn, and the lanes are summed by
-// xor butterfly at offset 16, 8, 4, 2, 1 (warpSum). The matmul fuses each
-// product but a lane's first into its add; here each is rounded first.
-func laneDot(ctx *C.struct_ggml_context, x, w *C.struct_ggml_tensor) *C.struct_ggml_tensor {
+// laneDot is x ne (D, S, L) times w ne (1, S, L) summed over S, ne (D, 1, L):
+// the products added in turn, ((p0 + p1) + p2) + ..., a chain of adds that
+// ggml-cuda runs as one kernel (up to 8 a kernel) once the views it reads
+// come before it in the graph (b.pre). Each add of a lane was a kernel of
+// its own: at 32 rows of Inkling 2 Mini on an RTX 5090 a decode step had
+// ~1,350 of ~6,400 launches in these adds (2026-11-29, nsys). The CPU adds
+// in the same order, so the two give the same bits.
+func (b *Backend) laneDot(ctx *C.struct_ggml_context, x, w *C.struct_ggml_tensor) *C.struct_ggml_tensor {
 	S := int(x.ne[1])
 	prod := C.ggml_mul(ctx, x, w) // ne (D, S, L)
-	elem := func(s int) *C.struct_ggml_tensor {
-		return C.ggml_view_3d(ctx, prod, prod.ne[0], 1, prod.ne[2], prod.nb[1], prod.nb[2], C.size_t(s)*prod.nb[1])
+	elems := make([]*C.struct_ggml_tensor, S)
+	for s := range elems {
+		elems[s] = C.ggml_view_3d(ctx, prod, prod.ne[0], 1, prod.ne[2], prod.nb[1], prod.nb[2], C.size_t(s)*prod.nb[1])
 	}
-	pairs := (S + 1) / 2
-	lanes := make([]*C.struct_ggml_tensor, min(pairs, 32))
-	added := false
-	for t := range lanes {
-		for c := t; c < pairs; c += 32 {
-			for _, s := range []int{2 * c, 2*c + 1} {
-				if s >= S {
-					continue
-				}
-				if lanes[t] == nil {
-					lanes[t] = elem(s)
-				} else {
-					lanes[t] = C.ggml_add(ctx, lanes[t], elem(s))
-					added = true
-				}
-			}
-		}
+	if S == 1 {
+		return C.ggml_cont(ctx, elems[0])
 	}
-	for o := 16; o >= 1; o >>= 1 {
-		for i := 0; i < o && i+o < len(lanes); i++ {
-			lanes[i] = C.ggml_add(ctx, lanes[i], lanes[i+o])
-			added = true
-		}
-		lanes = lanes[:min(len(lanes), o)]
+	b.pre = append(b.pre, elems...)
+	sum := elems[0]
+	for _, e := range elems[1:] {
+		sum = C.ggml_add(ctx, sum, e)
 	}
-	if !added {
-		return C.ggml_cont(ctx, lanes[0])
-	}
-	return lanes[0]
+	return sum
 }
 
 // ShiftIn is the window of the next position (engine.RelAttention): one

@@ -721,6 +721,7 @@ func (b *Backend) EndStep(ids, logits engine.Tensor, next []engine.Tensor) (engi
 	for _, e := range extra {
 		C.ggml_build_forward_expand(g, e)
 	}
+	expandPre(g, nodes, extra, pending, live)
 	for _, t := range live {
 		keep(t.t)
 		C.ggml_build_forward_expand(g, t.t)
