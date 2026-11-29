@@ -1,0 +1,252 @@
+//go:build ggml
+
+package inkling2
+
+import (
+	"fmt"
+	"testing"
+
+	"github.com/guregodevo/janis/ggml"
+	"github.com/guregodevo/janis/qwen"
+)
+
+// fixedCase is a reply of the fixed-row tests: on its slot, from the step
+// it joins at, or when the reply before it on the slot ends. A next turn
+// (after >= 0, turn) reads the reply before it, its prompt and its reply,
+// then more.
+type fixedCase struct {
+	slot   int
+	prompt []int32
+	gen    int
+	join   int
+	after  int // the case before it on the slot, -1 for none
+	turn   bool
+}
+
+// decodeOnFixedRows decodes the cases greedily on fixed rows as the
+// engine does (JANIS_FIXED_ROWS=1): one row a slot through qwen.StepRows,
+// a reply begun with BeginLate after its slot's row is taken back
+// (qwen.Reclaim) and written into the row again (qwen.Relend), every row
+// taken back when it cannot be, at most one reply begun a step, as the
+// server's loop. Each reply is checked against the one its slot's
+// conversation generates alone: a fresh session's, or for a next turn the
+// session that generated the turn before. It returns how the steps ran, with
+// "pooled" the batches the rows were lent to and "relend failed" the
+// replies that did not join a row in place.
+func decodeOnFixedRows(t *testing.T, b *ggml.Backend, m *Model, slots int, cases []fixedCase) map[string]int {
+	t.Helper()
+	sessions := make([]*qwen.Session, slots)
+	for i := range sessions {
+		sessions[i] = m.NewBatchSession()
+	}
+	d := m.NewBatchDecoder()
+	gens := make([]*qwen.Gen, slots)
+	on := make([]int, slots) // the case on each slot
+	prompts := make([][]int32, len(cases))
+	replies := make([][]int32, len(cases))
+	done := make([]bool, len(cases))
+	started := make([]bool, len(cases))
+	ran := map[string]int{}
+	var pool *rowBatch
+	for step := 0; ; step++ {
+		if step > 1000 {
+			t.Fatal("the replies do not end")
+		}
+		for i, fc := range cases {
+			if started[i] || fc.join > step || gens[fc.slot] != nil || (fc.after >= 0 && !done[fc.after]) {
+				continue
+			}
+			prompts[i] = fc.prompt
+			if fc.turn {
+				prompts[i] = append(append(append([]int32{}, prompts[fc.after]...), replies[fc.after]...), fc.prompt...)
+			}
+			qwen.Reclaim(b, sessions, fc.slot)
+			g := sessions[fc.slot].BeginLate(b, prompts[i], fc.gen, qwen.SampleParams{})
+			if g == nil {
+				t.Fatalf("reply %d did not begin", i)
+			}
+			if !qwen.Relend(b, sessions, fc.slot) {
+				d.Settle()
+				qwen.Release(b, sessions)
+				b.Sweep()
+				ran["relend failed"]++
+			}
+			gens[fc.slot], on[fc.slot], started[i] = g, i, true
+			break // one a step, as the server begins them
+		}
+		live := false
+		for _, g := range gens {
+			live = live || g != nil
+		}
+		if !live {
+			all := true
+			for i := range cases {
+				all = all && done[i]
+			}
+			if all {
+				break
+			}
+			continue
+		}
+		qwen.StepRows(b, d, sessions, gens)
+		ran[d.Ran()]++
+		if d.rows != nil && d.rows != pool {
+			pool = d.rows
+			ran["pooled"]++
+		}
+		for s, g := range gens {
+			if g != nil && g.Done() {
+				replies[on[s]], done[on[s]] = g.Finish(), true
+				gens[s] = nil
+			}
+		}
+	}
+	d.Settle()
+	qwen.Release(b, sessions)
+	alone := make([]*qwen.Session, slots)
+	for i, fc := range cases {
+		if alone[fc.slot] == nil || !fc.turn {
+			alone[fc.slot] = m.NewBatchSession()
+		}
+		want := alone[fc.slot].Generate(b, prompts[i], fc.gen, qwen.SampleParams{})
+		if fmt.Sprint(replies[i]) != fmt.Sprint(want) {
+			t.Errorf("reply %d (slot %d, %d tokens of prompt): on fixed rows %v\nalone %v", i, fc.slot, len(prompts[i]), replies[i], want)
+		}
+	}
+	return ran
+}
+
+// ON FIXED ROWS, REPLIES THAT JOIN AND LEAVE ARE THE REPLIES ALONE.
+//
+// Four slots decode seven replies on fixed rows (JANIS_INKLING_ROWS=1,
+// the rows held as JANIS_FIXED_ROWS holds them): prompts of 3 to 21
+// tokens, inside the sliding window of 8 and past it, joining at
+// different steps and ending at different steps; three slots take a
+// second reply when their first ends, one of them the next turn of its
+// conversation (its prompt, its reply, then more), the others prompts of
+// their own, one shorter than the slot's first. The rows are pooled once
+// and the step recorded once (JANIS_GGML_REPLAY=cpu): every reply after
+// the first joins its row in place, every reply that ends leaves it, and
+// the 50 steps of the longest reply take the sliding visits' rings of 32
+// slots round. Without the recording, every step is computed as usual on
+// the one pool. Each reply is the one its conversation generates alone,
+// the attention read in f32 (TestGGMLRepliesDecodedTogetherAreTheRepliesDecodedAlone).
+// The next turn is compared with its session's next turn alone, read on
+// from the caches: a fresh session reading the whole prompt in one pass
+// parts from both at its sixth token, a near tie of the tiny model's
+// random weights (measured).
+func TestGGMLOnFixedRowsRepliesThatJoinAndLeaveAreTheRepliesAlone(t *testing.T) {
+	for _, replay := range []string{"cpu", ""} {
+		t.Run("JANIS_GGML_REPLAY="+replay, func(t *testing.T) {
+			t.Setenv("JANIS_GGML_REL_F32", "1")
+			t.Setenv("JANIS_INKLING_ROWS", "1")
+			t.Setenv("JANIS_GGML_REPLAY", replay)
+			b := ggml.New()
+			defer b.Close()
+			m, want := loadTiny(t, b, "f32", false)
+			b.PinAll()
+			ids := wantTokens(t, want)
+			cases := []fixedCase{
+				{slot: 0, prompt: ids[:3], gen: 6, after: -1},
+				{slot: 1, prompt: ids[:12], gen: 15, join: 1, after: -1},
+				{slot: 2, prompt: promptOf(21, 5), gen: 50, join: 3, after: -1},
+				{slot: 3, prompt: promptOf(9, 2), gen: 10, join: 5, after: -1},
+				{slot: 1, prompt: []int32{7, 9}, gen: 12, after: 1, turn: true},
+				{slot: 3, prompt: promptOf(14, 3), gen: 20, after: 3},
+				{slot: 0, prompt: promptOf(5, 4), gen: 8, after: 0},
+			}
+			ran := decodeOnFixedRows(t, b, m, 4, cases)
+			t.Logf("%v", ran)
+			if ran["pooled"] != 1 || ran["relend failed"] != 1 {
+				t.Errorf("the steps ran %v, want one pool, and every reply but the first joined in place", ran)
+			}
+			if replay != "" && (ran["record"] != 1 || ran["plain"] != 0) {
+				t.Errorf("the steps ran %v, want one recorded and the others replayed", ran)
+			}
+			if replay == "" && (ran["record"] != 0 || ran["replay"] != 0) {
+				t.Errorf("the steps ran %v, want every one computed as usual", ran)
+			}
+		})
+	}
+}
+
+// ON FIXED ROWS, A FULL VISIT'S RING THAT FILLS IS POOLED AGAIN.
+//
+// On fixed rows a full visit's pool is a ring of its longest row and the
+// spare. With JANIS_POOL_SPARE=4, replies of 240 and 251 tokens of prompt
+// on two of three slots: the first pools the rows, a ring of 256 slots;
+// the second joins a step later, its keys ending at slot 240 and starting
+// before slot 0, at the ring's end. Six steps on, the ring would write
+// over its first key: every row is taken back and pooled again. A third
+// reply of 600 tokens does not fit the new ring, of 512 slots, and stacks every row again.
+// The replies are the ones fresh sessions generate alone.
+func TestGGMLOnFixedRowsAFullRingThatFillsIsPooledAgain(t *testing.T) {
+	t.Setenv("JANIS_GGML_REL_F32", "1")
+	t.Setenv("JANIS_INKLING_ROWS", "1")
+	t.Setenv("JANIS_GGML_REPLAY", "cpu")
+	t.Setenv("JANIS_POOL_SPARE", "4")
+	b := ggml.New()
+	defer b.Close()
+	m, _ := loadTiny(t, b, "f32", false)
+	b.PinAll()
+	cases := []fixedCase{
+		{slot: 0, prompt: promptOf(240, 7), gen: 30, after: -1},
+		{slot: 1, prompt: promptOf(251, 8), gen: 30, join: 1, after: -1},
+		{slot: 2, prompt: promptOf(600, 9), gen: 10, join: 12, after: -1},
+	}
+	ran := decodeOnFixedRows(t, b, m, 3, cases)
+	t.Logf("%v", ran)
+	if ran["pooled"] < 3 || ran["relend failed"] != 2 || ran["record"] != ran["pooled"] {
+		t.Errorf("the steps ran %v, want a pool again when the ring fills and when a reply does not fit, each recorded", ran)
+	}
+}
+
+// ON FIXED ROWS, A ROW TAKEN BACK LEAVES THE OTHERS IN PLACE.
+//
+// Three replies decode on fixed rows, the step recorded; the second's
+// conversation is taken back by a use of its own (a mark, as a prompt
+// read alone makes): its row holds no conversation from then on, the
+// other two rows stay in the pool, and the next step is the recorded one
+// run again. Its caches are the length it had.
+func TestGGMLOnFixedRowsARowTakenBackLeavesTheOthersInPlace(t *testing.T) {
+	t.Setenv("JANIS_INKLING_ROWS", "1")
+	t.Setenv("JANIS_GGML_REPLAY", "cpu")
+	b := ggml.New()
+	defer b.Close()
+	m, want := loadTiny(t, b, "f32", false)
+	b.PinAll()
+	ids := wantTokens(t, want)
+	sessions := []*qwen.Session{m.NewBatchSession(), m.NewBatchSession(), m.NewBatchSession()}
+	gens := make([]*qwen.Gen, 3)
+	for j, p := range [][]int32{ids[:3], ids[:12], promptOf(9, 2)} {
+		if gens[j] = sessions[j].Begin(b, p, 20, qwen.SampleParams{}); gens[j] == nil {
+			t.Fatalf("reply %d did not begin", j)
+		}
+	}
+	d := m.NewBatchDecoder()
+	for i := 0; i < 4; i++ {
+		qwen.StepRows(b, d, sessions, gens)
+	}
+	rb := d.rows
+	if rb == nil || !rb.fixed || d.Last != "replay" {
+		t.Fatalf("the steps ran %q on %+v, want replayed on fixed rows", d.Last, rb)
+	}
+	n := sessions[1].Caches[0].Len()
+	sessions[1].Caches[0].(*VisitCache).Mark()
+	for v, c := range sessions[1].Caches {
+		if c.(*VisitCache).lent != nil || c.Len() != n {
+			t.Fatalf("visit %d: lent %v, %d tokens, want taken back at %d", v, c.(*VisitCache).lent != nil, c.Len(), n)
+		}
+	}
+	if rb.gone || rb.rows[1] != nil || rb.rows[0] == nil || rb.rows[2] == nil {
+		t.Fatalf("the batch gone %v, rows held %v %v %v, want only row 1 taken back", rb.gone, rb.rows[0] != nil, rb.rows[1] != nil, rb.rows[2] != nil)
+	}
+	gens[1] = nil
+	qwen.StepRows(b, d, sessions, gens)
+	if d.Last != "replay" || d.rows != rb {
+		t.Errorf("the step after ran %q, want the recorded step run again on the same pool", d.Last)
+	}
+	if got := sessions[1].Caches[0].Len(); got != n {
+		t.Errorf("the row taken back holds %d tokens after a step, want %d", got, n)
+	}
+}

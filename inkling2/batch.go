@@ -37,6 +37,11 @@ type BatchDecoder struct {
 	Last string
 }
 
+// PoolsRows reports whether a batch's rows are pooled
+// (JANIS_INKLING_ROWS=1 on a backend that pools them): its decoder then
+// keeps a batch's rows while replies come and go (StepOn, fixed rows).
+func (m *Model) PoolsRows() bool { return m.c.rows != nil }
+
 // NewBatchDecoder is a batch decoder for the model. The conversations it
 // decodes are sessions of NewBatchSession: their caches hold no draft
 // head's.
@@ -46,6 +51,18 @@ func (m *Model) NewBatchDecoder() *BatchDecoder { return &BatchDecoder{m: m} }
 // offsets[j] on caches[j]. It returns B rows of UnpaddedVocab logits, row
 // j conversation j's.
 func (d *BatchDecoder) Step(b engine.Backend, toks []int32, offsets []int, caches [][]qwen.LayerCache) []float32 {
+	return d.StepOn(b, toks, offsets, caches, nil)
+}
+
+// StepOn is Step on fixed rows (qwen.RowStepper): on[j] false holds
+// conversation j, whose caches stay as they were; its row's logits are
+// not to be read. On a backend that pools rows, the batch keeps a row for
+// every conversation, held or not: a held row's conversation takes its
+// row back alone (rowBatch.takeRow), a conversation joins a row with
+// VisitCache.Join, and the pools and the recorded step stay while replies
+// come and go. Elsewhere the rows on are stepped as a batch of their own.
+// on nil holds none: the batch is the conversations, as before.
+func (d *BatchDecoder) StepOn(b engine.Backend, toks []int32, offsets []int, caches [][]qwen.LayerCache, on []bool) []float32 {
 	m := d.m
 	visits := m.Cfg.Visits()
 	for j, cs := range caches {
@@ -53,8 +70,18 @@ func (d *BatchDecoder) Step(b engine.Backend, toks []int32, offsets []int, cache
 			panic(fmt.Sprintf("inkling2: conversation %d of a batch has %d caches, want %d: a batch decodes sessions of NewBatchSession", j, len(cs), visits))
 		}
 	}
+	if on != nil && m.c.rows == nil {
+		return d.stepSome(b, toks, offsets, caches, on)
+	}
+	if rb := d.rows; on != nil && rb != nil && rb.fixed {
+		for j, cs := range caches {
+			if !on[j] && rb.lends(j, cs) {
+				rb.takeRow(j) // its reply ended: the caches as they are now
+			}
+		}
+	}
 	if d.step != nil {
-		if d.rows.holds(caches, offsets) && d.rows.t < d.limit {
+		if d.rows.holds(caches, offsets, on) && d.rows.t < d.limit && !d.rows.full() {
 			floats := d.step.RunRows(toks, offsets)
 			d.rows.advance()
 			d.Last = "replay"
@@ -62,12 +89,15 @@ func (d *BatchDecoder) Step(b engine.Backend, toks []int32, offsets []int, cache
 		}
 		d.Settle()
 	}
-	if d.rows != nil && (!d.rows.holds(caches, offsets) || d.rows.full()) {
+	if d.rows != nil && (!d.rows.holds(caches, offsets, on) || d.rows.full()) {
 		d.rows.release() // a row left, or one joined, or the pools are full
 		d.rows = nil
 	}
 	if d.rows == nil {
-		d.rows = m.poolRows(caches)
+		d.rows = m.poolRows(caches, on)
+		if d.rows == nil && on != nil {
+			return d.stepSome(b, toks, offsets, caches, on)
+		}
 	}
 	if d.rows != nil {
 		if floats := d.record(b, toks, offsets, caches); floats != nil {
@@ -85,6 +115,30 @@ func (d *BatchDecoder) Step(b engine.Backend, toks []int32, offsets []int, cache
 	}
 	d.Last = "plain"
 	return floats
+}
+
+// stepSome steps the rows on as a batch of their own and returns B rows
+// of logits, a held row's zeros.
+func (d *BatchDecoder) stepSome(b engine.Backend, toks []int32, offsets []int, caches [][]qwen.LayerCache, on []bool) []float32 {
+	var ts []int32
+	var offs []int
+	var cs [][]qwen.LayerCache
+	var at []int
+	for j := range caches {
+		if on[j] {
+			ts, offs, cs, at = append(ts, toks[j]), append(offs, offsets[j]), append(cs, caches[j]), append(at, j)
+		}
+	}
+	vocab := d.m.Cfg.UnpaddedVocab
+	out := make([]float32, len(caches)*vocab)
+	if len(at) == 0 {
+		return out
+	}
+	floats := d.Step(b, ts, offs, cs)
+	for i, j := range at {
+		copy(out[j*vocab:(j+1)*vocab], floats[i*vocab:(i+1)*vocab])
+	}
+	return out
 }
 
 // record records the step and computes it, or returns nil when the
