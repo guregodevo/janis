@@ -19,6 +19,48 @@ Every model family janis serves (`qwen`, `qwen35`, `gemma`, `inkling2`, and the 
 | 10 | GPU checks run on a rented on-demand box, under $1, destroyed after. Results go in the PR: card, model, command, numbers. |
 | 11 | Memory a stream is measured (the GPU's memory used, from idle to N streams, divided by N) and compared with the formula's cache a stream (`hyperscalr speed`). Above twice the formula is a bug to fix before more streams are claimed: pooled Inkling held 0.75 GB a stream at 2k tokens against 0.22 GB, and 12 streams did not fit on 32 GB. |
 | 12 | A cache format change reports speed as well as memory, at the same streams. Q8_0 keys on Inkling let 12 streams fit where 8 did, and cut the box from 196 to 162 tok/s at 8. |
+| 13 | Profile before choosing what to change: the kernels (`nsys stats --report cuda_gpu_kern_sum`), the API calls (`cuda_api_sum`: launches, synchronizations), the host (Go pprof). A guess at the cost ranked wrong twice on 2026-11-29: prompt batching was not the lever, and two "fewer kernels" changes were slower. |
+| 14 | Compare arms on one box, in one run. Hosts with the same GPU differ: an 8-core Japan RTX 5090 gave 166 tok/s where a Korea one gave 273, without fixed rows. |
+| 15 | "The same bits alone and in a batch" is claimed per backend. ggml-cuda picks kernels by batch size (below). On a GPU a test holds such paths to rounding, and says why. |
+| 16 | A greedy-token test can pass on a near tie. When a numeric change breaks one, force the new tokens with the change off before blaming the change: it may expose a bug that was there. |
+| 17 | `grep -rn JANIS_` before naming a flag. `JANIS_GGML_DENSE_EXPERTS` already exists (#65, undocumented: NVFP4 experts decoded to f16). |
+
+## ggml-cuda (b8640) facts that decide a change
+
+| Fact | Where | Consequence |
+|---|---|---|
+| `mul_mat_vec_f` gives each output element a warp, whatever the dot's length | `mmvf.cu` | A batched dot over a few states (DepthMix, WeightedSum: ~8) was 886 ms of 3,718 ms of prefill kernels. Element-wise products and adds instead: `JANIS_GGML_SHORTDOTS=1`. |
+| Its f32 dot adds with FMA (`acc += v*u`, contracted by nvcc) | `common.cuh` `ggml_cuda_mad` | Element-wise ggml ops cannot give its bits. The short dots are opt-in. |
+| `sum_rows` of ≤32 elements gives each element a lane and adds by xor butterfly at 16, 8, 4, 2, 1, when rows ≥ 2× SMs | `reduce_rows.cuh` | `warpSum` reproduces it with adds (`JANIS_GGML_FLATCONV`). A transposed copy plus `sum_rows` for a decode step's short dots was slower than the adds: graph call 42.5 → 51.4 ms at 32 rows. Reverted. |
+| `mul_mat_id` past `MMVQ_MAX_BATCH_SIZE` (8) rows synchronizes the stream and turns CUDA graphs off for the step | `ggml-cuda.cu` `ggml_cuda_graph_check_compability` | Inkling at 32 rows: ~6,400 launches and 86 synchronizations a step, GPU busy 75%. Every expert on every row as one batched `mul_mat` avoided it: the step became one CUDA graph (nsys: `cudaGraphLaunch`, no kernel launches), but the GPU's own work grew more than the gaps it removed: 418.9 → 305.1 tok/s at 32, graph call 42.5 → 70 ms (40 rows: 47.6 → 82 ms). Do not retry it. |
+| cuBLAS runs in TF32 | `common.cuh` (`CUBLAS_TF32_TENSOR_OP_MATH`) | An f32 matmul of several columns rounds to ~1e-3; one column takes ggml's own f32 kernel. DepthMix's scores differ alone and in a batch on a GPU. |
+| Flash attention refuses a mask per head (`mask->ne[2] != 1`) | `fattn.cu` | Inkling's relative bias is per head: no single flash attention call. |
+| NVFP4 experts run `mul_mat_q` (type 40) | `mmq.cu` | In decode at 32 rows they read ~24 GB a step at ~70% of the bandwidth: near their ceiling. |
+| A 4-bit matmul quantizes its input to 8 bits | | A 1e-7 difference can flip one input's rounding and grow to 1% of the logits. |
+
+## Inkling 2 Mini on an RTX 5090 (2026-11-29)
+
+One box, $0.59/h. Settings: `JANIS_INKLING_ROWS=1 JANIS_GGML_FLATCONV=1 JANIS_PARALLEL_SAMPLE=1 JANIS_GGML_MXFP8=q8_0`. Requests: ~1,400-token prompts, 1,024 out. Fixed rows are #90 (`JANIS_FIXED_ROWS=1 JANIS_INKLING_HOST_MARKS=1`).
+
+| | Without short dots | `JANIS_GGML_SHORTDOTS=1` |
+|---|---|---|
+| Prefill, 2,201 tokens | 1,085 ms | 853 ms |
+| 32 streams, pooled rows | 290.5 tok/s | 306.3 tok/s |
+| 32 streams, fixed rows | 383.7 tok/s | 418.9 tok/s |
+| 40 streams, fixed rows | 404.5 tok/s, $0.405/M | 446.7 tok/s, $0.367/M |
+
+OpenRouter's cheapest host for this model (Darkbloom) is $0.105/M out: 3.5× under the best figure here.
+
+Where the time goes, with short dots and fixed rows:
+
+| Part | Measured | Notes |
+|---|---|---|
+| Prefill kernels | 714 ms a 2,201-token prompt, 853 ms wall | Experts 27%, gathers (RelAttend's bias) 11%, copies 10%, adds and products 13%, concats 4.5% |
+| A prompt's chunks | 15, 2,048, 152 and 1 tokens | The 15 and the 1 are the marks for reuse, ~100 ms a request |
+| Decode step at 32 rows | 42.5 ms graph call, 10.7 ms between steps | GPU busy 75%; experts 46% of kernel time |
+| Between steps (host) | ~3 ms cache lists and pins, ~2 ms commits, 1 ms logits read, sampling | Sampling runs in parallel on 48 cores: ~26 ms of CPU a step |
+
+Batched decode on pooled sliding rings is not always bit-identical to a step alone. The ring sums the window's terms at other slots than the step alone does (1e-7), and the 4-bit output projection's 8-bit input rounding grows it to 1% of the logits on some token sequences. `TestGGMLAStepPastABucketStaysRight` passes on main by its tokens: with tokens the short dots chose, it fails on main too.
 
 ## State of the families (2026-11-28)
 
