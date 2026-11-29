@@ -137,6 +137,7 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"path/filepath"
 	"runtime"
 	"slices"
 	"strconv"
@@ -260,14 +261,18 @@ func (b *Backend) newRec() {
 }
 
 // New opens the CPU backend, or a GPU one when JANIS_GGML_DEVICE=gpu and a
-// device library (libggml-metal, libggml-cuda) sits next to the CPU one.
+// device library (libggml-metal, libggml-cuda) is found: beside the binary
+// or in ../lib/janis (the CUDA release, as extracted or as install.sh places
+// it), else next to the CPU one in the source tree (a build from source).
 func New() *Backend {
 	b := &Backend{kvQ8: kvSetting()}
 	if strings.EqualFold(os.Getenv("JANIS_GGML_DEVICE"), "gpu") {
 		for _, lib := range []string{"libggml-metal.dylib", "libggml-cuda.so"} {
-			p := C.CString(libDir() + "/" + lib)
-			C.ggml_backend_load(p)
-			C.free(unsafe.Pointer(p))
+			if path := deviceLib(lib); path != "" {
+				p := C.CString(path)
+				C.ggml_backend_load(p)
+				C.free(unsafe.Pointer(p))
+			}
 		}
 		b.be = C.ggml_backend_init_by_type(C.GGML_BACKEND_DEVICE_TYPE_GPU, nil)
 		b.flash = b.be != nil && flashOnGPU()
@@ -291,6 +296,36 @@ func New() *Backend {
 	b.positions = map[[2]int]*tensor{}
 	b.masks = map[[3]int]*tensor{}
 	return b
+}
+
+// deviceLib is the first place a device library is found, "" when nowhere.
+func deviceLib(lib string) string {
+	var exe string
+	if p, err := os.Executable(); err == nil {
+		if p, err = filepath.EvalSymlinks(p); err == nil {
+			exe = filepath.Dir(p)
+		}
+	}
+	return firstFile(lib, releaseLibDirs(exe), libDir())
+}
+
+// releaseLibDirs are where a release keeps the libraries of the binary in
+// exe: beside it, then ../lib/janis.
+func releaseLibDirs(exe string) []string {
+	if exe == "" {
+		return nil
+	}
+	return []string{exe, filepath.Join(exe, "..", "lib", "janis")}
+}
+
+func firstFile(name string, dirs []string, last string) string {
+	for _, dir := range append(dirs, last) {
+		p := filepath.Join(dir, name)
+		if st, err := os.Stat(p); err == nil && !st.IsDir() {
+			return p
+		}
+	}
+	return ""
 }
 
 func libDir() string {

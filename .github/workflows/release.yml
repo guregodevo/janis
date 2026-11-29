@@ -48,6 +48,79 @@ jobs:
           [ "${{ matrix.asset }}" = janis-linux-amd64 ] && files="$files install.sh"
           gh release upload "$GITHUB_REF_NAME" $files --clobber
 
+  # janis for an NVIDIA GPU: the binary with ggml's shared libraries, the
+  # CUDA kernels among them, built in the image hyperscalr rents boxes with.
+  # The ggml build (every kernel once per GPU architecture) is cached on the
+  # script that makes it and the architectures asked for.
+  build-cuda:
+    runs-on: ubuntu-22.04
+    container: nvidia/cuda:12.9.1-devel-ubuntu22.04
+    env:
+      GGML_CUDA_ARCH: "80;86;89;90;120"
+    steps:
+      - name: Build tools
+        run: apt-get -qq update && DEBIAN_FRONTEND=noninteractive apt-get -qq install -y git cmake build-essential curl ca-certificates patchelf
+      - uses: actions/checkout@v5
+      - run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - uses: actions/cache/restore@v4
+        id: ggml
+        with:
+          path: ggml/third_party
+          key: ggml-cuda-12.9.1-${{ env.GGML_CUDA_ARCH }}-${{ hashFiles('scripts/fetch-ggml.sh') }}
+      - name: ggml's CUDA kernels (about 50 minutes when not cached)
+        run: bash scripts/fetch-ggml.sh --cuda
+      - uses: actions/cache/save@v4
+        if: steps.ggml.outputs.cache-hit != 'true'
+        with:
+          path: ggml/third_party
+          key: ${{ steps.ggml.outputs.cache-primary-key }}
+      - name: make dist-cuda
+        run: make dist-cuda ${{ startsWith(github.ref, 'refs/tags/v') && format('VERSION={0}', github.ref_name) || '' }}
+      - name: make dist-check-cuda (no GPU here, so one answer from the CPU)
+        # libcuda comes with the driver on a GPU host; here the image's
+        # compat copy stands in for it, and finds no device.
+        run: LD_LIBRARY_PATH=/usr/local/cuda/compat make dist-check-cuda
+      - uses: actions/upload-artifact@v4
+        with:
+          name: janis-linux-amd64-cuda.tar.gz
+          path: |
+            dist/janis-linux-amd64-cuda.tar.gz
+            dist/janis-linux-amd64-cuda.tar.gz.sha256
+
+  # The image has no gh: the archive is attached from a plain runner.
+  release-cuda:
+    needs: [build, build-cuda]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: janis-linux-amd64-cuda.tar.gz
+      - name: Release asset
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: gh release upload "$GITHUB_REF_NAME" janis-linux-amd64-cuda.tar.gz janis-linux-amd64-cuda.tar.gz.sha256 --clobber
+
+  # The CUDA build as install.sh places it, in the CUDA runtime image (no
+  # toolkit) on a runner with no GPU: it starts, and answers from the CPU.
+  install-cuda:
+    needs: release-cuda
+    runs-on: ubuntu-22.04
+    container: nvidia/cuda:12.9.1-runtime-ubuntu22.04
+    steps:
+      - name: What a rented box has
+        run: apt-get -qq update && DEBIAN_FRONTEND=noninteractive apt-get -qq install -y curl ca-certificates libgomp1
+      - uses: actions/checkout@v5
+      - name: JANIS_CUDA=1 install.sh, serve --detach, one answer
+        run: |
+          curl -fsSL "https://github.com/guregodevo/janis/releases/download/$GITHUB_REF_NAME/install.sh" | JANIS_CUDA=1 JANIS_VERSION="$GITHUB_REF_NAME" sh
+          ls "$HOME/.local/lib/janis"
+          LD_LIBRARY_PATH=/usr/local/cuda/compat JANIS_GGML_DEVICE=gpu bash scripts/smoke.sh "$HOME/.local/bin/janis"
+
   # The release as a user gets it, on each OS: install.sh from the release
   # just made, then one answer.
   install:
