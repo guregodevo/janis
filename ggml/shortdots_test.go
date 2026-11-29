@@ -1,0 +1,144 @@
+//go:build ggml
+
+package ggml
+
+import (
+	"fmt"
+	"math"
+	"testing"
+)
+
+// THE SHORT DOTS ADD IN THE LANES' ORDER, WITHIN ROUNDING OF THE MATMUL.
+//
+// JANIS_GGML_SHORTDOTS=1: a chunk's WeightedSum and DepthMix are products
+// and adds (laneDot). Their sums are a float32 reference's that adds in
+// mul_mat_vec_f's lane order, to the bit, on every backend; they are the
+// matmul's within float rounding of the terms.
+func TestTheShortDotsAddInTheLanesOrder(t *testing.T) {
+	const L, D = 5, 64
+	for _, S := range []int{1, 2, 3, 8, 9, 24, 70} {
+		t.Run(fmt.Sprintf("S=%d", S), func(t *testing.T) {
+			g := New()
+			defer g.Close()
+			y := rnd(L*S*D, int64(3+S))
+			for i := range y {
+				y[i] *= float32(math.Pow(10, float64(i%7-3))) // magnitudes 1e-3 to 1e3
+			}
+			w := rnd(L*S, int64(11+S))
+			sum := func(short string) []float32 {
+				t.Setenv("JANIS_GGML_SHORTDOTS", short)
+				return g.Floats(g.WeightedSum(g.FromFloats(y, 1, L, S, D), g.FromFloats(w, 1, L, S)))
+			}
+			matmul, short := sum(""), sum("1")
+			for l := 0; l < L; l++ {
+				for d := 0; d < D; d++ {
+					i := l*D + d
+					term := func(s int) float32 { return float32(y[(l*S+s)*D+d] * w[l*S+s]) }
+					if want := laneOrder(S, term); math.Float32bits(short[i]) != math.Float32bits(want) {
+						t.Fatalf("token %d element %d: short dots %g, lane order %g", l, d, short[i], want)
+					}
+					var mag float64
+					for s := 0; s < S; s++ {
+						mag += math.Abs(float64(term(s)))
+					}
+					if diff := math.Abs(float64(short[i] - matmul[i])); diff > 1e-6*mag {
+						t.Fatalf("token %d element %d: short dots %g, matmul %g", l, d, short[i], matmul[i])
+					}
+				}
+			}
+		})
+	}
+}
+
+// laneOrder is the sum of S terms as laneDot adds them, each add rounded.
+func laneOrder(S int, term func(int) float32) float32 {
+	pairs := (S + 1) / 2
+	lanes := make([]float32, min(pairs, 32))
+	for t := range lanes {
+		first := true
+		for c := t; c < pairs; c += 32 {
+			for _, s := range []int{2 * c, 2*c + 1} {
+				if s >= S {
+					continue
+				}
+				if first {
+					lanes[t], first = term(s), false
+				} else {
+					lanes[t] = float32(lanes[t] + term(s))
+				}
+			}
+		}
+	}
+	for o := 16; o >= 1; o >>= 1 {
+		for i := 0; i < o && i+o < len(lanes); i++ {
+			lanes[i] = float32(lanes[i] + lanes[i+o])
+		}
+		lanes = lanes[:min(len(lanes), o)]
+	}
+	return lanes[0]
+}
+
+// A chunk's DepthMix with the short dots is the matmul's within rounding,
+// for one query and for several, a chunk and one token.
+func TestTheShortDotsMixTheStatesAsTheMatmul(t *testing.T) {
+	const S, D = 9, 128
+	for _, c := range []struct{ L, Q int }{{6, 1}, {6, 3}, {1, 3}} {
+		t.Run(fmt.Sprintf("L=%d,Q=%d", c.L, c.Q), func(t *testing.T) {
+			g := New()
+			defer g.Close()
+			stack := rnd(c.L*S*D, int64(5+c.Q))
+			q := rnd(D*c.Q, int64(9+c.Q))
+			mix := func(short string) []float32 {
+				t.Setenv("JANIS_GGML_SHORTDOTS", short)
+				return g.Floats(g.DepthMix(g.FromFloats(stack, 1, c.L, S, D), g.FromFloats(q, D, c.Q)))
+			}
+			matmul, short := mix(""), mix("1")
+			if len(short) != c.L*c.Q*D {
+				t.Fatalf("%d values, want %d", len(short), c.L*c.Q*D)
+			}
+			for i := range matmul {
+				l, d := i/(c.Q*D), i%D
+				var mag float64 // the weights are a softmax: the states bound the terms
+				for s := 0; s < S; s++ {
+					mag += math.Abs(float64(stack[(l*S+s)*D+d]))
+				}
+				if diff := math.Abs(float64(short[i] - matmul[i])); diff > 1e-6*mag {
+					t.Fatalf("value %d: short dots %g, matmul %g", i, short[i], matmul[i])
+				}
+			}
+		})
+	}
+}
+
+// With the short dots a token's DepthMix and WeightedSum are the same bits
+// alone and among others: a batch's rows, a prompt's tokens.
+func TestTheShortDotsGiveATokenTheSameBitsAloneAndInABatch(t *testing.T) {
+	t.Setenv("JANIS_GGML_SHORTDOTS", "1")
+	const L, D = 7, 64
+	for _, c := range []struct{ S, Q int }{{1, 4}, {2, 1}, {3, 1}, {3, 3}, {9, 1}} {
+		t.Run(fmt.Sprintf("S=%d,Q=%d", c.S, c.Q), func(t *testing.T) {
+			g := New()
+			defer g.Close()
+			stack := rnd(L*c.S*D, int64(21+c.S))
+			q := rnd(D*c.Q, int64(31+c.Q))
+			w := rnd(L*c.S, int64(41+c.S))
+			mix := g.Floats(g.DepthMix(g.FromFloats(stack, 1, L, c.S, D), g.FromFloats(q, D, c.Q)))
+			sum := g.Floats(g.WeightedSum(g.FromFloats(stack, 1, L, c.S, D), g.FromFloats(w, 1, L, c.S)))
+			for l := 0; l < L; l++ {
+				one := stack[l*c.S*D : (l+1)*c.S*D]
+				mix1 := g.Floats(g.DepthMix(g.FromFloats(one, 1, 1, c.S, D), g.FromFloats(q, D, c.Q)))
+				sum1 := g.Floats(g.WeightedSum(g.FromFloats(one, 1, 1, c.S, D), g.FromFloats(w[l*c.S:(l+1)*c.S], 1, 1, c.S)))
+				for i := range mix1 {
+					if a, b := mix[l*c.Q*D+i], mix1[i]; math.Float32bits(a) != math.Float32bits(b) {
+						t.Fatalf("token %d mix value %d: among %d %g, alone %g", l, i, L, a, b)
+					}
+				}
+				for i := range sum1 {
+					if a, b := sum[l*D+i], sum1[i]; math.Float32bits(a) != math.Float32bits(b) {
+						t.Fatalf("token %d sum value %d: among %d %g, alone %g", l, i, L, a, b)
+					}
+				}
+			}
+		})
+	}
+}
