@@ -3,6 +3,10 @@ package qwen
 import (
 	"math"
 	"math/rand"
+	"os"
+	"runtime"
+	"sync"
+	"sync/atomic"
 
 	"github.com/guregodevo/janis/engine"
 )
@@ -79,17 +83,23 @@ func (s *Session) BeginLate(b engine.Backend, newIDs []int32, nGen int, p Sample
 
 // first samples the reply's first token from the prompt's last logits.
 func (g *Gen) first(floats []float32) {
-	g.tok = sampleToken(floats, g.p, g.rng, nil)
-	if g.p.Stop[g.tok] && g.nGen > 0 {
+	g.tok = g.firstToken(floats)
+	g.commit()
+}
+
+// firstToken is the reply's first token sampled from floats.
+func (g *Gen) firstToken(floats []float32) int32 {
+	tok := sampleToken(floats, g.p, g.rng, nil)
+	if g.p.Stop[tok] && g.nGen > 0 {
 		// As in Generate: a reply never ends before its first token.
 		for id := range g.p.Stop {
 			if int(id) >= 0 && int(id) < len(floats) {
 				floats[id] = float32(math.Inf(-1))
 			}
 		}
-		g.tok = sampleToken(floats, g.p, g.rng, nil)
+		tok = sampleToken(floats, g.p, g.rng, nil)
 	}
-	g.commit()
+	return tok
 }
 
 // commit takes the sampled token into the reply, or ends the reply on a stop
@@ -154,9 +164,7 @@ func StepBatch(b engine.Backend, st BatchStepper, gens []*Gen) {
 		sw.Sweep()
 	}
 	width := len(all) / len(live)
-	for j, g := range live {
-		g.take(all[j*width : (j+1)*width])
-	}
+	takeRows(live, func(j int) []float32 { return all[j*width : (j+1)*width] })
 }
 
 // Release takes back the rows sessions lent to the batch they decoded in
@@ -247,29 +255,86 @@ func StepRows(b engine.Backend, st RowStepper, sessions []*Session, gens []*Gen)
 		sw.Sweep()
 	}
 	width := len(all) / n
+	var rows []*Gen
+	var at []int
 	for i, g := range gens {
 		if on[i] {
-			g.take(all[i*width : (i+1)*width])
+			rows, at = append(rows, g), append(at, i)
 		}
 	}
+	takeRows(rows, func(j int) []float32 { return all[at[j]*width : (at[j]+1)*width] })
 }
 
 // take reads the logits of the token the step read: the reply's next token.
 func (g *Gen) take(floats []float32) {
+	g.seen(floats)
+	g.tok = g.draw(floats)
+	g.commit()
+}
+
+// seen counts the token the step read and shows its logits to OnLogits.
+func (g *Gen) seen(floats []float32) {
 	g.valid++
-	if g.late {
-		g.late = false
-		g.first(floats)
-		return
-	}
-	if g.S.OnLogits != nil {
+	if !g.late && g.S.OnLogits != nil {
 		g.S.OnLogits(floats)
 	}
-	g.tok = sampleToken(floats, g.p, g.rng, g.gen)
-	if len(g.gen) < len(g.S.Force) {
-		g.tok = g.S.Force[len(g.gen)]
+}
+
+// draw is the token sampled from the step's logits: the reply's first
+// when the step read the prompt's last token (BeginLate). It changes only
+// the Gen's own state (its random source, late), so the rows of a step
+// draw in parallel.
+func (g *Gen) draw(floats []float32) int32 {
+	if g.late {
+		g.late = false
+		return g.firstToken(floats)
 	}
-	g.commit()
+	tok := sampleToken(floats, g.p, g.rng, g.gen)
+	if len(g.gen) < len(g.S.Force) {
+		tok = g.S.Force[len(g.gen)]
+	}
+	return tok
+}
+
+// ParallelSample (JANIS_PARALLEL_SAMPLE=1) samples a batched step's rows
+// in parallel, one goroutine a core, and has the backend read the step's
+// logits into one buffer it keeps. Each row draws from its own random
+// source, so the tokens are the ones drawn in turn. Sampled in turn, 32
+// rows of Inkling 2 Mini's 201,024 logits took 5.1 ms of a 69 ms step on
+// an RTX 5090 host, greedy (2026-11-29, pprof); a draw at a temperature
+// costs more. Opt-in until measured.
+var ParallelSample = os.Getenv("JANIS_PARALLEL_SAMPLE") == "1"
+
+// takeRows is take for every row of a step, gens[j] reading row(j). In
+// turn, or with ParallelSample the draws in parallel and the rest in turn:
+// the commits, and their callbacks, in row order.
+func takeRows(gens []*Gen, row func(j int) []float32) {
+	if !ParallelSample || len(gens) < 2 {
+		for j, g := range gens {
+			g.take(row(j))
+		}
+		return
+	}
+	for j, g := range gens {
+		g.seen(row(j))
+	}
+	toks := make([]int32, len(gens))
+	var next atomic.Int64
+	var wg sync.WaitGroup
+	for w := min(len(gens), runtime.GOMAXPROCS(0)); w > 0; w-- {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := int(next.Add(1) - 1); j < len(gens); j = int(next.Add(1) - 1) {
+				toks[j] = gens[j].draw(row(j))
+			}
+		}()
+	}
+	wg.Wait()
+	for j, g := range gens {
+		g.tok = toks[j]
+		g.commit()
+	}
 }
 
 // Reclaim takes session j's rows back from the batch's stacks, for a use
