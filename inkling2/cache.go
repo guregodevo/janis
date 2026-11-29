@@ -1,6 +1,8 @@
 package inkling2
 
 import (
+	"os"
+
 	"github.com/guregodevo/janis/engine"
 	"github.com/guregodevo/janis/qwen"
 )
@@ -76,6 +78,29 @@ type visitSpan struct {
 type visitMark struct {
 	k, v engine.Tensor
 	conv [convSlots]engine.Tensor
+	// hk, hv are k and v in host memory instead (hostMarks): what a
+	// sliding layer keeps of its window at a mark, read only when a turn
+	// returns there.
+	hk, hv engine.HostCopy
+}
+
+// kept reports whether the mark holds the window its keys were dropped
+// from, on the device or in host memory.
+func (m visitMark) kept() bool { return m.k != nil || m.hk != nil }
+
+// hostMarks (JANIS_INKLING_HOST_MARKS=1) keeps a sliding layer's window at
+// a mark in host memory: 160 MiB a conversation on the device for Inkling
+// 2 Mini, read back only when a turn returns to the mark.
+var hostMarks = os.Getenv("JANIS_INKLING_HOST_MARKS") == "1"
+
+// window is the mark's window on the device, made again from host memory
+// when it was kept there.
+func (m visitMark) window(b engine.Backend) (engine.Tensor, engine.Tensor) {
+	if m.hk != nil {
+		hk := b.(engine.HostKeeper)
+		return hk.FromHost(m.hk), hk.FromHost(m.hv)
+	}
+	return m.k, m.v
 }
 
 func (c *VisitCache) Len() int { return c.steps }
@@ -86,7 +111,7 @@ func (c *VisitCache) CanTruncate(n int) bool {
 	}
 	if c.rel != nil && n < c.reach() {
 		m, ok := c.marks[n]
-		return ok && m.k != nil // the keys it reads were dropped, unless it kept them
+		return ok && m.kept() // the keys it reads were dropped, unless it kept them
 	}
 	if c.last != nil && n > c.steps-c.last.n {
 		return true
@@ -142,10 +167,11 @@ func (c *VisitCache) Truncate(b engine.Backend, n int) {
 	if m, ok := c.marks[n]; ok && c.rel != nil && n >= c.reach() {
 		k, v := c.cut(b, n)
 		c.K, c.V, c.Conv, c.steps = k, v, m.conv, n
-	} else if ok && c.rel != nil && m.k != nil {
+	} else if ok && c.rel != nil && m.kept() {
 		// The window the mark kept: the keys from its start.
-		c.K, c.V, c.Conv, c.steps = m.k, m.v, m.conv, n
-		c.first = n - m.k.Shape()[2]
+		k, v := m.window(b)
+		c.K, c.V, c.Conv, c.steps = k, v, m.conv, n
+		c.first = n - k.Shape()[2]
 	} else if ok && c.rel == nil {
 		c.K, c.V, c.Conv, c.steps = m.k, m.v, m.conv, n
 	} else {
@@ -286,7 +312,7 @@ func (c *VisitCache) keepMarks(first int) {
 	}
 	reach := func(at int) int { return max(0, at-(c.window-1)) }
 	for at, m := range c.marks {
-		if reach(at) >= first || m.k != nil {
+		if reach(at) >= first || m.kept() {
 			continue
 		}
 		if at != latest || reach(at) < c.first || c.K == nil {
@@ -296,6 +322,16 @@ func (c *VisitCache) keepMarks(first int) {
 		lo, b := reach(at), c.rel.(engine.Backend)
 		m.k = c.rel.TrimFront(b.Slice(c.K, 2, 0, at-c.first), lo-c.first)
 		m.v = c.rel.TrimFront(b.Slice(c.V, 2, 0, at-c.first), lo-c.first)
+		if hk, ok := b.(engine.HostKeeper); ok && hostMarks {
+			if m.hk, m.hv = hk.ToHost(m.k), hk.ToHost(m.v); m.hk != nil && m.hv != nil {
+				if fr, ok := b.(engine.Freer); ok {
+					fr.Free(m.k, m.v)
+				}
+				m.k, m.v = nil, nil
+			} else {
+				m.hk, m.hv = nil, nil
+			}
+		}
 		c.marks[at] = m
 	}
 }
