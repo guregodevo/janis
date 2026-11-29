@@ -352,15 +352,19 @@ func (rb *rowBatch) takeRow(j int) {
 		rb.release()
 		return
 	}
-	var made []engine.Tensor
-	for v, vr := range rb.visits {
-		made = append(made, rb.giveBack(v, vr, j)...)
-		vr.starts[j] = vr.at + rb.t
-	}
-	rb.rows[j] = nil
-	rb.c.Eval(made...)
-	if sw, ok := rb.c.Backend.(engine.Sweeper); ok {
-		sw.Pin(made...)
+	if !rb.roomToGiveBack(j) {
+		rb.dropRow(j)
+	} else {
+		var made []engine.Tensor
+		for v, vr := range rb.visits {
+			made = append(made, rb.giveBack(v, vr, j)...)
+			vr.starts[j] = vr.at + rb.t
+		}
+		rb.rows[j] = nil
+		rb.c.Eval(made...)
+		if sw, ok := rb.c.Backend.(engine.Sweeper); ok {
+			sw.Pin(made...)
+		}
 	}
 	for _, cs := range rb.rows {
 		if cs != nil {
@@ -368,6 +372,54 @@ func (rb *rowBatch) takeRow(j int) {
 		}
 	}
 	rb.release()
+}
+
+// giveBackReserve is the device memory a row given back leaves free: a
+// prefill's working memory and the step's.
+const giveBackReserve = 1 << 30
+
+// roomToGiveBack reports whether the device holds row j's caches out of
+// the pool, the reserve left free. A pool on fixed rows keeps every row:
+// a row given back is its caches twice, ~230 MiB a conversation of
+// Inkling 2 Mini at 2,400 tokens, and 32 replies ending together ran an
+// RTX 5090 out of memory. True when the backend cannot tell.
+func (rb *rowBatch) roomToGiveBack(j int) bool {
+	free := deviceFree(rb.c.Backend)
+	if free < 0 {
+		return true
+	}
+	var need int64
+	s := rb.t
+	for _, vr := range rb.visits {
+		sh := vr.kp.Shape()
+		n := vr.at + s - vr.starts[j]
+		if vr.window > 0 {
+			n = min(n, vr.window-1)
+		}
+		need += 2 * int64(n) * int64(sh[1]) * int64(sh[3]) * 2 // keys and values, f16
+	}
+	return free >= need+giveBackReserve
+}
+
+// deviceFree is the backend's free device memory, -1 unknown
+// (engine.DeviceMemory); a test sets another.
+var deviceFree = func(b engine.Backend) int64 {
+	if dm, ok := b.(engine.DeviceMemory); ok {
+		return dm.DeviceFree()
+	}
+	return -1
+}
+
+// dropRow takes row j out of the batch without its caches: the
+// conversation is gone, and its next prompt is read from its start.
+func (rb *rowBatch) dropRow(j int) {
+	for v, vr := range rb.visits {
+		x := rb.rows[j][v].(*VisitCache)
+		x.K, x.V, x.Conv, x.last, x.marks, x.lent = nil, nil, [convSlots]engine.Tensor{}, nil, nil, nil
+		x.steps, x.first = 0, 0
+		vr.starts[j] = vr.at + rb.t
+	}
+	rb.rows[j] = nil
 }
 
 // holds reports whether the batch is these conversations' caches, in this

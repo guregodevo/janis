@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"testing"
 
+	"github.com/guregodevo/janis/engine"
 	"github.com/guregodevo/janis/ggml"
 	"github.com/guregodevo/janis/qwen"
 )
@@ -278,5 +279,34 @@ func TestGGMLOnFixedRowsARowTakenBackLeavesTheOthersInPlace(t *testing.T) {
 	}
 	if got := sessions[1].Caches[0].Len(); got != n {
 		t.Errorf("the row taken back holds %d tokens after a step, want %d", got, n)
+	}
+}
+
+// A device with no room for a row given back: the rows of the replies
+// that end are dropped, not copied out of the pool, and the replies after
+// them are still the replies alone.
+func TestGGMLOnFixedRowsARowWithNoRoomToGiveBackIsDropped(t *testing.T) {
+	t.Setenv("JANIS_GGML_REL_F32", "1")
+	t.Setenv("JANIS_INKLING_ROWS", "1")
+	t.Setenv("JANIS_GGML_REPLAY", "cpu")
+	old := deviceFree
+	deviceFree = func(engine.Backend) int64 { return 0 }
+	defer func() { deviceFree = old }()
+	b := ggml.New()
+	defer b.Close()
+	m, _ := loadTiny(t, b, "f32", false)
+	b.PinAll()
+	cases := []fixedCase{
+		{slot: 0, prompt: promptOf(240, 7), gen: 12, after: -1},
+		{slot: 1, prompt: promptOf(251, 13), gen: 20, join: 1, after: -1},
+		{slot: 2, prompt: promptOf(260, 9), gen: 16, join: 2, after: -1},
+		{slot: 0, prompt: promptOf(270, 11), gen: 10, join: 14, after: 0},
+	}
+	ran := decodeOnFixedRows(t, b, m, 3, cases)
+	t.Logf("%v", ran)
+	for _, s := range []string{"pooled", "record"} {
+		if ran[s] != 1 {
+			t.Errorf("the steps ran %v, want one pool and one recording", ran)
+		}
 	}
 }

@@ -33,6 +33,10 @@ type HostKeeper interface {
 	FromHost(h HostCopy) Tensor
 }
 
+// DeviceMemory reports the device's free bytes, -1 when the backend
+// cannot tell (the CPU).
+type DeviceMemory interface{ DeviceFree() int64 }
+
 // HostCopy is a tensor's bytes in host memory (HostKeeper).
 type HostCopy interface{ Size() int }
 

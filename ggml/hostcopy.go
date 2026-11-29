@@ -50,3 +50,11 @@ func (b *Backend) FromHost(h engine.HostCopy) engine.Tensor {
 	out.off = hc.off
 	return out
 }
+
+// DeviceFree is the device's free bytes, -1 on the CPU (engine.DeviceMemory).
+func (b *Backend) DeviceFree() int64 {
+	if b.cpu {
+		return -1
+	}
+	return b.devFree()
+}
