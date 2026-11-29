@@ -150,6 +150,55 @@ On box 63148436 (Japan, $0.51/h, 8 cores), fixed rows without the fixes of findi
 
 Every reply of the box 63156362 runs ran to its 1,024 tokens. Requests decoded together: the first token comes ~0.7 s later a request, the prefills one at a time; every stream decoded at once for 65–73 s.
 
+## Short dots and streamed replies (Inkling 2 Mini, RTX 5090, 2026-11-29)
+
+Box 63176518, billed $0.63/h. Every row on that box, with #89's settings and `JANIS_INKLING_ROWS=1`. ~1,400-token prompts, 1,024 out, temperature 1.0. Ceilings: 1,354 tok/s at 32, 1,539 at 40.
+
+| janis | 32 streams | 40 streams | $/M out at 40 | Share at 40 |
+|---|---|---|---|---|
+| pooled rows | 290.5 tok/s | | | |
+| + fixed rows (#90, `JANIS_FIXED_ROWS=1 JANIS_INKLING_HOST_MARKS=1`) | 383.7 | 404.5 | 0.433 | 26% |
+| + short dots (#91, `JANIS_GGML_SHORTDOTS=1`) | 418.9 | 446.7 | 0.392 | 29% |
+| + replies streamed by their tail (#92, on by default, `JANIS_INKLING_TAIL=0` turns it off) | 436.5 | 462.5 | 0.378 | 30% |
+
+Prefill of a 2,201-token prompt: 1,085 → 853 ms with short dots. Darkbloom's $0.105/M needs 1,667 tok/s at $0.63/h, above one 5090's ceiling at 40 streams.
+
+## Measured on GPUs (Qwen3.8-27B 4-bit, RTX 5090, 2026-11-29)
+
+janis main (8e50346, 3cc5f80 for the second box), `JANIS_PARALLEL=N`, the model's own sampling, N requests at once, 1,024 tokens out. One short request after each start: the first forward takes ~26 s (finding 38). Ceilings from `hyperscalr speed Qwen3.8-27B-4bit --batch N --context C`.
+
+~1,400-token prompts, box 63176518 ($0.63/h):
+
+| N | Box tok/s | tok/s a stream | Ceiling | Share | Peak GB | $/M out |
+|---|---|---|---|---|---|---|
+| 1 | 67.5 | 70.0 | 97 | 69% | 18.6 | 2.59 |
+| 2 | 114.3 | 59.8 | 191 | 60% | 19.9 | 1.53 |
+| 4 | 186.9 | 51.1 | 361 | 52% | 21.2 | 0.94 |
+| 8 | 231.5 | 31.9 | 653 | 35% | 26.5 | 0.76 |
+| 12 | 305.5 | 28.8 | ~870 | ~35% | 29.2 | 0.57 |
+| 16 | out of memory | | | | 30.7 | |
+
+~1,400-token prompts, box 63206145 ($0.49/h):
+
+| Caches | N | Box tok/s | Peak GB | $/M out |
+|---|---|---|---|---|
+| bf16 | 12 | 312.8 | 28.2 | 0.435 |
+| `JANIS_KV=q8_0` | 12 | 276.6 | 28.6 | 0.492 |
+| `JANIS_KV=q8_0` | 16, 20, 24 | out of memory (finding 37) | 29.4 | |
+
+~16,000-token prompts, box 63176518 ($0.63/h):
+
+| Caches | N | Box tok/s | Ceiling | Peak GB | $/M out |
+|---|---|---|---|---|---|
+| bf16 | 1 | 48.0 | 92 | 24.7 | 3.65 |
+| bf16 | 2 | 67.9 | 169 | 26.3 | 2.58 |
+| bf16 | 4 | out of memory ("no room on the device for a key and value pool") | 287 | | |
+| `JANIS_KV=q8_0` | 2 | 66.4 | 169 | | 2.64 |
+| `JANIS_KV=q8_0` | 4 | 81.2 | 287 | | 2.16 |
+| `JANIS_KV=q8_0` | 8 | out of memory | 452 | | |
+
+OpenRouter's cheapest host, StreamLake, lists $1.05/M out. Short prompts beat it from 4 streams; 16k prompts do not.
+
 
 ## Findings
 
@@ -188,6 +237,12 @@ Every reply of the box 63156362 runs ran to its 1,024 tokens. Requests decoded t
 | 31 | A row taken back on fixed rows is its caches twice | the pool keeps every row: 32 replies ending together asked ~230 MiB each and one batch of 232 MiB found no room | a row is given back when the device holds it and 1 GiB more (`engine.DeviceMemory`), else dropped: its next prompt is read from its start |
 | 32 | Some vast images list CUDA's compat `libcuda` in ld.so.conf | on a GeForce card `ggml_cuda_init` failed ("forward compatibility was attempted on non supported HW") and janis served on the CPU: GPU 1 MiB, 640% CPU | hyperscalr#21 drops the entry when the driver's CUDA major is the toolkit's; check `found 1 CUDA devices` before measuring |
 | 33 | Prefill and decode are what is left at 32 fixed rows | 93 s: 65 s of replayed steps (54 ms of graph, 11 ms between steps), 21 s of prefill one prompt at a time | open (1f, 3) |
+| 34 | `mul_mat_vec_f` gives each output element a warp, whatever the dot's length | DepthMix and WeightedSum (dots of ~8) were 886 ms of 3,718 ms of prefill kernels | `JANIS_GGML_SHORTDOTS=1` (#91): products and adds; prefill −21%, 40 streams +10% |
+| 35 | A streamed Inkling reply was decoded whole at every token | `chat.InklingReply` read the reply so far at each token (from the code) | #92: the tail since the last header only (`inklingTail`), 446.7 → 462.5 tok/s at 40 |
+| 36 | Every expert on every row, to keep ggml-cuda's CUDA graphs past 8 rows, is slower | the step became one graph, 418.9 → 305.1 tok/s at 32 | dropped; AGENTS.md "ggml-cuda (b8640) facts" |
+| 37 | The 27B runs out of memory at 16 streams of ~1,400-token prompts on a 32 GB card, on activation leaves, not the pool | `no room on the device for a leaf of [256 5120]`, 2–5 MiB `cudaMalloc` failures, sampled peak 29.4 GB; bf16 and `JANIS_KV=q8_0` alike | open (#95) |
+| 38 | The first forward after a start takes ~26 s and ~30 GB | the MLX 4-bit weights are repacked to Q4_1 on first use: 938 flushes, 0.09 s of them on the GPU; a sweep without a warm-up read 25 tok/s at N=1 | open: repack at load |
+| 39 | On the 27B, `JANIS_KV=q8_0` makes the keys alone Q8_0 and copies them to f32 each step | `CPY<VIEW q8_0>f32 256x1143x4` in the step; 12 streams 312.8 → 276.6 tok/s; 16k prompts: 4 streams fit instead of 2 | finding 7 on another model |
 
 ## Against OpenRouter (ceilings, 16k context)
 
@@ -200,7 +255,14 @@ Every reply of the box 63156362 runs ran to its 1,024 tokens. Requests decoded t
 | Inkling 2 Mini | 4× RTX 5090 | Q8_0 | experts | 333 | 0.048 | 0.46× |
 | Qwen3.8-27B | 1× RTX 5090 | bf16 | — | 13 | 0.286 | 0.27× StreamLake ($1.05) |
 
-Break-even share = ceiling $/M ÷ the host's $/M: 57% on 2× RTX 5090 with Q8_0 caches split by experts. Measured today: 25%.
+Break-even share = ceiling $/M ÷ the host's $/M: 57% on 2× RTX 5090 with Q8_0 caches split by experts.
+
+Measured on 1× RTX 5090, ~1,400-token prompts (2026-11-29):
+
+| Model | Streams | Share | $/M out | vs cheapest host |
+|---|---|---|---|---|
+| Inkling 2 Mini | 40 | 30% | 0.378 at $0.63/h | 3.6× Darkbloom |
+| Qwen3.8-27B | 12 | 36% | 0.435 at $0.49/h | 0.41× StreamLake |
 
 ## Open, in order
 
@@ -215,10 +277,11 @@ Break-even share = ceiling $/M ÷ the host's $/M: 57% on 2× RTX 5090 with Q8_0 
 | 2a | `JANIS_GGML_MXFP8=q8_0` on a GPU: speed, and a quality check against f16 experts | 3,645 MiB less idle on Inkling 2 Mini; on by default once measured |
 | 1e | Fixed rows by default once a second GPU host agrees; 48 streams (11 GB of pools) need the values in Q8_0 (4) | done opt-in: joins and ends 26.1 → 3.6 s at 32, 272.5 → 348.6 tok/s |
 | 1f | Prefill: ~1.3 s a 1,400-token prompt on the RTX 5090, ~1,000 tok/s | 23 s of the 126 s sweep |
-| 3 | The share at many streams | ≥ 57% for the 2-GPU setup; a decode step at 32 rows: 45% (611 against 1,350 tok/s); f32 dots of 8 (`WeightedSum`, `DepthMix`) 3.4 ms, CUDA graphs past 8 rows (finding 22) |
+| 3 | The share at many streams | ≥ 57% for the 2-GPU setup; the server at 40 streams: 30% (462.5 against 1,539 tok/s); f32 dots of 8 done (finding 34); CUDA graphs past 8 rows (finding 22) |
 | 4 | Inkling's values Q8_0 (RelAttend on untransposed values) | the cache a token −47% |
 | 5 | Experts split across GPUs | bandwidth and memory add up |
-| 6 | Measure Qwen3.8-27B's pooled batching against its ceiling | its break-even share is ~27% |
+| 6 | Qwen3.8-27B: more streams on a 32 GB card (finding 37, #95) | measured: 12 streams 36% of the ceiling, $0.435/M at $0.49/h; 16 streams must fit and beat 312.8 tok/s |
+| 7 | Repack the weights at load (finding 38) | no ~26 s first request, no ~30 GB peak |
 
 ## Operating notes
 
