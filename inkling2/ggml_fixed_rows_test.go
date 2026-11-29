@@ -21,6 +21,7 @@ type fixedCase struct {
 	join   int
 	after  int // the case before it on the slot, -1 for none
 	turn   bool
+	unsure bool // the caches are not told the reply's length (qwen.LengthHinter)
 }
 
 // decodeOnFixedRows decodes the cases greedily on fixed rows as the
@@ -64,6 +65,11 @@ func decodeOnFixedRows(t *testing.T, b *ggml.Backend, m *Model, slots int, cases
 			g := sessions[fc.slot].BeginLate(b, prompts[i], fc.gen, qwen.SampleParams{})
 			if g == nil {
 				t.Fatalf("reply %d did not begin", i)
+			}
+			if fc.unsure {
+				for _, c := range sessions[fc.slot].Caches {
+					c.(*VisitCache).WillReach(0)
+				}
 			}
 			if !qwen.Relend(b, sessions, fc.slot) {
 				d.Settle()
@@ -190,14 +196,38 @@ func TestGGMLOnFixedRowsAFullRingThatFillsIsPooledAgain(t *testing.T) {
 	m, _ := loadTiny(t, b, "f32", false)
 	b.PinAll()
 	cases := []fixedCase{
+		{slot: 0, prompt: promptOf(240, 7), gen: 30, after: -1, unsure: true},
+		{slot: 1, prompt: promptOf(251, 8), gen: 30, join: 1, after: -1, unsure: true},
+		{slot: 2, prompt: promptOf(600, 9), gen: 10, join: 12, after: -1, unsure: true},
+	}
+	ran := decodeOnFixedRows(t, b, m, 3, cases)
+	t.Logf("%v", ran)
+	if ran["pooled"] < 3 || ran["relend failed"] != 2 || ran["record"] != ran["pooled"] {
+		t.Errorf("the steps ran %v, want a pool again when the ring fills and when a reply does not fit, each recorded", ran)
+	}
+}
+
+// The same replies, their caches told how long each gets: the rings hold
+// every reply to its end and are made again only for the reply that
+// does not fit.
+func TestGGMLOnFixedRowsARingHoldsTheRepliesToTheirEnd(t *testing.T) {
+	t.Setenv("JANIS_GGML_REL_F32", "1")
+	t.Setenv("JANIS_INKLING_ROWS", "1")
+	t.Setenv("JANIS_GGML_REPLAY", "cpu")
+	t.Setenv("JANIS_POOL_SPARE", "4")
+	b := ggml.New()
+	defer b.Close()
+	m, _ := loadTiny(t, b, "f32", false)
+	b.PinAll()
+	cases := []fixedCase{
 		{slot: 0, prompt: promptOf(240, 7), gen: 30, after: -1},
 		{slot: 1, prompt: promptOf(251, 8), gen: 30, join: 1, after: -1},
 		{slot: 2, prompt: promptOf(600, 9), gen: 10, join: 12, after: -1},
 	}
 	ran := decodeOnFixedRows(t, b, m, 3, cases)
 	t.Logf("%v", ran)
-	if ran["pooled"] < 3 || ran["relend failed"] != 2 || ran["record"] != ran["pooled"] {
-		t.Errorf("the steps ran %v, want a pool again when the ring fills and when a reply does not fit, each recorded", ran)
+	if ran["pooled"] != 2 || ran["relend failed"] != 2 || ran["record"] != 2 {
+		t.Errorf("the steps ran %v, want one pool at the start and one for the reply that does not fit, each recorded once", ran)
 	}
 }
 

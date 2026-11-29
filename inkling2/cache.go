@@ -39,6 +39,11 @@ type VisitCache struct {
 
 	marks map[int]visitMark
 
+	// upTo is the most tokens the conversation holds by the end of the
+	// reply being decoded, 0 when not told (qwen.LengthHinter): a full
+	// visit's ring on fixed rows is made long enough for it.
+	upTo int
+
 	// last is what the last forward of more than one token read, kept so
 	// the cache can be cut back inside it: a run of drafted tokens is
 	// verified in one pass, and the ones the model would not have written
@@ -374,6 +379,10 @@ func (c *VisitCache) own() {
 	}
 }
 
+// WillReach keeps the most tokens the conversation holds by the end of
+// its reply (qwen.LengthHinter).
+func (c *VisitCache) WillReach(tokens int) { c.upTo = tokens }
+
 // Lent reports whether the cache is a row of a batch (qwen.Relend).
 func (c *VisitCache) Lent() bool { return c.lent != nil }
 
@@ -405,6 +414,8 @@ func (c *VisitCache) CanJoin(b engine.Backend, sib qwen.LayerCache, j, rows int)
 	}
 	if vr.window > 0 {
 		held = min(held, vr.window-1)
+	} else if c.upTo >= vr.room {
+		return false // the ring would fill before the reply ends
 	}
 	return held < vr.room
 }
