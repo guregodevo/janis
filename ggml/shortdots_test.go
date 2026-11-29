@@ -79,7 +79,9 @@ func laneOrder(S int, term func(int) float32) float32 {
 }
 
 // A chunk's DepthMix with the short dots is the matmul's within rounding,
-// for one query and for several, a chunk and one token.
+// for one query and for several, a chunk and one token. On a GPU the
+// matmul's scores are cuBLAS's in TF32 for several queries: there within
+// its rounding.
 func TestTheShortDotsMixTheStatesAsTheMatmul(t *testing.T) {
 	const S, D = 9, 128
 	for _, c := range []struct{ L, Q int }{{6, 1}, {6, 3}, {1, 3}} {
@@ -102,7 +104,11 @@ func TestTheShortDotsMixTheStatesAsTheMatmul(t *testing.T) {
 				for s := 0; s < S; s++ {
 					mag += math.Abs(float64(stack[(l*S+s)*D+d]))
 				}
-				if diff := math.Abs(float64(short[i] - matmul[i])); diff > 1e-6*mag {
+				tol := 1e-6
+				if !g.cpu {
+					tol = 4e-3 // TF32
+				}
+				if diff := math.Abs(float64(short[i] - matmul[i])); diff > tol*mag {
 					t.Fatalf("value %d: short dots %g, matmul %g", i, short[i], matmul[i])
 				}
 			}
@@ -110,47 +116,39 @@ func TestTheShortDotsMixTheStatesAsTheMatmul(t *testing.T) {
 	}
 }
 
-// With the short dots a token's WeightedSum is the same bits alone and among
-// others (a batch's rows, a prompt's tokens), and so is its DepthMix on the
-// CPU. On a GPU DepthMix's scores, a dot over the states' length, are
-// cuBLAS's with TF32 (ggml-cuda's math mode) among several tokens and
-// ggml's own f32 kernel for one: there the mixes agree within the scores'
-// rounding.
+// With the short dots a token's DepthMix and WeightedSum are the same bits
+// alone and among others (a batch's rows, a prompt's tokens), on every
+// backend: 1, 3 and 4 queries (the attention's, a full layer's three, the
+// loop's messages), 1 to 14 states. The scores with the states as the
+// matmul's columns parted a token alone from one of a chunk of 4 on the CPU,
+// at 4 queries.
 func TestTheShortDotsGiveATokenTheSameBitsAloneAndInABatch(t *testing.T) {
 	t.Setenv("JANIS_GGML_SHORTDOTS", "1")
 	const L, D = 7, 64
-	for _, c := range []struct{ S, Q int }{{1, 4}, {2, 1}, {3, 1}, {3, 3}, {9, 1}} {
-		t.Run(fmt.Sprintf("S=%d,Q=%d", c.S, c.Q), func(t *testing.T) {
-			g := New()
-			defer g.Close()
-			stack := rnd(L*c.S*D, int64(21+c.S))
-			q := rnd(D*c.Q, int64(31+c.Q))
-			w := rnd(L*c.S, int64(41+c.S))
-			mix := g.Floats(g.DepthMix(g.FromFloats(stack, 1, L, c.S, D), g.FromFloats(q, D, c.Q)))
-			sum := g.Floats(g.WeightedSum(g.FromFloats(stack, 1, L, c.S, D), g.FromFloats(w, 1, L, c.S)))
+	g := New()
+	defer g.Close()
+	for _, Q := range []int{1, 3, 4} {
+		for S := 1; S <= 14; S++ {
+			stack := rnd(L*S*D, int64(21+S*10+Q))
+			q := rnd(D*Q, int64(31+Q))
+			w := rnd(L*S, int64(41+S))
+			mix := g.Floats(g.DepthMix(g.FromFloats(stack, 1, L, S, D), g.FromFloats(q, D, Q)))
+			sum := g.Floats(g.WeightedSum(g.FromFloats(stack, 1, L, S, D), g.FromFloats(w, 1, L, S)))
 			for l := 0; l < L; l++ {
-				one := stack[l*c.S*D : (l+1)*c.S*D]
-				mix1 := g.Floats(g.DepthMix(g.FromFloats(one, 1, 1, c.S, D), g.FromFloats(q, D, c.Q)))
-				sum1 := g.Floats(g.WeightedSum(g.FromFloats(one, 1, 1, c.S, D), g.FromFloats(w[l*c.S:(l+1)*c.S], 1, 1, c.S)))
+				one := stack[l*S*D : (l+1)*S*D]
+				mix1 := g.Floats(g.DepthMix(g.FromFloats(one, 1, 1, S, D), g.FromFloats(q, D, Q)))
+				sum1 := g.Floats(g.WeightedSum(g.FromFloats(one, 1, 1, S, D), g.FromFloats(w[l*S:(l+1)*S], 1, 1, S)))
 				for i := range mix1 {
-					a, b := mix[l*c.Q*D+i], mix1[i]
-					if g.cpu && math.Float32bits(a) != math.Float32bits(b) {
-						t.Fatalf("token %d mix value %d: among %d %g, alone %g", l, i, L, a, b)
-					}
-					var mag float64 // the weights are a softmax: the states bound the mix
-					for s := 0; s < c.S; s++ {
-						mag = math.Max(mag, math.Abs(float64(one[s*D+i%D])))
-					}
-					if d := math.Abs(float64(a - b)); !g.cpu && d > 4e-3*mag {
-						t.Fatalf("token %d mix value %d: among %d %g, alone %g, past the scores' TF32 rounding", l, i, L, a, b)
+					if a, b := mix[l*Q*D+i], mix1[i]; math.Float32bits(a) != math.Float32bits(b) {
+						t.Fatalf("Q=%d S=%d token %d mix value %d: among %d %g, alone %g", Q, S, l, i, L, a, b)
 					}
 				}
 				for i := range sum1 {
 					if a, b := sum[l*D+i], sum1[i]; math.Float32bits(a) != math.Float32bits(b) {
-						t.Fatalf("token %d sum value %d: among %d %g, alone %g", l, i, L, a, b)
+						t.Fatalf("S=%d token %d sum value %d: among %d %g, alone %g", S, l, i, L, a, b)
 					}
 				}
 			}
-		})
+		}
 	}
 }

@@ -512,9 +512,9 @@ func (b *Backend) relAttendRows(tq, tk, tv, tr, tp, proj, tsk *tensor, pos, wind
 // as llama.cpp builds it: the scores are one matmul against the queries,
 // the softmax takes the scale, and the states are copied transposed once
 // for the product with the weights. With shortDots every length takes the
-// chunk's way, its product laneDot once per query, so that a token's product
-// is the same alone, in a batch and in a prompt (the scores' matmul is too
-// on the CPU; on a GPU it is cuBLAS's, TF32, for several tokens).
+// chunk's way, its scores a matmul with the states as rows and its product
+// laneDot once per query, so that a token's mix is the same alone, in a
+// batch and in a prompt.
 func (b *Backend) DepthMix(stack, queryT engine.Tensor) engine.Tensor {
 	ts := as(stack)
 	S, D := ts.shape[2], ts.shape[3]
@@ -527,11 +527,27 @@ func (b *Backend) DepthMix(stack, queryT engine.Tensor) engine.Tensor {
 		return b.op(engine.F32, []int{1, L, Q, D}, []*tensor{ts, tq, q}, func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor {
 			cD, cS, cL, cQ := C.int64_t(D), C.int64_t(S), C.int64_t(L), C.int64_t(Q)
 			st := contig(ctx, f32(ctx, ts))
-			scores := C.ggml_mul_mat(ctx, transposed(ctx, tq, q), C.ggml_reshape_2d(ctx, st, cD, cS*cL)) // ne (Q, S*L)
-			if Q == 1 {
-				scores = C.ggml_reshape_3d(ctx, scores, cS, 1, cL)
+			var scores *C.struct_ggml_tensor // ne (S, Q, L)
+			if shortDots() {
+				// The states as the rows and the queries as the columns: each
+				// score is one state's dot with a query, the same kernel
+				// whatever the tokens (mul_mat_vec_f on a GPU, for up to 8
+				// queries). The states as the columns took a kernel by their
+				// number: a token alone and in a chunk of 4 rounded apart on
+				// the CPU (4 queries), and cuBLAS's TF32 on a GPU.
+				scores = C.ggml_mul_mat(ctx, C.ggml_reshape_2d(ctx, st, cD, cS*cL), transposed(ctx, tq, q)) // ne (S*L, Q)
+				if Q == 1 {
+					scores = C.ggml_reshape_3d(ctx, scores, cS, 1, cL)
+				} else {
+					scores = C.ggml_cont(ctx, C.ggml_permute(ctx, C.ggml_reshape_3d(ctx, scores, cS, cL, cQ), 0, 2, 1, 3))
+				}
 			} else {
-				scores = C.ggml_cont(ctx, C.ggml_permute(ctx, C.ggml_reshape_3d(ctx, scores, cQ, cS, cL), 1, 0, 2, 3))
+				scores = C.ggml_mul_mat(ctx, transposed(ctx, tq, q), C.ggml_reshape_2d(ctx, st, cD, cS*cL)) // ne (Q, S*L)
+				if Q == 1 {
+					scores = C.ggml_reshape_3d(ctx, scores, cS, 1, cL)
+				} else {
+					scores = C.ggml_cont(ctx, C.ggml_permute(ctx, C.ggml_reshape_3d(ctx, scores, cQ, cS, cL), 1, 0, 2, 3))
+				}
 			}
 			p := C.ggml_soft_max_ext(ctx, scores, nil, C.float(1/math.Sqrt(float64(D))), 0) // ne (S, Q, L)
 			if shortDots() {
