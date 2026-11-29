@@ -12,8 +12,9 @@ import (
 //
 // JANIS_GGML_SHORTDOTS=1: a chunk's WeightedSum and DepthMix are products
 // and adds (laneDot). Their sums are a float32 reference's that adds in
-// mul_mat_vec_f's lane order, to the bit, on every backend; they are the
-// matmul's within float rounding of the terms.
+// sum_rows' lane order, to the bit, on every backend (element-wise adds;
+// JANIS_GGML_SHORTDOTS_ROWS=0); they are the matmul's within float rounding
+// of the terms.
 func TestTheShortDotsAddInTheLanesOrder(t *testing.T) {
 	const L, D = 5, 64
 	for _, S := range []int{1, 2, 3, 8, 9, 24, 70} {
@@ -25,6 +26,7 @@ func TestTheShortDotsAddInTheLanesOrder(t *testing.T) {
 				y[i] *= float32(math.Pow(10, float64(i%7-3))) // magnitudes 1e-3 to 1e3
 			}
 			w := rnd(L*S, int64(11+S))
+			t.Setenv("JANIS_GGML_SHORTDOTS_ROWS", "0")
 			sum := func(short string) []float32 {
 				t.Setenv("JANIS_GGML_SHORTDOTS", short)
 				return g.Floats(g.WeightedSum(g.FromFloats(y, 1, L, S, D), g.FromFloats(w, 1, L, S)))
@@ -50,23 +52,14 @@ func TestTheShortDotsAddInTheLanesOrder(t *testing.T) {
 	}
 }
 
-// laneOrder is the sum of S terms as laneDot adds them, each add rounded.
+// laneOrder is the sum of S terms as laneDot adds them, each add rounded:
+// lane i the terms i, i+32, ... in turn, the lanes by xor butterfly.
 func laneOrder(S int, term func(int) float32) float32 {
-	pairs := (S + 1) / 2
-	lanes := make([]float32, min(pairs, 32))
-	for t := range lanes {
-		first := true
-		for c := t; c < pairs; c += 32 {
-			for _, s := range []int{2 * c, 2*c + 1} {
-				if s >= S {
-					continue
-				}
-				if first {
-					lanes[t], first = term(s), false
-				} else {
-					lanes[t] = float32(lanes[t] + term(s))
-				}
-			}
+	lanes := make([]float32, min(S, 32))
+	for i := range lanes {
+		lanes[i] = term(i)
+		for s := i + 32; s < S; s += 32 {
+			lanes[i] = float32(lanes[i] + term(s))
 		}
 	}
 	for o := 16; o >= 1; o >>= 1 {
@@ -136,6 +129,52 @@ func TestTheShortDotsGiveATokenTheSameBitsAloneAndInABatch(t *testing.T) {
 				for i := range sum1 {
 					if a, b := sum[l*D+i], sum1[i]; math.Float32bits(a) != math.Float32bits(b) {
 						t.Fatalf("token %d sum value %d: among %d %g, alone %g", l, i, L, a, b)
+					}
+				}
+			}
+		})
+	}
+}
+
+// The short dots through sum_rows (a decode step's few tokens) give the bits
+// of the element-wise adds on a GPU, and within float rounding on the CPU,
+// whose row sum adds in double precision.
+func TestTheShortDotsBySumRowsGiveTheBitsOfTheAdds(t *testing.T) {
+	t.Setenv("JANIS_GGML_SHORTDOTS", "1")
+	const L, D = 5, 256
+	for _, S := range []int{1, 2, 3, 8, 9, 24, 33, 70} {
+		t.Run(fmt.Sprintf("S=%d", S), func(t *testing.T) {
+			g := New()
+			defer g.Close()
+			y := rnd(L*S*D, int64(51+S))
+			for i := range y {
+				y[i] *= float32(math.Pow(10, float64(i%7-3)))
+			}
+			w := rnd(L*S, int64(61+S))
+			q := rnd(D, int64(71+S))
+			run := func(rows string) ([]float32, []float32) {
+				t.Setenv("JANIS_GGML_SHORTDOTS_ROWS", rows)
+				return g.Floats(g.WeightedSum(g.FromFloats(y, 1, L, S, D), g.FromFloats(w, 1, L, S))),
+					g.Floats(g.DepthMix(g.FromFloats(y, 1, L, S, D), g.FromFloats(q, D, 1)))
+			}
+			addsW, addsM := run("0")
+			rowsW, rowsM := run("100000")
+			for _, c := range []struct {
+				what       string
+				adds, rows []float32
+			}{{"WeightedSum", addsW, rowsW}, {"DepthMix", addsM, rowsM}} {
+				for i := range c.adds {
+					l, d := i/D, i%D
+					var mag float64 // the weights lie within ±1: the states bound the terms
+					for s := 0; s < S; s++ {
+						mag += math.Abs(float64(y[(l*S+s)*D+d]))
+					}
+					if g.cpu {
+						if diff := math.Abs(float64(c.adds[i] - c.rows[i])); diff > 1e-6*mag {
+							t.Fatalf("%s value %d: adds %g, sum_rows %g", c.what, i, c.adds[i], c.rows[i])
+						}
+					} else if math.Float32bits(c.adds[i]) != math.Float32bits(c.rows[i]) {
+						t.Fatalf("%s value %d: adds %g, sum_rows %g, not the same bits", c.what, i, c.adds[i], c.rows[i])
 					}
 				}
 			}
