@@ -512,8 +512,9 @@ func (b *Backend) relAttendRows(tq, tk, tv, tr, tp, proj, tsk *tensor, pos, wind
 // as llama.cpp builds it: the scores are one matmul against the queries,
 // the softmax takes the scale, and the states are copied transposed once
 // for the product with the weights. With shortDots every length takes the
-// chunk's way, its product laneDot once per query, so that a token's mix is
-// the same alone, in a batch and in a prompt.
+// chunk's way, its product laneDot once per query, so that a token's product
+// is the same alone, in a batch and in a prompt (the scores' matmul is too
+// on the CPU; on a GPU it is cuBLAS's, TF32, for several tokens).
 func (b *Backend) DepthMix(stack, queryT engine.Tensor) engine.Tensor {
 	ts := as(stack)
 	S, D := ts.shape[2], ts.shape[3]

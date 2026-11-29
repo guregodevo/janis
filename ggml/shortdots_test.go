@@ -103,8 +103,12 @@ func TestTheShortDotsMixTheStatesAsTheMatmul(t *testing.T) {
 	}
 }
 
-// With the short dots a token's DepthMix and WeightedSum are the same bits
-// alone and among others: a batch's rows, a prompt's tokens.
+// With the short dots a token's WeightedSum is the same bits alone and among
+// others (a batch's rows, a prompt's tokens), and so is its DepthMix on the
+// CPU. On a GPU DepthMix's scores, a dot over the states' length, are
+// cuBLAS's with TF32 (ggml-cuda's math mode) among several tokens and
+// ggml's own f32 kernel for one: there the mixes agree within the scores'
+// rounding.
 func TestTheShortDotsGiveATokenTheSameBitsAloneAndInABatch(t *testing.T) {
 	t.Setenv("JANIS_GGML_SHORTDOTS", "1")
 	const L, D = 7, 64
@@ -122,8 +126,16 @@ func TestTheShortDotsGiveATokenTheSameBitsAloneAndInABatch(t *testing.T) {
 				mix1 := g.Floats(g.DepthMix(g.FromFloats(one, 1, 1, c.S, D), g.FromFloats(q, D, c.Q)))
 				sum1 := g.Floats(g.WeightedSum(g.FromFloats(one, 1, 1, c.S, D), g.FromFloats(w[l*c.S:(l+1)*c.S], 1, 1, c.S)))
 				for i := range mix1 {
-					if a, b := mix[l*c.Q*D+i], mix1[i]; math.Float32bits(a) != math.Float32bits(b) {
+					a, b := mix[l*c.Q*D+i], mix1[i]
+					if g.cpu && math.Float32bits(a) != math.Float32bits(b) {
 						t.Fatalf("token %d mix value %d: among %d %g, alone %g", l, i, L, a, b)
+					}
+					var mag float64 // the weights are a softmax: the states bound the mix
+					for s := 0; s < c.S; s++ {
+						mag = math.Max(mag, math.Abs(float64(one[s*D+i%D])))
+					}
+					if d := math.Abs(float64(a - b)); !g.cpu && d > 4e-3*mag {
+						t.Fatalf("token %d mix value %d: among %d %g, alone %g, past the scores' TF32 rounding", l, i, L, a, b)
 					}
 				}
 				for i := range sum1 {
