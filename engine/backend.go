@@ -25,6 +25,17 @@ type Tensor interface {
 	Shape() []int
 }
 
+// HostKeeper moves a tensor's bytes to host memory and back, for what is
+// kept but seldom read (a sliding layer's window at a mark). ToHost
+// returns nil for a tensor it cannot make again as it was.
+type HostKeeper interface {
+	ToHost(t Tensor) HostCopy
+	FromHost(h HostCopy) Tensor
+}
+
+// HostCopy is a tensor's bytes in host memory (HostKeeper).
+type HostCopy interface{ Size() int }
+
 // AsyncEvaler is implemented by backends that can schedule evaluation without
 // blocking the caller, so the decode loop can build the next step while the GPU
 // works on the current one. Optional; callers fall back to Eval.
