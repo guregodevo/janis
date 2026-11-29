@@ -2,6 +2,7 @@ package llm
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"slices"
 	"time"
@@ -23,6 +24,10 @@ var parallel = envInt("JANIS_PARALLEL", 1)
 // again and records the step again. Off, the batch is the replies, as before.
 // Qwen3.5, and Inkling 2 on pooled rows (fixedRowsOn).
 var fixedRows = os.Getenv("JANIS_FIXED_ROWS") == "1"
+
+// residentLogger is a backend that prints what its buffers hold
+// (ggml with JANIS_GGML_MEMLOG=1).
+type residentLogger interface{ LogResident(after string) }
 
 // ErrNoSlot is BeginChat's answer when every slot holds a reply.
 var ErrNoSlot = errors.New("llm: every slot holds a reply")
@@ -227,6 +232,10 @@ func (e *Engine) beginSlot(slot int, ids []int32, maxTok int, p qwen.SampleParam
 		g = e.slots[slot].Begin(e.bk, ids, maxTok, p)
 	}
 	e.slotStats.add("prefill", time.Since(t))
+	memLog, _ := e.bk.(residentLogger)
+	if memLog != nil {
+		memLog.LogResident(fmt.Sprintf("slot %d prefill of %d tokens", slot, len(ids)))
+	}
 	if e.fixedRowsOn() {
 		t = time.Now()
 		if !qwen.Relend(e.bk, e.slots, slot) {
@@ -234,6 +243,9 @@ func (e *Engine) beginSlot(slot int, ids []int32, maxTok int, p qwen.SampleParam
 			e.slotStats.add("relend failed", time.Since(t))
 		} else {
 			e.slotStats.add("relend", time.Since(t))
+		}
+		if memLog != nil {
+			memLog.LogResident(fmt.Sprintf("slot %d join", slot))
 		}
 	}
 	if g == nil {
