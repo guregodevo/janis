@@ -313,6 +313,53 @@ func (d *tailDecoder) add(tok int32) string {
 	return d.text
 }
 
+// inkTail streams Inkling 2's replies by inklingTail. JANIS_INKLING_TAIL=0
+// reads the whole reply at every token, as before.
+var inkTail = os.Getenv("JANIS_INKLING_TAIL") != "0"
+
+// inklingTail is chat.InklingReply of a reply's tokens as they come. The
+// messages up to the last token that opens or ends one are read when it
+// comes; the message still open is its body's tailDecoder. Read whole at
+// every token, a reply's streaming grew with its length: at 32 streams on
+// an RTX 5090 host, a step's sampling and commits went from 4.5 to 7.4 ms
+// over the first 1,024 tokens (2026-11-29).
+type inklingTail struct {
+	m           chat.InklingMarks
+	decode      func([]int32) string
+	ids         []int32
+	text, think string // the messages up to the last mark that opens or ends one
+	kind        int32  // the open message's content mark, -1 for none
+	inHeader    bool
+	body        tailDecoder
+}
+
+func newInklingTail(m chat.InklingMarks, decode func([]int32) string) inklingTail {
+	return inklingTail{m: m, decode: decode, kind: -1, body: tailDecoder{decode: decode}}
+}
+
+// add reads tok and gives the reply and the thinking so far.
+func (t *inklingTail) add(tok int32) (text, reasoning string) {
+	t.ids = append(t.ids, tok)
+	switch {
+	case tok == t.m.Model || tok == t.m.End:
+		t.text, t.think = chat.InklingReply(t.ids, t.m, t.decode)
+		t.kind, t.inHeader = -1, tok == t.m.Model
+		t.body = tailDecoder{decode: t.decode}
+	case tok == t.m.Thinking || tok == t.m.Text || tok == t.m.Call:
+		t.kind, t.inHeader = tok, false
+	case t.inHeader:
+	default:
+		t.body.add(tok)
+	}
+	switch t.kind {
+	case t.m.Thinking:
+		return t.text, t.think + t.body.text
+	case t.m.Call: // a call is read when it ends
+		return t.text, t.think
+	}
+	return t.text + t.body.text, t.think
+}
+
 // ModelType reports the loaded architecture (qwen2/qwen3/qwen3_5/llama/gemma2/inkling2_loop).
 func (e *Engine) ModelType() string { return e.mtype }
 
@@ -418,10 +465,16 @@ func (e *Engine) sampleParams(opts Options, onDelta func(string)) (qwen.SamplePa
 		var gen []int32
 		var emitted, thought string
 		tail := tailDecoder{decode: e.tok.Decode}
+		var ink inklingTail
+		if e.ink != nil {
+			ink = newInklingTail(*e.ink, e.tok.Decode)
+		}
 		p.OnToken = func(tok int32) {
 			var full, thinking string
 			if e.ink == nil {
 				full, thinking = chat.SplitThinking(e.mtype, tail.add(tok))
+			} else if inkTail {
+				full, thinking = ink.add(tok)
 			} else {
 				gen = append(gen, tok)
 				full, thinking = e.reply(gen)
