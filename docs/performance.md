@@ -126,6 +126,31 @@ The first token comes ~1.3 s later for each request: the prompts are prefilled o
 
 A step of the server took 107 ms against the test's 70: each row's draw at temperature 1.0, in turn, is ~1.2 ms. Drawn in parallel, 62 ms. Each reply that joins or ends costs every row's copy out of the pools and a new recording, ~0.5 s: 40 s of the 126.
 
+## Fixed rows (Inkling 2 Mini, RTX 5090, 2026-11-29)
+
+`JANIS_FIXED_ROWS=1` with `JANIS_INKLING_ROWS=1`: every slot keeps a row of the pool. A reply that ends takes back its own row; a reply that begins is written into its row after its prefill. The pools and the recorded step stay. With it, `JANIS_INKLING_HOST_MARKS=1` (finding 31). All runs with #89's settings (`JANIS_GGML_FLATCONV=1 JANIS_PARALLEL_SAMPLE=1 JANIS_GGML_MXFP8=q8_0`), ~1,400-token prompts, 1,024 out, temperature 1.0. Box 63156362, $0.50/h, 8 cores; ceilings from `hyperscalr speed --context 1900`.
+
+| Streams | Build | Box tok/s | Ceiling | Share | $/M out | Joins and ends, s | Prefill, s | Peak MiB |
+|---|---|---|---|---|---|---|---|---|
+| 16 | without | 254.1 | 972 | 26% | 0.55 | | | 23,706 |
+| 16 | fixed rows | 270.8 | 972 | 28% | 0.51 | | | 24,760 |
+| 32 | without | 272.5 | 1,354 | 20% | 0.51 | 26.1 (86 settles, 46 recordings) | 21.7 | 31,380 |
+| 32 | fixed rows, run 1 | 348.3 | 1,354 | 26% | 0.40 | 3.6 (31 joins, 1 recording) | 20.7 | 30,898 |
+| 32 | fixed rows, run 2 | 348.9 | 1,354 | 26% | 0.40 | | | 30,898 |
+| 40 | fixed rows | 373.4 | 1,539 | 24% | 0.37 | 4.9 (39 joins, 1 recording) | 25.5 | 30,864 |
+| 48 | fixed rows | out of memory: 48 rows' pools, 11 GB | 1,726 | | | | | |
+
+On box 63148436 (Japan, $0.51/h, 8 cores), fixed rows without the fixes of findings 30–32:
+
+| Streams | Box tok/s without → with | Joins and ends, s | Step recorded |
+|---|---|---|---|
+| 8 | 167.1 → 184.8 | 3.4 → 1.1 | 10 → 2 |
+| 16 | 177.2 → 199.6 | 18.4 → 3.6 | 33 → 2 |
+| 32 | 165.7 → out of memory (findings 30, 31) | 68 of 189 | 52 → |
+
+Every reply of the box 63156362 runs ran to its 1,024 tokens. Requests decoded together: the first token comes ~0.7 s later a request, the prefills one at a time; every stream decoded at once for 65–73 s.
+
+
 ## Findings
 
 | # | Finding | Evidence | Where |
@@ -158,6 +183,11 @@ A step of the server took 107 ms against the test's 70: each row's draw at tempe
 | 26 | ggml-cuda's `SET` writes an input of [1, C, B] wrong | its copy takes a source with ne0 = 1 for a transpose; the flat shift's first form gave other values than the concat on the GPU, the same on the CPU | the shift is a concat with the channels innermost |
 | 27 | Prompts of different lengths begun one after another, then joined, failed with a CUDA misaligned address in a `CONT` of a prefill | the measuring test with `Begin`, lengths 1,400 + (37 j mod 101); not seen in the server's sweeps, whose prompts differ in length too | open; the test runs equal lengths (`JANIS_MEASURE_SPREAD=1`) |
 | 28 | Logits read into page-locked memory did not shorten the step | 53.1 against 52.4 ms at 32 rows | dropped |
+| 29 | On fixed rows a full visit's ring of the longest row and the spare fills mid-reply | 1,400-token prompts and 1,024 out against a ring of ~2,048: every row's pool made again, the old ones held | the ring holds every row's reply to its end (`qwen.LengthHinter`: prompt + `max_tokens`) |
+| 30 | A conversation keeps its sliding layers' window at its latest mark on the device | 40 visits × 1,023 keys and values, 160 MiB a conversation: the "survivors" of `JANIS_GGML_MEMLOG=1` grew 164.8 MiB with each reply that joined, 5.2 GB at 32; a stream holds ~390 MiB, not the formula's 228 | `JANIS_INKLING_HOST_MARKS=1`: kept in host memory, made again on the device when a turn returns there; survivors flat at ~290 MiB |
+| 31 | A row taken back on fixed rows is its caches twice | the pool keeps every row: 32 replies ending together asked ~230 MiB each and one batch of 232 MiB found no room | a row is given back when the device holds it and 1 GiB more (`engine.DeviceMemory`), else dropped: its next prompt is read from its start |
+| 32 | Some vast images list CUDA's compat `libcuda` in ld.so.conf | on a GeForce card `ggml_cuda_init` failed ("forward compatibility was attempted on non supported HW") and janis served on the CPU: GPU 1 MiB, 640% CPU | hyperscalr#21 drops the entry when the driver's CUDA major is the toolkit's; check `found 1 CUDA devices` before measuring |
+| 33 | Prefill and decode are what is left at 32 fixed rows | 93 s: 65 s of replayed steps (54 ms of graph, 11 ms between steps), 21 s of prefill one prompt at a time | open (1f, 3) |
 
 ## Against OpenRouter (ceilings, 16k context)
 
@@ -183,7 +213,7 @@ Break-even share = ceiling $/M ÷ the host's $/M: 57% on 2× RTX 5090 with Q8_0 
 | 1d | Finding 19: the last pass's convolution inputs | keep what a cut back into the pass needs, not the whole inputs |
 | 2 | janis's idle memory beyond the weights | measured on a GPU after findings 13–15: the `ggml resident` line of `JANIS_GGML_MEMLOG=1` says what each buffer holds and how much of the device's use is outside them (CUDA context, ggml-cuda's pool) |
 | 2a | `JANIS_GGML_MXFP8=q8_0` on a GPU: speed, and a quality check against f16 experts | 3,645 MiB less idle on Inkling 2 Mini; on by default once measured |
-| 1e | Replies joining and ending without taking every row back (fixed rows, as `JANIS_FIXED_ROWS` for Qwen3.5) | finding 24: 40 s of a 126 s sweep at 32 requests |
+| 1e | Fixed rows by default once a second GPU host agrees; 48 streams (11 GB of pools) need the values in Q8_0 (4) | done opt-in: joins and ends 26.1 → 3.6 s at 32, 272.5 → 348.6 tok/s |
 | 1f | Prefill: ~1.3 s a 1,400-token prompt on the RTX 5090, ~1,000 tok/s | 23 s of the 126 s sweep |
 | 3 | The share at many streams | ≥ 57% for the 2-GPU setup; a decode step at 32 rows: 45% (611 against 1,350 tok/s); f32 dots of 8 (`WeightedSum`, `DepthMix`) 3.4 ms, CUDA graphs past 8 rows (finding 22) |
 | 4 | Inkling's values Q8_0 (RelAttend on untransposed values) | the cache a token −47% |
