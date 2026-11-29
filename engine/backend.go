@@ -339,21 +339,6 @@ type RelAttention interface {
 // keys, the lookup of its relative-position bias, and experts stored in
 // MLX's nvfp4 and mxfp8 formats. MLX has them; a model that needs them
 // refuses to load on a backend that does not.
-// DenseExperts is a backend that can run every expert of a stack on every
-// row of a decode step and pick each token's afterwards (inkling2's MoE):
-// on CUDA a mul_mat_id past ggml's vector kernels' 8 rows synchronizes the
-// stream, and a step with one is not captured as a CUDA graph.
-type DenseExperts interface {
-	// DenseExpertsFor is whether a step of rows tokens takes every expert.
-	DenseExpertsFor(rows int) bool
-	// ModeMatmulAll is GatherModeMatmul for every expert: x [1, L, 1, 1,
-	// in], one input for all, or [1, L, E, 1, in], each expert its own;
-	// the result [1, L, E, 1, out].
-	ModeMatmulAll(x, w, scales Tensor, groupSize, bits int, mode string) Tensor
-	// TakeExperts is y [1, L, E, D] at idx [1, L, k]: [1, L, k, D].
-	TakeExperts(y, idx Tensor) Tensor
-}
-
 type LoopOps interface {
 	// Sqrt is the elementwise square root.
 	Sqrt(x Tensor) Tensor
