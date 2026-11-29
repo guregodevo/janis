@@ -181,13 +181,7 @@ func (b *Backend) poolRowCache(p *tensor, j, from, n, first int, vt bool) *tenso
 	if n > room {
 		panic(fmt.Sprintf("ggml: %d slots of a row of %d", n, room))
 	}
-	// The slots as they lie in the buffer: one run, or two in a ring that
-	// went round.
-	at := from % room
-	runs := [][2]int{{at, min(n, room-at)}}
-	if rest := n - runs[0][1]; rest > 0 {
-		runs = append(runs, [2]int{0, rest})
-	}
+	runs := ringRuns(from, n, room)
 	piece := func(from, n int) *tensor {
 		return b.kv8Op(p, []int{1, G, n, D}, func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor {
 			base := p.grp.base
@@ -223,6 +217,58 @@ func (b *Backend) poolRowCache(p *tensor, j, from, n, first int, vt bool) *tenso
 	b.track(out)
 	b.mu.Lock()
 	return out
+}
+
+// ringRuns are the n slots from.. of a ring of room as they lie in its
+// buffer, each run its first place and its length: one run, or two in a
+// ring that went round. A slot before 0 is at its place mod room too.
+func ringRuns(from, n, room int) [][2]int {
+	at := (from%room + room) % room
+	runs := [][2]int{{at, min(n, room-at)}}
+	if rest := n - runs[0][1]; rest > 0 {
+		runs = append(runs, [2]int{0, rest})
+	}
+	return runs
+}
+
+// RelPoolSetRow writes k and v [1, G, n, D] into row j of a pool at the
+// slots end-n..end-1, each at its place mod room, now (engine.RelRows): a
+// conversation joining a batch's row while the other rows stay. The other
+// slots of the row keep what they held; its mask hides them.
+func (b *Backend) RelPoolSetRow(kp, vp, k, v engine.Tensor, j, end int) {
+	if k == nil {
+		return
+	}
+	n, room := k.Shape()[2], kp.Shape()[2]
+	if n > room {
+		panic(fmt.Sprintf("ggml: a row of %d tokens joins a pool of %d slots", n, room))
+	}
+	runs := ringRuns(end-n, n, room)
+	type piece struct {
+		k, v *tensor
+		at   int
+	}
+	var pieces []piece
+	if len(runs) == 1 {
+		pieces = append(pieces, piece{as(k), as(v), runs[0][0]})
+	} else {
+		done := 0
+		for _, r := range runs {
+			pieces = append(pieces, piece{as(b.Slice(k, 2, done, done+r[1])), as(b.Slice(v, 2, done, done+r[1])), r[0]})
+			done += r[1]
+		}
+	}
+	tkp, tvp := as(kp), as(vp)
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.rec == nil {
+		b.newRec()
+	}
+	for _, p := range pieces {
+		b.writeCacheRowAt(tkp.grp, p.k, j, p.at)
+		b.writeCacheRowAt(tvp.grp, p.v, j, p.at)
+	}
+	b.flushLocked()
 }
 
 // PadRows is padDecode (engine.RelRows): on where steps are recorded.

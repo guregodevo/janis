@@ -545,6 +545,10 @@ type RelRows interface {
 	// the range is empty. A slot past the pool's room is at its place mod
 	// room (a ring).
 	RelPoolRow(kp, vp Tensor, j, from, to, first int) (k, v Tensor)
+	// RelPoolSetRow writes k and v [1, G, n, D] into row j of a pool at the
+	// slots end-n..end-1, each at its place mod room, now: a conversation
+	// joining a batch's row while the other rows stay.
+	RelPoolSetRow(kp, vp, k, v Tensor, j, end int)
 	// PadRows reports whether a batched step computed as usual reads the
 	// slots a recorded one reads, the bucket's: the two then give the same
 	// bits whichever ran. Off, a sliding layer reads from its window's
