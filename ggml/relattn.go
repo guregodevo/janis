@@ -578,10 +578,70 @@ func (b *Backend) ConvTaps(window, taps engine.Tensor) engine.Tensor {
 		return nil
 	}
 	B := tw.shape[0] // rows, each its own window (RelRows)
+	flat := B > 1 && b.warpSums()
 	return b.op(engine.F32, []int{1, B, C_}, []*tensor{tw, w}, func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor {
-		sum := C.ggml_sum_rows(ctx, C.ggml_mul(ctx, f32(ctx, tw), w.t)) // ne (1, C, B)
+		prod := C.ggml_mul(ctx, f32(ctx, tw), w.t)
+		var sum *C.struct_ggml_tensor // ne (1, C, B)
+		if flat {
+			sum = warpSum(ctx, prod)
+		} else {
+			sum = C.ggml_sum_rows(ctx, prod)
+		}
 		return C.ggml_reshape_3d(ctx, sum, C.int64_t(C_), C.int64_t(B), 1)
 	})
+}
+
+// flatConv (JANIS_GGML_FLATCONV=1) shifts and sums the convolution
+// windows of a batch's rows with element-wise operations. The windows keep
+// their K taps innermost, and ggml-cuda gives a concat or a sum over 4
+// elements a row a block of threads a row: at 32 rows of Inkling 2 Mini on
+// an RTX 5090 the concats took 4.9 ms a step and the sums 4.9 ms
+// (2026-11-29, nsys), a fifth of the step's kernel time. The shift is the
+// concat with the channels innermost and a copy back; the sum adds the products in the order ggml-cuda's
+// row sum does, so a GPU gives the bits it gave. Opt-in until measured.
+func flatConv() bool { return os.Getenv("JANIS_GGML_FLATCONV") == "1" }
+
+// warpSums is whether the rows' convolutions sum their taps by warpSum:
+// with flatConv, on a GPU. The CPU backend's row sum adds in double
+// precision, which float adds do not give: there the row sum stays.
+func (b *Backend) warpSums() bool { return flatConv() && !b.cpu }
+
+// sumRows is x [.., K] summed over its last axis, by warpSum (warp) or
+// ggml_sum_rows: for the tests that hold the two to the same bits.
+func (b *Backend) sumRows(x engine.Tensor, warp bool) engine.Tensor {
+	tx := as(x)
+	shape := append(append([]int(nil), tx.shape[:len(tx.shape)-1]...), 1)
+	return b.op(engine.F32, shape, []*tensor{tx}, func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor {
+		v := contig(ctx, f32(ctx, tx))
+		if warp {
+			return C.ggml_cont(ctx, warpSum(ctx, v))
+		}
+		return C.ggml_sum_rows(ctx, v)
+	})
+}
+
+// warpSum is ggml_sum_rows of x over its ne0 ≤ 32 elements as element-wise
+// adds in the order ggml-cuda's reduce_rows_f32 adds them when a row has a
+// warp of its own (more than twice as many rows as SMs): lane i holds
+// element i, and the lanes are summed by xor butterfly, at offset 16, 8, 4,
+// 2, 1. Lane 0 at offset o adds lane o; an element past ne0 is a zero,
+// left out. Four elements: (x0 + x2) + (x1 + x3).
+func warpSum(ctx *C.struct_ggml_context, x *C.struct_ggml_tensor) *C.struct_ggml_tensor {
+	n := int(x.ne[0])
+	lanes := make([]*C.struct_ggml_tensor, n)
+	for i := range lanes {
+		lanes[i] = C.ggml_view_4d(ctx, x, 1, x.ne[1], x.ne[2], x.ne[3], x.nb[1], x.nb[2], x.nb[3], C.size_t(i)*x.nb[0])
+	}
+	for o := 16; o >= 1; o >>= 1 {
+		for i := 0; i < o && i+o < len(lanes); i++ {
+			lanes[i] = C.ggml_add(ctx, lanes[i], lanes[i+o])
+		}
+		lanes = lanes[:min(len(lanes), o)]
+	}
+	if n == 1 {
+		return C.ggml_cont(ctx, lanes[0])
+	}
+	return lanes[0]
 }
 
 // ShiftIn is the window of the next position (engine.RelAttention): one
@@ -589,6 +649,18 @@ func (b *Backend) ConvTaps(window, taps engine.Tensor) engine.Tensor {
 func (b *Backend) ShiftIn(window, x engine.Tensor) engine.Tensor {
 	tw, tx := as(window), as(x)
 	B, C_, K := tw.shape[0], tw.shape[1], tw.shape[2]
+	if B > 1 && flatConv() {
+		// The concat with the channels innermost, a block of threads a
+		// tap and row over the channels, then the taps put back innermost:
+		// copies both.
+		return b.op(engine.F32, []int{B, C_, K}, []*tensor{tw, tx}, func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor {
+			w := f32(ctx, tw)
+			newest := C.ggml_view_3d(ctx, w, C.int64_t(K-1), C.int64_t(C_), C.int64_t(B), w.nb[1], w.nb[2], w.nb[0])
+			x := C.ggml_reshape_3d(ctx, contig(ctx, f32(ctx, tx)), C.int64_t(C_), 1, C.int64_t(B))
+			cat := C.ggml_concat(ctx, C.ggml_permute(ctx, newest, 1, 0, 2, 3), x, 1) // ne (C, K, B)
+			return C.ggml_cont(ctx, C.ggml_permute(ctx, cat, 1, 0, 2, 3))
+		})
+	}
 	if B > 1 {
 		// B rows' windows in one concat, row j's input x's row j.
 		return b.op(engine.F32, []int{B, C_, K}, []*tensor{tw, tx}, func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor {
@@ -684,6 +756,7 @@ func (b *Backend) convTapsDynRows(tw, w, td *tensor, B, H, D, K int, scale float
 		b.lagOrderRows[key] = order
 		b.mu.Unlock()
 	}
+	flat := b.warpSums()
 	return b.op(engine.F32, []int{1, B, H * D}, []*tensor{tw, w, td, order}, func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor {
 		cK, cD, cH, cB := C.int64_t(K), C.int64_t(D), C.int64_t(H), C.int64_t(B)
 		d := C.ggml_get_rows(ctx, C.ggml_reshape_2d(ctx, contig(ctx, f32(ctx, td)), 1, cB*cH*cK), order.t) // ne (1, B*H*K), newest last
@@ -691,7 +764,14 @@ func (b *Backend) convTapsDynRows(tw, w, td *tensor, B, H, D, K int, scale float
 		// Each row's dynamic taps for each of its channels, then the static
 		// ones added: the filter of one row, B times.
 		filter := C.ggml_add(ctx, C.ggml_repeat(ctx, C.ggml_reshape_4d(ctx, d, cK, 1, cH, cB), win), w.t) // ne (K, D, H, B)
-		sum := C.ggml_scale(ctx, C.ggml_sum_rows(ctx, C.ggml_mul(ctx, win, filter)), C.float(scale))      // ne (1, D, H, B)
+		prod := C.ggml_mul(ctx, win, filter)
+		var sum *C.struct_ggml_tensor // ne (1, D, H, B)
+		if flat {
+			sum = warpSum(ctx, prod)
+		} else {
+			sum = C.ggml_sum_rows(ctx, prod)
+		}
+		sum = C.ggml_scale(ctx, sum, C.float(scale))
 		return C.ggml_reshape_3d(ctx, sum, cH*cD, cB, 1)
 	})
 }
