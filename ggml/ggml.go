@@ -2506,11 +2506,26 @@ func (b *Backend) SDPA(q, k, v engine.Tensor, scale float32, causal bool) engine
 		if tv.dt != engine.F32 && tv.dt != engine.F16 {
 			vv = f32(ctx, tv)
 		}
-		kq := C.ggml_mul_mat(ctx, kk, qq) // ne (Lk, Lq, H, B)
 		var mask *C.struct_ggml_tensor
 		if tmask != nil {
 			mask = tmask.t
 		}
+		if Hk := tk.shape[1]; gqaRows && Lq == 1 && Hk > 0 && H%Hk == 0 && H > Hk {
+			// One query row: the heads that share a key head are the rows
+			// of one matmul against it, as a pool's attention reads them
+			// (JANIS_GGML_GQA_ROWS=1), so a conversation decoded alone and
+			// in a batch take the same kernels.
+			rep := H / Hk
+			qq = C.ggml_reshape_4d(ctx, contig(ctx, qq), C.int64_t(tq.shape[3]), C.int64_t(rep), C.int64_t(Hk), C.int64_t(B))
+			kq := C.ggml_mul_mat(ctx, kk, qq) // ne (Lk, rep, Hk, B)
+			if mask != nil {
+				mask = C.ggml_repeat_4d(ctx, mask, mask.ne[0], C.int64_t(rep), mask.ne[2], mask.ne[3])
+			}
+			p := C.ggml_soft_max_ext(ctx, kq, mask, C.float(scale), 0)
+			out := C.ggml_mul_mat(ctx, valuesT(ctx, vv, tv.kv8()), p) // ne (Dv, rep, Hk, B)
+			return C.ggml_reshape_4d(ctx, out, C.int64_t(Dv), 1, C.int64_t(H), C.int64_t(B))
+		}
+		kq := C.ggml_mul_mat(ctx, kk, qq) // ne (Lk, Lq, H, B)
 		p := C.ggml_soft_max_ext(ctx, kq, mask, C.float(scale), 0)
 		// A value cache kept transposed (AppendValues) is read as it is;
 		// any other V is copied transposed.
