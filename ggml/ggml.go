@@ -404,8 +404,12 @@ type tensor struct {
 	off int
 	// input: a recorded step writes it before each run; never a weight.
 	input bool
-	pin   bool // survives Sweep
-	freed bool
+	// arena, at arenaOff: the recorded step's input buffer this input
+	// lives in (JANIS_GGML_INPUT_ARENA=1); its setters write the host copy.
+	arena    *inputArena
+	arenaOff int
+	pin      bool // survives Sweep
+	freed    bool
 	// gathered: rows of this packed weight were taken (the embedding), so
 	// its words stay after the repack; a weight only ever multiplied keeps
 	// the Q4_1 copy alone.
@@ -736,6 +740,13 @@ func (b *Backend) newFrom(dt engine.DType, shape []int, raw unsafe.Pointer, size
 	}
 	b.mu.Unlock()
 	return out
+}
+
+// newByteTensor is a context of its own and an I8 tensor of n bytes in it,
+// not yet in a buffer: a view over a whole buffer (packInputs).
+func newByteTensor(n C.size_t) (*C.struct_ggml_context, *C.struct_ggml_tensor) {
+	ctx := C.janis_ctx(ctxMem)
+	return ctx, C.janis_new(ctx, C.GGML_TYPE_I8, C.int64_t(n), 1, 1, 1)
 }
 
 // newWeight is a pinned weight of a ggml type (a repacked quantized one),
