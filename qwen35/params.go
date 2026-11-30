@@ -2,6 +2,7 @@ package qwen35
 
 import (
 	"fmt"
+	"slices"
 
 	"github.com/guregodevo/janis/qwen"
 )
@@ -9,6 +10,9 @@ import (
 // Params lists the weights an edit may replace, by checkpoint name. The
 // embedding is not one (its table is read by row, not multiplied), nor is
 // A_log: the model keeps -exp(A_log), folded at load.
+//
+// Projections loaded as one layer (JANIS_FUSE_PROJ=1) are not listed:
+// an edit loads the model without it.
 func (m *Model) Params() []qwen.Param {
 	var ps []qwen.Param
 	for i, bl := range m.Blocks {
@@ -49,5 +53,5 @@ func (m *Model) Params() []qwen.Param {
 	if m.LMHead != nil {
 		ps = append(ps, qwen.QuantParam(prefix+"lm_head", m.LMHead))
 	}
-	return ps
+	return slices.DeleteFunc(ps, func(p qwen.Param) bool { return p.Quant == nil && p.Plain == nil })
 }

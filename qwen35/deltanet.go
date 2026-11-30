@@ -137,12 +137,16 @@ func (c *LinearCache) Tensors() []engine.Tensor {
 // [heads, Dv, Dk] state, and a z-gated RMSNorm before the output projection.
 type GatedDeltaNet struct {
 	InQKV, InZ, InA, InB *qwen.QuantLinear
-	OutProj              *qwen.QuantLinear
-	ConvW                engine.Tensor // [convDim, K, 1]
-	DtBias               engine.Tensor // [Hv]
-	NegA                 engine.Tensor // -exp(A_log), [Hv], f32 (precomputed)
-	NormW                engine.Tensor // gated-RMSNorm weight [Dv]
-	QKOnes               engine.Tensor // ones [Dk] — weightless q/k RMSNorm
+	// InAll is the four input projections as one layer (qwen.FuseProjections),
+	// the four nil; inRows their output widths in order.
+	InAll   *qwen.QuantLinear
+	inRows  []int
+	OutProj *qwen.QuantLinear
+	ConvW   engine.Tensor // [convDim, K, 1]
+	DtBias  engine.Tensor // [Hv]
+	NegA    engine.Tensor // -exp(A_log), [Hv], f32 (precomputed)
+	NormW   engine.Tensor // gated-RMSNorm weight [Dv]
+	QKOnes  engine.Tensor // ones [Dk] — weightless q/k RMSNorm
 
 	KHeads, VHeads, KDim, VDim, ConvK int
 	Eps                               float32
@@ -160,17 +164,36 @@ func LoadGatedDeltaNet(b engine.Backend, st *safetensors.File, prefix string, cf
 		Eps: cfg.RMSEps,
 	}
 	var err error
-	if d.InQKV, err = load("in_proj_qkv"); err != nil {
-		return nil, err
+	if qwen.FuseProjections {
+		names := []string{"in_proj_qkv", "in_proj_z", "in_proj_a", "in_proj_b"}
+		gs, bits := cfg.QuantFor(prefix + "." + names[0])
+		same := true
+		ps := make([]string, len(names))
+		for i, n := range names {
+			ps[i] = prefix + "." + n
+			if g, bt := cfg.QuantFor(ps[i]); g != gs || bt != bits {
+				same = false
+			}
+		}
+		if same {
+			if d.InAll, d.inRows, err = qwen.LoadQuantLinearRows(b, st, ps, gs, bits); err != nil {
+				d.InAll = nil
+			}
+		}
 	}
-	if d.InZ, err = load("in_proj_z"); err != nil {
-		return nil, err
-	}
-	if d.InA, err = load("in_proj_a"); err != nil {
-		return nil, err
-	}
-	if d.InB, err = load("in_proj_b"); err != nil {
-		return nil, err
+	if d.InAll == nil {
+		if d.InQKV, err = load("in_proj_qkv"); err != nil {
+			return nil, err
+		}
+		if d.InZ, err = load("in_proj_z"); err != nil {
+			return nil, err
+		}
+		if d.InA, err = load("in_proj_a"); err != nil {
+			return nil, err
+		}
+		if d.InB, err = load("in_proj_b"); err != nil {
+			return nil, err
+		}
 	}
 	if d.OutProj, err = load("out_proj"); err != nil {
 		return nil, err
@@ -220,6 +243,10 @@ func (d *GatedDeltaNet) ForwardBatch(b engine.Backend, x engine.Tensor, caches [
 
 // project is the layer's input projections for S rows.
 func (d *GatedDeltaNet) project(b engine.Backend, x engine.Tensor, S int) (qkv, z, aProj, bProj engine.Tensor) {
+	if d.InAll != nil {
+		parts := qwen.SplitLast(b, d.InAll.Forward(b, x), d.inRows)
+		return parts[0], b.Reshape(parts[1], 1, S, d.VHeads, d.VDim), parts[2], parts[3]
+	}
 	qkv = d.InQKV.Forward(b, x) // [1, S, convDim]
 	z = b.Reshape(d.InZ.Forward(b, x), 1, S, d.VHeads, d.VDim)
 	aProj = d.InA.Forward(b, x) // [1, S, Hv]
