@@ -1070,6 +1070,18 @@ func (b *Backend) flushLocked() {
 	t1 := time.Now()
 	galloc := C.ggml_gallocr_new(b.buft)
 	if !allocGraph(galloc, g) {
+		// What the device holds for results nobody holds any more is
+		// freed by finalizers after a collection, and freed survivors'
+		// buffers wait in the pool to be taken again: both are given
+		// back before the layout is tried once more. 20 conversations of
+		// the 27B on an RTX 5090 failed a batch of 62 results while rows
+		// moved, at 31 of 32 GB (2026-11-30).
+		before := b.devFree()
+		b.reclaim()
+		fmt.Fprintf(os.Stderr, "ggml: no room for a batch of %d results: %.1f MiB free after a reclaim, %.1f before\n",
+			len(pending), float64(b.devFree())/(1<<20), float64(before)/(1<<20))
+	}
+	if !allocGraph(galloc, g) {
 		// Out of device memory. Computing the graph over unallocated
 		// tensors was a SIGSEGV that took the server down; the server
 		// recovers the panic and answers the next request.
@@ -1225,6 +1237,28 @@ func allocGraph(galloc C.ggml_gallocr_t, g *C.struct_ggml_cgraph) bool {
 		return false
 	}
 	return bool(C.ggml_gallocr_alloc_graph(galloc, g))
+}
+
+// reclaim gives the device back what nothing holds: a collection, the
+// finalizers it queued run (a freed result can free what it held, so three
+// rounds), and the pool of freed survivors' buffers emptied. Called with
+// b.mu held, never memMu (the finalizers take it).
+func (b *Backend) reclaim() {
+	for range 3 {
+		runtime.GC()
+		done := make(chan struct{})
+		mark := new([16]byte)
+		runtime.SetFinalizer(mark, func(*[16]byte) { close(done) })
+		mark = nil
+		runtime.GC()
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+		}
+	}
+	memMu.Lock()
+	drainOwned(b.buft)
+	memMu.Unlock()
 }
 
 // failAllocs is how many graph layouts fail as on a full device: for tests.

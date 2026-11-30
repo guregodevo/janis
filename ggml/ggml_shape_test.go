@@ -395,17 +395,17 @@ func TestADecodeStepIsOneGraph(t *testing.T) {
 
 // A FLUSH WITH NO ROOM LEAVES THE BACKEND USABLE.
 //
-// A layout that fails as on a full device panics, through a readback and
-// through a recording that fills a flush; the server recovers the panic,
-// and the backend's next call must not wait forever on the lock the
-// panic left.
+// A layout that fails as on a full device, and again after the device is
+// given back what nothing holds, panics, through a readback and through a
+// recording that fills a flush; the server recovers the panic, and the
+// backend's next call must not wait forever on the lock the panic left.
 func TestAFlushWithNoRoomLeavesTheBackendUsable(t *testing.T) {
 	g := New()
 	defer g.Close()
 	defer func() { failAllocs = 0 }()
 	noRoom := func(name string, f func()) {
 		t.Helper()
-		failAllocs = 1
+		failAllocs = 2
 		got := make(chan any)
 		go func() {
 			defer func() { got <- recover() }()
@@ -444,6 +444,29 @@ func TestAFlushWithNoRoomLeavesTheBackendUsable(t *testing.T) {
 		}
 	})
 	usable("a full recording")
+}
+
+// A FLUSH THAT FINDS NO ROOM ONCE IS COMPUTED AFTER THE DEVICE IS GIVEN
+// BACK WHAT NOTHING HOLDS.
+//
+// A layout that fails once (a full device) is tried again after a
+// collection and the pool of freed buffers emptied, and gives the values a
+// flush with room gives.
+func TestAFlushThatFindsNoRoomOnceIsComputedAfterAReclaim(t *testing.T) {
+	g := New()
+	defer g.Close()
+	defer func() { failAllocs = 0 }()
+	in := rnd(64, 5)
+	want := g.Floats(g.SiLU(g.FromFloats(in, 8, 8)))
+	for range 8 { // results nothing holds, their buffers to give back
+		g.Floats(g.Add(g.FromFloats(rnd(4096, 6), 4096), g.FromFloats(rnd(4096, 7), 4096)))
+	}
+	failAllocs = 1
+	got := g.Floats(g.SiLU(g.FromFloats(in, 8, 8)))
+	if failAllocs != 0 {
+		t.Fatalf("the failing layout was not tried")
+	}
+	diffOK(t, "SiLU after a reclaim", 0, got, want)
 }
 
 // An 8-bit weight stays 8 bits on the device: its codes as Q8_0 and one
