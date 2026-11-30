@@ -23,9 +23,11 @@ var gdnInPlaceWanted = os.Getenv("JANIS_GGML_GDN_INPLACE") == "1"
 // gdnInPlace reports whether this backend's gated delta net writes its
 // state in place when asked: a node of 16 values a head, run once with the
 // flag, changed the state it read. An unpatched ggml, the CPU's among them,
-// leaves it as it was, and the step copies as before.
+// leaves it as it was, and the step copies as before. Called before a step
+// is recorded (BeginStep, BeginBatchStep): its flush would spoil one.
 func (b *Backend) gdnInPlace() bool {
 	b.gdnOnce.Do(func() {
+		defer func() { b.gdnChecked = true }()
 		if !gdnInPlaceWanted || b.cpu {
 			return
 		}
@@ -86,5 +88,5 @@ func (b *Backend) gdnInPlaceFor(state *tensor) bool {
 		}
 	}
 	b.mu.Unlock()
-	return carried && b.gdnInPlace()
+	return carried && b.gdnChecked && b.gdnInPlaceOK
 }
