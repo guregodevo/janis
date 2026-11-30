@@ -3,6 +3,7 @@ package serve
 import (
 	"context"
 	"fmt"
+	"os"
 	"runtime/debug"
 	"sync"
 
@@ -71,6 +72,12 @@ func (s *Server) chatBatched(ctx context.Context, b Batcher, msgs []llm.Message,
 	return pc.reply, pc.err
 }
 
+// prefillAll is JANIS_PREFILL_ALL=1 (runBatch): 20 requests arriving
+// together were started one a round, a decode step between each: the batch
+// changed 20 times, each change a step not replayed (273 ms at 20 rows of
+// the 27B on an RTX 5090) and the first steps decoded few rows.
+var prefillAll = os.Getenv("JANIS_PREFILL_ALL") == "1"
+
 // runBatch is the batch loop, on the engine thread. Each round it runs the
 // engine calls queued meanwhile (a new request's set-up among them, so it
 // can join), starts at most one waiting request, a prefill of its own, then
@@ -105,6 +112,18 @@ func (s *Server) runBatch(b Batcher) {
 				starting = pc
 				s.start(b, pc, &replies, &owners)
 				starting = nil
+				// JANIS_PREFILL_ALL=1: every request waiting that a slot
+				// can take starts before the next step, so the batch
+				// changes once, not once a request.
+				for prefillAll && len(replies) < b.Slots() {
+					pc := s.nextWaiting(false)
+					if pc == nil {
+						break
+					}
+					starting = pc
+					s.start(b, pc, &replies, &owners)
+					starting = nil
+				}
 			} else if len(replies) == 0 {
 				return
 			}
