@@ -48,7 +48,24 @@ func (d *BatchDecoder) StepOn(b engine.Backend, toks []int32, offsets []int, cac
 			} else {
 				floats = d.step.RunRows(toks, offsets)
 			}
-			d.replayed(caches, offsets, on)
+			for j, cs := range caches {
+				if on != nil && !on[j] {
+					d.lens[j] = offsets[j]
+					continue
+				}
+				for _, c := range cs {
+					switch c := c.(type) {
+					case *LinearCache:
+						c.steps++
+					case *qwen.KVCache:
+						if p, _ := c.Lent(); p != nil {
+							c.Grow(offsets[j] + 1)
+						}
+					}
+				}
+				d.lens[j] = offsets[j] + 1
+			}
+			d.Last = "replay"
 			return floats
 		}
 		d.Settle()
@@ -81,48 +98,6 @@ func (d *BatchDecoder) StepOn(b engine.Backend, toks []int32, offsets []int, cac
 	floats := b.Floats(d.m.forwardBatchT(b, b.FromInt32(toks, len(toks)), offsets, caches, held))
 	holdRows(b, caches, offsets, on)
 	return floats
-}
-
-// replayed advances the caches over a replayed step: a held row (on[j]
-// false) stays at its length.
-func (d *BatchDecoder) replayed(caches [][]qwen.LayerCache, offsets []int, on []bool) {
-	for j, cs := range caches {
-		if on != nil && !on[j] {
-			d.lens[j] = offsets[j]
-			continue
-		}
-		for _, c := range cs {
-			switch c := c.(type) {
-			case *LinearCache:
-				c.steps++
-			case *qwen.KVCache:
-				if p, _ := c.Lent(); p != nil {
-					c.Grow(offsets[j] + 1)
-				}
-			}
-		}
-		d.lens[j] = offsets[j] + 1
-	}
-	d.Last = "replay"
-}
-
-// StepCandidates is Step reading each row's candidates, its n most likely
-// tokens and their logits, instead of every logit (qwen.CandidateStepper):
-// when the step replays one recorded with at least k a row
-// (JANIS_GGML_TOPK). ok false, nothing run, otherwise.
-func (d *BatchDecoder) StepCandidates(b engine.Backend, toks []int32, offsets []int, caches [][]qwen.LayerCache, k int) (ids []int32, vals []float32, n int, ok bool) {
-	if d.step == nil || !d.same(caches) || !d.step.FitsRows(offsets) {
-		return nil, nil, 0, false
-	}
-	cs, can := d.step.(engine.CandidateStep)
-	if !can || cs.Candidates() < k {
-		return nil, nil, 0, false
-	}
-	if ids, vals, n, ok = cs.RunRowsCandidates(toks, offsets); !ok {
-		return nil, nil, 0, false
-	}
-	d.replayed(caches, offsets, nil)
-	return ids, vals, n, true
 }
 
 // rowsOnFor is the rows on and off: the backend's (a recorded step's

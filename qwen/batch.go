@@ -155,20 +155,7 @@ func StepBatch(b engine.Backend, st BatchStepper, gens []*Gen) {
 		ids[j], offsets[j], caches[j] = g.tok, g.valid, g.S.Caches
 		prev = append(prev, cacheTensors(g.S.Caches)...)
 	}
-	var all, vals []float32
-	var cands []int32
-	n := 0
-	if cs, ok := st.(CandidateStepper); ok {
-		if k := candidatesFor(live); k > 0 {
-			cands, vals, n, ok = cs.StepCandidates(b, ids, offsets, caches, k)
-			if !ok {
-				cands = nil
-			}
-		}
-	}
-	if cands == nil {
-		all = st.Step(b, ids, offsets, caches)
-	}
+	all := st.Step(b, ids, offsets, caches)
 	if sw, ok := b.(engine.Sweeper); ok {
 		var kept []engine.Tensor
 		for _, g := range live {
@@ -178,48 +165,8 @@ func StepBatch(b engine.Backend, st BatchStepper, gens []*Gen) {
 		unpinGone(sw, prev, kept)
 		sw.Sweep()
 	}
-	if cands != nil {
-		for j, g := range live {
-			g.valid++ // seen: no logits hook (candidatesFor)
-			g.tok = sampleCandidates(cands[j*n:(j+1)*n], vals[j*n:(j+1)*n], g.p, g.rng, g.gen)
-			g.commit()
-		}
-		return
-	}
 	width := len(all) / len(live)
 	takeRows(live, func(j int) []float32 { return all[j*width : (j+1)*width] })
-}
-
-// CandidateStepper is a BatchStepper whose replayed steps can read each
-// row's n most likely tokens and their logits instead of every logit
-// (qwen35.BatchDecoder with JANIS_GGML_TOPK): at least k a row, else ok
-// false and nothing run.
-type CandidateStepper interface {
-	StepCandidates(b engine.Backend, toks []int32, offsets []int, caches [][]LayerCache, k int) (ids []int32, vals []float32, n int, ok bool)
-}
-
-// candidatesFor is how many of each row's most likely tokens draw the
-// token every logit draws: its top-k, plus the repetition penalty's window
-// when it has one (a penalty lowers a logit, so a token past the top-k by
-// more than the tokens penalized cannot reach it). A top-k at a
-// temperature, no grammar, a bounded penalty window, no logits hook, no
-// forced token, not the reply's first token (BeginLate). 0 otherwise: the
-// step reads every logit.
-func candidatesFor(gens []*Gen) int {
-	k := 0
-	for _, g := range gens {
-		p := g.p
-		if g.late || g.S.OnLogits != nil || len(g.gen) < len(g.S.Force) || p.Grammar != nil ||
-			p.Temp <= 0 || p.TopK <= 0 || (p.RepeatPenalty > 1 && p.RepeatLastN <= 0) {
-			return 0
-		}
-		n := p.TopK
-		if p.RepeatPenalty > 1 {
-			n += p.RepeatLastN
-		}
-		k = max(k, n)
-	}
-	return k
 }
 
 // Release takes back the rows sessions lent to the batch they decoded in
