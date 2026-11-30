@@ -186,6 +186,25 @@ func (m *Model) Logits(b engine.Backend, ids []int32) engine.Tensor {
 	return m.forwardCachedT(b, b.FromInt32(ids, len(ids)), len(ids), 0, caches)
 }
 
+// Hidden runs a full stateless forward pass and returns the residual stream
+// after each of layers' blocks, [1, len(ids), hidden] each, in layers' order.
+func (m *Model) Hidden(b engine.Backend, ids []int32, layers []int) []engine.Tensor {
+	at := map[int][]int{}
+	for i, l := range layers {
+		at[l] = append(at[l], i)
+	}
+	out := make([]engine.Tensor, len(layers))
+	caches := m.newCaches()
+	h := b.Reshape(m.Embed.Forward(b, b.FromInt32(ids, len(ids))), 1, len(ids), m.Cfg.Hidden)
+	for i, blk := range m.Blocks {
+		h = blk.ForwardCached(b, h, caches[i], 0)
+		for _, j := range at[i] {
+			out[j] = h
+		}
+	}
+	return out
+}
+
 func (m *Model) newCaches() []qwen.LayerCache {
 	caches := make([]qwen.LayerCache, m.Cfg.Layers)
 	for i := range caches {

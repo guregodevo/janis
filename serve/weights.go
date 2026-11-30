@@ -54,6 +54,7 @@ func (s *Server) weightRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /v1/weights/revert", s.handleRevert)
 	mux.HandleFunc("POST /v1/weights/save", s.handleSaveEdits)
 	mux.HandleFunc("POST /v1/weights/load", s.handleLoadEdits)
+	mux.HandleFunc("POST /v1/hidden", s.handleHidden)
 }
 
 // onEditor runs f on the engine thread with the loaded model as an Editor
@@ -61,24 +62,32 @@ func (s *Server) weightRoutes(mux *http.ServeMux) {
 // made while the batch loop decodes replies: those would continue on caches
 // the old weights computed.
 func (s *Server) onEditor(w http.ResponseWriter, r *http.Request, f func(Editor) (any, error)) {
+	s.onIdleModel(w, r, func(g Generator) (any, int, error) {
+		ed, ok := g.(Editor)
+		if !ok {
+			return nil, http.StatusNotImplemented, fmt.Errorf("model %s takes no weight edits", s.name)
+		}
+		out, err := f(ed)
+		return out, http.StatusUnprocessableEntity, err
+	})
+}
+
+// onIdleModel runs f on the engine thread with the loaded model, while no
+// reply is decoding, and answers what f returns, or its error with its code.
+func (s *Server) onIdleModel(w http.ResponseWriter, r *http.Request, f func(Generator) (any, int, error)) {
 	var out any
 	var err error
-	code := http.StatusUnprocessableEntity
+	var code int
 	cerr := s.onEngineCtx(r.Context(), func() {
 		if err = s.ensure(""); err != nil {
 			code = http.StatusNotFound
 			return
 		}
-		ed, ok := s.current.(Editor)
-		if !ok {
-			code, err = http.StatusNotImplemented, fmt.Errorf("model %s takes no weight edits", s.name)
-			return
-		}
 		if s.batch.decoding > 0 {
-			code, err = http.StatusConflict, fmt.Errorf("%d replies are decoding: send the weight call once they are done", s.batch.decoding)
+			code, err = http.StatusConflict, fmt.Errorf("%d replies are decoding: send the call once they are done", s.batch.decoding)
 			return
 		}
-		out, err = f(ed)
+		out, code, err = f(s.current)
 	})
 	if cerr != nil {
 		writeCancelled(w)
