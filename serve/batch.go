@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"runtime/debug"
+	"strconv"
 	"sync"
 
 	llm "github.com/guregodevo/janis"
@@ -72,11 +73,17 @@ func (s *Server) chatBatched(ctx context.Context, b Batcher, msgs []llm.Message,
 	return pc.reply, pc.err
 }
 
-// prefillAll is JANIS_PREFILL_ALL=1 (runBatch): 20 requests arriving
-// together were started one a round, a decode step between each: the batch
-// changed 20 times, each change a step not replayed (273 ms at 20 rows of
-// the 27B on an RTX 5090) and the first steps decoded few rows.
-var prefillAll = os.Getenv("JANIS_PREFILL_ALL") == "1"
+// prefillAll is JANIS_PREFILL_ALL=N (runBatch), how many waiting requests
+// begin in one round of the loop (1 unset). 20 requests arriving together
+// were begun one a round, a decode step between each: the batch changed 20
+// times, each change a step not replayed (273 ms at 20 rows of the 27B on
+// an RTX 5090) and the first steps decoded few rows. Not every one at once:
+// the 27B's 20th prefill beside 19 replies not yet in the batch's stacks
+// and pools found no room for 4.2 GB on a 32 GB card; 12 at once fit.
+var prefillAll = func() int {
+	n, _ := strconv.Atoi(os.Getenv("JANIS_PREFILL_ALL"))
+	return max(n, 1)
+}()
 
 // runBatch is the batch loop, on the engine thread. Each round it runs the
 // engine calls queued meanwhile (a new request's set-up among them, so it
@@ -112,10 +119,10 @@ func (s *Server) runBatch(b Batcher) {
 				starting = pc
 				s.start(b, pc, &replies, &owners)
 				starting = nil
-				// JANIS_PREFILL_ALL=1: every request waiting that a slot
-				// can take starts before the next step, so the batch
-				// changes once, not once a request.
-				for prefillAll && len(replies) < b.Slots() {
+				// JANIS_PREFILL_ALL=N: up to N requests waiting that a
+				// slot can take start before the next step, so the batch
+				// changes once for them, not once a request.
+				for n := 1; n < prefillAll && len(replies) < b.Slots(); n++ {
 					pc := s.nextWaiting(false)
 					if pc == nil {
 						break

@@ -245,13 +245,14 @@ func (g *gatedBatcher) BeginChat(msgs []llm.Message, opts llm.Options, onDelta f
 	return g.fakeBatcher.BeginChat(msgs, opts, onDelta)
 }
 
-// REQUESTS WAITING TOGETHER ALL BEGIN BEFORE THE NEXT STEP, with
-// JANIS_PREFILL_ALL=1.
+// REQUESTS WAITING TOGETHER BEGIN BEFORE THE NEXT STEP, up to
+// JANIS_PREFILL_ALL=N of them.
 //
 // Four requests that arrive while the loop begins the first: the first step
-// decodes all four, where one a round began only the first.
-func TestRequestsWaitingTogetherAllBeginBeforeTheNextStep(t *testing.T) {
-	for _, all := range []bool{false, true} {
+// decodes all four with N=8, three with N=3, and one a round began only the
+// first.
+func TestRequestsWaitingTogetherBeginBeforeTheNextStep(t *testing.T) {
+	for _, all := range []int{1, 3, 8} {
 		was := prefillAll
 		prefillAll = all
 		eng := &gatedBatcher{fakeBatcher: &fakeBatcher{slots: 4}, want: 4}
@@ -271,12 +272,8 @@ func TestRequestsWaitingTogetherAllBeginBeforeTheNextStep(t *testing.T) {
 		wg.Wait()
 		srv.Close()
 		prefillAll = was
-		want := 1
-		if all {
-			want = 4
-		}
-		if eng.first != want {
-			t.Errorf("JANIS_PREFILL_ALL %v: the first step decoded %d replies, want %d", all, eng.first, want)
+		if want := min(all, 4); eng.first != want {
+			t.Errorf("JANIS_PREFILL_ALL=%d: the first step decoded %d replies, want %d", all, eng.first, want)
 		}
 	}
 }
