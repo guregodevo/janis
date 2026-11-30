@@ -202,20 +202,6 @@ func (p *kvPool) Attend(q engine.Tensor, lens []int, scale float32) engine.Tenso
 		mask = as(b.FromFloats(poolMaskAt(lens, L), B, 1, 1, L))
 	}
 	kShape, vShape := []int{B, p.hk, L, p.d}, []int{B, p.hk, L, p.dv}
-	if b.flash {
-		// ggml's fused kernel over the pool (JANIS_GGML_FLASH=1): the values
-		// are kept as the keys are, tokens outermost, and the [B, L] mask
-		// is one row a conversation, broadcast over the heads. Without it
-		// a step's attention was a k·q, a softmax and a v·scores a layer:
-		// 4.6 ms of a 41 ms step of the 27B at 20 rows (RTX 5090).
-		return b.op(engine.F32, []int{B, H, 1, p.dv}, []*tensor{tq, p.k, p.v, mask}, func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor {
-			kk := cachePrefix(ctx, p.k.grp, kShape) // ne (D, L, Hk, B)
-			vv := cachePrefix(ctx, p.v.grp, vShape) // ne (Dv, L, Hk, B)
-			m := C.ggml_cast(ctx, C.ggml_reshape_4d(ctx, mask.t, C.int64_t(L), 1, 1, C.int64_t(B)), C.GGML_TYPE_F16)
-			r := C.ggml_flash_attn_ext(ctx, f32(ctx, tq), kk, vv, m, C.float(scale), 0, 0) // ne (Dv, H, 1, B)
-			return C.ggml_cont(ctx, C.ggml_permute(ctx, r, 0, 2, 1, 3))                    // ne (Dv, 1, H, B)
-		})
-	}
 	return b.op(engine.F32, []int{B, H, 1, p.dv}, []*tensor{tq, p.k, p.v, mask}, func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor {
 		kk := cachePrefix(ctx, p.k.grp, kShape)     // ne (D, L, Hk, B)
 		vv := cachePrefix(ctx, p.v.grp, vShape)     // ne (Dv, L, Hk, B)

@@ -192,9 +192,6 @@ type recording struct {
 	// and the model's own tensors (StepFloats).
 	rel    map[[4]int]*relInputs
 	floats []stepFloats
-
-	// arena holds the inputs in one buffer (JANIS_GGML_INPUT_ARENA=1).
-	arena *inputArena
 }
 
 // relInputs are a relative-bias attention's inputs: for each cache slot,
@@ -266,18 +263,10 @@ func (b *Backend) replayInput(dt engine.DType, shape ...int) *tensor {
 }
 
 func setInt32(t *tensor, v []int32) {
-	if t.arena != nil {
-		t.arena.write(t.arenaOff, unsafe.Pointer(&v[0]), 4*len(v))
-		return
-	}
 	C.ggml_backend_tensor_set(t.t, unsafe.Pointer(&v[0]), 0, C.size_t(4*len(v)))
 }
 
 func setFloat32(t *tensor, v []float32) {
-	if t.arena != nil {
-		t.arena.write(t.arenaOff, unsafe.Pointer(&v[0]), 4*len(v))
-		return
-	}
 	C.ggml_backend_tensor_set(t.t, unsafe.Pointer(&v[0]), 0, C.size_t(4*len(v)))
 }
 
@@ -758,9 +747,6 @@ func (b *Backend) EndStep(ids, logits engine.Tensor, next []engine.Tensor) (engi
 			live = append(live, t)
 		}
 	}
-	if inputArenaOn {
-		rs.arena = b.packInputs(rs.inputs(as(ids)))
-	}
 	g := C.ggml_new_graph_custom(ctx, C.size_t(nodes), false)
 	for _, e := range extra {
 		C.ggml_build_forward_expand(g, e)
@@ -799,7 +785,6 @@ func (s *step) compute() []float32 { return s.computeInto(make([]float32, s.voca
 
 // computeInto is compute with the logits read into out.
 func (s *step) computeInto(out []float32) []float32 {
-	s.rs.arena.upload()
 	t0 := time.Now()
 	replayT.t0 = t0
 	if st := C.ggml_backend_graph_compute(s.b.be, s.g); st != C.GGML_STATUS_SUCCESS {
@@ -973,7 +958,6 @@ func (rs *recording) free() {
 			in.t.free()
 		}
 	}
-	rs.arena.free()
 }
 
 // CacheView is a cache the recorded step read, viewed at n tokens
