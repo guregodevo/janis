@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/guregodevo/janis/engine"
 	"github.com/guregodevo/janis/hostfit"
 )
 
@@ -205,7 +206,7 @@ func maxInt(a, b int) int {
 // turn). Logs how the steps ran: after the first stack, joins and leaves
 // should not stack the rows again.
 func TestOnFixedRowsRepliesThatJoinAndLeaveAreTheRepliesAlone(t *testing.T) {
-	joinAndLeave(t, 24)
+	joinAndLeave(t, 24, true)
 }
 
 // ON FIXED ROWS, A ROW THAT FILLS ITS POOL IS STACKED AGAIN.
@@ -222,18 +223,47 @@ func TestOnFixedRowsRepliesThatJoinAndLeaveAreTheRepliesAlone(t *testing.T) {
 // a segfault, 2026-11-23.)
 func TestOnFixedRowsARowThatFillsItsPoolIsStackedAgain(t *testing.T) {
 	t.Setenv("JANIS_POOL_SPARE", "256")
-	kinds := joinAndLeave(t, 600)
+	kinds := joinAndLeave(t, 600, true)
 	if kinds["plain"] < 2 {
 		t.Errorf("steps %v: no row stacked again after the first stack", kinds)
 	}
 }
 
-// joinAndLeave decodes the replies of the fixed-row tests and returns how
-// its steps ran; the texts must be the replies alone when maxTokens is
-// short enough for no near tie to flip.
-func joinAndLeave(t *testing.T, maxTokens int) map[string]int {
+// MOVING ROWS, REPLIES THAT JOIN AND LEAVE ARE THE REPLIES DECODED ALONE.
+//
+// JANIS_MOVE_ROWS=1: the rows stay in the batch's stacks while another
+// slot is prefilled and when the batch changes; the next step builds its
+// stacks from the old ones, and a reply that ends takes only its own row
+// back. The fixed-row scenario, on stacks made again at every change:
+// greedy, each text equals the one Chat gives alone.
+func TestMovingRowsRepliesThatJoinAndLeaveAreTheRepliesAlone(t *testing.T) {
+	moveRowsOn(t)
+	joinAndLeave(t, 24, false)
+}
+
+// MOVING ROWS, A ROW THAT FILLS ITS POOL IS POOLED AGAIN.
+//
+// JANIS_MOVE_ROWS=1, replies 600 tokens long in pools with 256 tokens of
+// room past the longest row: the rows fill their pool and are pooled again
+// from the old pool while they stay lent to it. Every reply has its text.
+func TestMovingRowsARowThatFillsItsPoolIsPooledAgain(t *testing.T) {
+	moveRowsOn(t)
+	t.Setenv("JANIS_POOL_SPARE", "256")
+	joinAndLeave(t, 600, false)
+}
+
+func moveRowsOn(t *testing.T) {
+	was := engine.MoveRows
+	engine.MoveRows = true
+	t.Cleanup(func() { engine.MoveRows = was })
+}
+
+// joinAndLeave decodes the replies of the fixed-row and moving-row tests
+// (fixed: on fixed rows) and returns how its steps ran; the texts must be
+// the replies alone when maxTokens is short enough for no near tie to flip.
+func joinAndLeave(t *testing.T, maxTokens int, fixed bool) map[string]int {
 	old := fixedRows
-	fixedRows = true
+	fixedRows = fixed
 	t.Cleanup(func() { fixedRows = old })
 	e := batchEngine(t, 3)
 	opts := Options{Temp: 0, MaxTokens: maxTokens}
@@ -277,16 +307,25 @@ func joinAndLeave(t *testing.T, maxTokens int) map[string]int {
 	}
 	rb := begin(b) // joins while a decodes
 	live := []Reply{ra, rb}
+	out := map[Reply]string{}
 	for !ra.Done() {
 		step(live)
+		if !fixed && rb.Done() && slices.Contains(live, rb) {
+			// Off fixed rows a reply is finished once it is done, as the
+			// server does: the next step leaves its row out of the stacks.
+			out[rb] = e.FinishChat(rb)
+			live = slices.DeleteFunc(live, func(r Reply) bool { return r == rb })
+		}
 	}
 	togetherA := e.FinishChat(ra) // a's row is held from here
 	ra2 := begin(followUp(togetherA))
 	if ra2.(*chatGen).slot != ra.(*chatGen).slot {
 		t.Errorf("the follow-up is on slot %d, the first turn was on %d", ra2.(*chatGen).slot, ra.(*chatGen).slot)
 	}
-	live = []Reply{rb, ra2}
-	out := map[Reply]string{}
+	live = []Reply{ra2}
+	if _, done := out[rb]; !done {
+		live = []Reply{rb, ra2}
+	}
 	for len(live) > 0 {
 		step(live)
 		for j := len(live) - 1; j >= 0; j-- {
