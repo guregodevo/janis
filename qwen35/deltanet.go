@@ -319,6 +319,16 @@ func (d *GatedDeltaNet) scan(b engine.Backend, qkv, aProj, bProj engine.Tensor, 
 		state = b.Add(b.Mul(oldState, held.off), b.Mul(state, held.on))
 	}
 	if B > 1 {
+		if ow, ok := b.(engine.OverWriter); ok && lent != nil && engine.MoveRows {
+			// The stacks are replaced in place (engine.MoveRows): the new
+			// states are not held beside the ones they replace.
+			if ow.WriteOver(lent.conv, newTails) {
+				newTails = lent.conv
+			}
+			if ow.WriteOver(lent.state, state) {
+				state = lent.state
+			}
+		}
 		// Each conversation's row stays in the stack until something else
 		// needs it.
 		for j, c := range caches {

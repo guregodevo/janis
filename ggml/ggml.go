@@ -1380,7 +1380,7 @@ func (b *Backend) own(x *tensor) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if x.grp == nil && x.t != nil && x.t.data == nil {
-		if moveRows && b.rec0 == nil && b.ownPending(x) {
+		if engine.MoveRows && b.rec0 == nil && b.ownPending(x) {
 			return
 		}
 		b.flushLocked() // pending: computed now, into a batch
@@ -2050,12 +2050,6 @@ var (
 	// memLog (JANIS_GGML_MEMLOG=1) prints every device allocation the
 	// backend makes, with its size and what it is for.
 	memLog = os.Getenv("JANIS_GGML_MEMLOG") == "1"
-	// moveRows (JANIS_MOVE_ROWS=1, janis#95): rows move between a batch's
-	// stacks and their own buffers without being held twice. A pinned result
-	// not computed yet is copied straight into its own buffer at the next
-	// flush (ownPending), and a recorded batched step carries a stack that
-	// owns its buffer as it is (BeginBatchStep).
-	moveRows = os.Getenv("JANIS_MOVE_ROWS") == "1"
 )
 
 func logAlloc(what string, bytes C.size_t, shape []int) {

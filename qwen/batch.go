@@ -176,6 +176,10 @@ func StepBatch(b engine.Backend, st BatchStepper, gens []*Gen) {
 // the members share one stacked tensor, and pins are flags, so a member
 // that took its row back alone would unpin the stack under the others.
 func Release(b engine.Backend, sessions []*Session) {
+	if sw, ok := b.(engine.Sweeper); ok && engine.MoveRows {
+		releaseByLayers(sw, sessions)
+		return
+	}
 	var prev []engine.Tensor
 	for _, s := range sessions {
 		prev = append(prev, cacheTensors(s.Caches)...)

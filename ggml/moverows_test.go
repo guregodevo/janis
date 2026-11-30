@@ -14,9 +14,9 @@ import (
 // held results.
 func takeRowsBack(t *testing.T, direct bool, rows, cols int) (g *Backend, stack engine.Tensor, got []engine.Tensor, bytes, held int) {
 	t.Helper()
-	was := moveRows
-	moveRows = direct
-	t.Cleanup(func() { moveRows = was })
+	was := engine.MoveRows
+	engine.MoveRows = direct
+	t.Cleanup(func() { engine.MoveRows = was })
 	g = New()
 	stack = g.Mul(g.FromFloats(rnd(rows*cols, 951), rows, 1, cols), g.FromFloats(rnd(rows*cols, 952), rows, 1, cols))
 	g.Eval(stack)
@@ -90,9 +90,9 @@ func TestARowTakenBackDirectlyOutlivesItsStack(t *testing.T) {
 // each run.
 func recordCarriedStack(t *testing.T, move bool) (same bool, after [][]float32) {
 	t.Helper()
-	wasMove, wasCPU, wasTest := moveRows, replayOnCPU, replayTest
-	moveRows, replayOnCPU, replayTest = move, true, true
-	t.Cleanup(func() { moveRows, replayOnCPU, replayTest = wasMove, wasCPU, wasTest })
+	wasMove, wasCPU, wasTest := engine.MoveRows, replayOnCPU, replayTest
+	engine.MoveRows, replayOnCPU, replayTest = move, true, true
+	t.Cleanup(func() { engine.MoveRows, replayOnCPU, replayTest = wasMove, wasCPU, wasTest })
 	const B, N = 2, 16
 	g := New()
 	t.Cleanup(g.Close)
