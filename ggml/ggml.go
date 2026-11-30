@@ -1380,10 +1380,62 @@ func (b *Backend) own(x *tensor) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if x.grp == nil && x.t != nil && x.t.data == nil {
+		if engine.MoveRows && b.rec0 == nil && b.ownPending(x) {
+			return
+		}
 		b.flushLocked() // pending: computed now, into a batch
 	}
 	b.ownLocked(x)
 }
+
+// ownPending gives a result not computed yet its own buffer now and records
+// the copy into it, to run first in the next flush (JANIS_MOVE_ROWS=1).
+// The result leaves the batch's results: its node is a temporary of the
+// flush, read once by the copy, so the batch does not hold it. Rows taken
+// back from a batch's stacks (qwen.Release) were otherwise held three
+// times at once: in the stacks, in one batch of every row, and in the
+// buffers own copied them to (14 rows of the 27B: 3.1 GB each, a 32 GB
+// RTX 5090 out of memory at 16 streams, janis#95). False, with nothing
+// changed, when the result is not pending here or there is no room.
+// Called with b.mu held.
+func (b *Backend) ownPending(x *tensor) bool {
+	i := len(b.pending) - 1
+	for i >= 0 && b.pending[i].node != x.t {
+		i--
+	}
+	if i < 0 {
+		return false
+	}
+	ctx := C.janis_ctx(ctxMem)
+	n := ne(x.shape)
+	t := C.janis_new(ctx, x.t._type, n[0], n[1], n[2], n[3])
+	size := C.ggml_backend_buft_get_alloc_size(b.buft, t)
+	memMu.Lock()
+	buf := b.takeOwned(b.buft, size)
+	memMu.Unlock()
+	logAlloc("survivor, copied at the flush", size, x.shape)
+	if buf == nil {
+		C.ggml_free(ctx)
+		return false
+	}
+	if C.ggml_backend_tensor_alloc(buf, t, C.ggml_backend_buffer_get_base(buf)) != C.GGML_STATUS_SUCCESS {
+		memMu.Lock()
+		giveOwned(buf)
+		memMu.Unlock()
+		C.ggml_free(ctx)
+		return false
+	}
+	b.extra = append(b.extra, C.ggml_cpy(b.rec, x.t, t))
+	b.extraDeps = append(b.extraDeps, &tensor{deps: x.deps, via: x.via}) // what the node reads, until the flush
+	b.pending[i].wp, b.pending[i].strong = weak.Pointer[tensor]{}, nil
+	x.t, x.ctx, x.buf, x.pooled, x.deps, x.via = t, ctx, buf, true, nil, nil
+	return true
+}
+
+// FlushOwned computes the copies ownPending recorded: a caller that pinned
+// rows taken back from a batch calls it once after the last, so every copy
+// runs in one flush and nothing reads a row before it is written.
+func (b *Backend) FlushOwned() { b.flush() }
 
 // ownLocked is own for a computed result. Called with b.mu held.
 func (b *Backend) ownLocked(x *tensor) {

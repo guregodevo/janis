@@ -166,7 +166,12 @@ tokens out, 2026-11-29 ([docs/performance.md](docs/performance.md)):
 | Model | Streams | Box tok/s | $/M out | Cheapest OpenRouter host |
 |---|---|---|---|---|
 | Qwen3.8-27B 4-bit | 12 | 312.8 | 0.435 at $0.49/h | StreamLake, $1.05 |
+| Qwen3.8-27B 4-bit, `JANIS_MOVE_ROWS=1` | 20 | 346.4 | 0.505 at $0.63/h | StreamLake, $1.05 |
 | Inkling 2 Mini 4-bit | 40 | 462.5 | 0.378 at $0.63/h | Darkbloom, $0.105 |
+
+The 27B's prompts were 1,135 tokens. On the box of the `JANIS_MOVE_ROWS=1`
+row, 12 streams without it gave 309.9 tok/s ($0.565/M); without it 16
+streams run out of memory (#95).
 
 $/M is $/h ÷ (3,600 · box tok/s) · 10⁶. Setup and idle time are not in it.
 The first request after a start takes ~26 s: the weights are repacked on
@@ -175,6 +180,8 @@ first use.
 ```bash
 # Qwen3.8-27B: the defaults
 JANIS_PARALLEL=12 JANIS_GGML_DEVICE=gpu janis serve --model Qwen3.8-27B-4bit
+# Qwen3.8-27B: 20 streams, opt-in
+JANIS_PARALLEL=20 JANIS_GGML_DEVICE=gpu JANIS_MOVE_ROWS=1 janis serve --model Qwen3.8-27B-4bit
 # Inkling 2 Mini: the row above, its settings opt-in
 JANIS_PARALLEL=40 JANIS_GGML_DEVICE=gpu JANIS_INKLING_ROWS=1 JANIS_FIXED_ROWS=1 \
   JANIS_INKLING_HOST_MARKS=1 JANIS_GGML_FLATCONV=1 JANIS_PARALLEL_SAMPLE=1 \

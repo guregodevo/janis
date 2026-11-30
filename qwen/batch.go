@@ -176,6 +176,10 @@ func StepBatch(b engine.Backend, st BatchStepper, gens []*Gen) {
 // the members share one stacked tensor, and pins are flags, so a member
 // that took its row back alone would unpin the stack under the others.
 func Release(b engine.Backend, sessions []*Session) {
+	if sw, ok := b.(engine.Sweeper); ok && engine.MoveRows {
+		releaseByLayers(sw, sessions)
+		return
+	}
 	var prev []engine.Tensor
 	for _, s := range sessions {
 		prev = append(prev, cacheTensors(s.Caches)...)
@@ -197,7 +201,15 @@ func Release(b engine.Backend, sessions []*Session) {
 		}
 		unpinGone(sw, prev, kept)
 	}
+	if f, ok := b.(ownFlusher); ok {
+		f.FlushOwned()
+	}
 }
+
+// ownFlusher is a backend whose Pin can leave the copy of a row taken back
+// to the next flush (ggml with JANIS_MOVE_ROWS=1): Release flushes once
+// after the last row, so all the copies run in one graph.
+type ownFlusher interface{ FlushOwned() }
 
 // RowStepper is a BatchStepper that runs with rows held
 // (qwen35.BatchDecoder.StepOn): on[j] false keeps conversation j's caches

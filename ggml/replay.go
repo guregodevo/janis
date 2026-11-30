@@ -436,6 +436,15 @@ func (b *Backend) BeginBatchStep(offsets []int, carry []engine.Tensor) []engine.
 	moved := make([]engine.Tensor, len(carry))
 	for i, c := range carry {
 		x := as(c)
+		if engine.MoveRows && ownsBuffer(x) {
+			// The stack is the step's carry as it is (JANIS_MOVE_ROWS=1):
+			// each run writes the new state over it, and the caches lent to
+			// it read that. A copy held every row twice while the step was
+			// recorded (janis#95).
+			rs.carry = append(rs.carry, x)
+			moved[i] = c
+			continue
+		}
 		t := b.replayInput(x.dt, x.shape...)
 		C.ggml_backend_tensor_copy(x.t, t.t)
 		rs.carry = append(rs.carry, t)
@@ -446,6 +455,27 @@ func (b *Backend) BeginBatchStep(offsets []int, carry []engine.Tensor) []engine.
 	b.rec0 = rs
 	b.mu.Unlock()
 	return moved
+}
+
+// WriteOver writes src over dst in the graph that computes src
+// (engine.OverWriter): a plain batched step's new states over the stacks it
+// read. Not while a step is recorded, whose carry EndStep writes.
+func (b *Backend) WriteOver(dst, src engine.Tensor) bool {
+	d, s := as(dst), as(src)
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.rec0 != nil || b.rec == nil || !ownsBuffer(d) || s.t == nil || s.t.data != nil || s.grp != nil || s.dt != d.dt || numel(s.shape) != numel(d.shape) {
+		return false
+	}
+	b.extra = append(b.extra, C.ggml_cpy(b.rec, s.t, d.t))
+	b.extraDeps = append(b.extraDeps, s, d)
+	return true
+}
+
+// ownsBuffer reports whether x is computed into a buffer of its own, the
+// whole of it: not a view, not a result a batch holds.
+func ownsBuffer(x *tensor) bool {
+	return x.buf != nil && x.grp == nil && x.t != nil && x.t.data != nil && x.t.view_src == nil && bool(C.ggml_is_contiguous(x.t))
 }
 
 // AppendRow names the row the next cache appends are for
