@@ -200,6 +200,36 @@ janis main (8e50346, 3cc5f80 for the second box), `JANIS_PARALLEL=N`, the model'
 OpenRouter's cheapest host, StreamLake, lists $1.05/M out. Short prompts beat it from 4 streams; 16k prompts do not.
 
 
+## More streams on a 32 GB card (Qwen3.8-27B 4-bit, RTX 5090, 2026-11-30)
+
+`JANIS_MOVE_ROWS=1` (#95), opt-in. Box 63311860 ($0.63/h billed). 1,135-token prompts (13,619 tokens for 12), 1,024 tokens out, the model's own sampling, one short request after the start.
+
+| Flag | N | Box tok/s | Tokens out | Peak GB | $/M out |
+|---|---|---|---|---|---|
+| off | 12 | 309.9 | 12,262 of 12,288 | 28.2 | 0.565 |
+| on | 12 | 302.5 | 12,260 of 12,288 | 28.1 | 0.579 |
+| on | 16 | 333.1 | 16,358 of 16,384 | 29.7 | 0.525 |
+| on | 20 | 346.4 | 20,439 of 20,480 | 31.5 | 0.505 |
+
+Off, 16 streams run out of memory (finding 37). Every reply above ends at its token limit.
+
+| Event | Off | `JANIS_MOVE_ROWS=1` |
+|---|---|---|
+| Another slot is prefilled, or the batch changes | the recorded step ends; every row is taken back to buffers of its own | the recorded step ends; the rows stay in the stacks and pools |
+| A reply ends | every row is taken back | its row alone is taken back |
+| The next step | stacks every row again, inside the step | stacks and pools the rows from the old stacks and pools, 256 MiB of rows a flush, before the step; frees the old ones |
+| The first step of a new batch | plain, new states beside the old | plain, new states written over the stacks |
+| The step after | recorded on a copy of the stacks | recorded on the stacks themselves |
+
+Engine time by phase, the same runs (`JANIS_BATCH_STATS=1`, the windows after the first):
+
+| Flag | N | Settle | Plain step | Recorded step | Replayed step |
+|---|---|---|---|---|---|
+| off | 12 | 23 ms | 90 ms | 60 ms | 31 ms |
+| on | 12 | 0 ms | 227 ms | 54 ms | 31 ms |
+| on | 16 | 0 ms | 250 ms | 65 ms | 35 ms |
+| on | 20 | 0 ms | 275 ms | 75 ms | 40 ms |
+
 ## Findings
 
 | # | Finding | Evidence | Where |
@@ -240,9 +270,11 @@ OpenRouter's cheapest host, StreamLake, lists $1.05/M out. Short prompts beat it
 | 34 | `mul_mat_vec_f` gives each output element a warp, whatever the dot's length | DepthMix and WeightedSum (dots of ~8) were 886 ms of 3,718 ms of prefill kernels | `JANIS_GGML_SHORTDOTS=1` (#91): products and adds; prefill −21%, 40 streams +10% |
 | 35 | A streamed Inkling reply was decoded whole at every token | `chat.InklingReply` read the reply so far at each token (from the code) | #92: the tail since the last header only (`inklingTail`), 446.7 → 462.5 tok/s at 40 |
 | 36 | Every expert on every row, to keep ggml-cuda's CUDA graphs past 8 rows, is slower | the step became one graph, 418.9 → 305.1 tok/s at 32 | dropped; AGENTS.md "ggml-cuda (b8640) facts" |
-| 37 | The 27B runs out of memory at 16 streams of ~1,400-token prompts on a 32 GB card, on activation leaves, not the pool | `no room on the device for a leaf of [256 5120]`, 2–5 MiB `cudaMalloc` failures, sampled peak 29.4 GB; bf16 and `JANIS_KV=q8_0` alike | open (#95) |
+| 37 | The 27B runs out of memory at 16 streams of 1,135-token prompts on a 32 GB card, on activation leaves, not the pool | `no room on the device for a leaf of [256 5120]`, 2–5 MiB `cudaMalloc` failures, sampled peak 29.4 GB; bf16 and `JANIS_KV=q8_0` alike | `JANIS_MOVE_ROWS=1` (#95): 16 and 20 streams fit (findings 40, 41) |
 | 38 | The first forward after a start takes ~26 s and ~30 GB | the MLX 4-bit weights are repacked to Q4_1 on first use: 938 flushes, 0.09 s of them on the GPU; a sweep without a warm-up read 25 tok/s at N=1 | open: repack at load |
 | 39 | On the 27B, `JANIS_KV=q8_0` makes the keys alone Q8_0 and copies them to f32 each step | `CPY<VIEW q8_0>f32 256x1143x4` in the step; 12 streams 312.8 → 276.6 tok/s; 16k prompts: 4 streams fit instead of 2 | finding 7 on another model |
+| 40 | Taking a batch's rows back held each row three times | 14 rows of the 27B: one flush of 1,792 results, all held (3,094.7 MiB), beside the stacks and the buffers each row was then copied to | `JANIS_MOVE_ROWS=1`: a row is copied straight into its own buffer at the flush; the batch holds none |
+| 41 | Stacking the rows again held each twice, beside the step's new states | the plain step at 15 rows needed 2,395 MiB of graph, 1,561 MiB of pools and 48 × 45 MiB of new states while the rows' own copies were held | `JANIS_MOVE_ROWS=1`: rows stay stacked across a change; the new states are written over the stacks |
 
 ## Against OpenRouter (ceilings, 16k context)
 
@@ -280,7 +312,7 @@ Measured on 1× RTX 5090, ~1,400-token prompts (2026-11-29):
 | 3 | The share at many streams | ≥ 57% for the 2-GPU setup; the server at 40 streams: 30% (462.5 against 1,539 tok/s); f32 dots of 8 done (finding 34); CUDA graphs past 8 rows (finding 22) |
 | 4 | Inkling's values Q8_0 (RelAttend on untransposed values) | the cache a token −47% |
 | 5 | Experts split across GPUs | bandwidth and memory add up |
-| 6 | Qwen3.8-27B: more streams on a 32 GB card (finding 37, #95) | measured: 12 streams 36% of the ceiling, $0.435/M at $0.49/h; 16 streams must fit and beat 312.8 tok/s |
+| 6 | Qwen3.8-27B: more streams on a 32 GB card (finding 37, #95) | done opt-in (`JANIS_MOVE_ROWS=1`): 20 streams 346.4 tok/s against 309.9 at 12 off, the same box; on by default once a second host agrees; 24 streams |
 | 7 | Repack the weights at load (finding 38) | no ~26 s first request, no ~30 GB peak |
 
 ## Operating notes

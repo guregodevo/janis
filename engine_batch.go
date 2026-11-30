@@ -142,6 +142,27 @@ func (e *Engine) settleSlots() {
 	e.slotStep = nil
 }
 
+// moveRowsOn: rows stay in the batch's stacks across a change of the batch
+// (engine.MoveRows, Qwen3.5 without fixed rows): the next step builds its
+// stacks from the old ones, and only a reply that ends takes its row back.
+func (e *Engine) moveRowsOn() bool {
+	return engine.MoveRows && e.ink2 == nil && !e.fixedRowsOn()
+}
+
+// settleStep ends the batch's recorded step and takes back slot's rows
+// alone (moveRowsOn): the other rows stay in the stacks. slot -1 takes
+// none back.
+func (e *Engine) settleStep(slot int) {
+	e.slotDecoder.Settle()
+	if slot >= 0 {
+		qwen.Reclaim(e.bk, e.slots, slot)
+		if f, ok := e.bk.(interface{ FlushOwned() }); ok {
+			f.FlushOwned() // the row's copies run before the stacks change
+		}
+	}
+	e.slotStep = nil
+}
+
 // restackSlots takes every row back from the batch and frees the old
 // stacks, for the next step to stack the rows again (fixed rows: a reply
 // that could not join, or a pool with no room left). The next step's pool
@@ -217,6 +238,9 @@ func (e *Engine) beginSlot(slot int, ids []int32, maxTok int, p qwen.SampleParam
 	if e.fixedRowsOn() {
 		qwen.Reclaim(e.bk, e.slots, slot) // the prefill uses the slot alone
 		e.slotStats.add("reclaim", time.Since(t))
+	} else if e.moveRowsOn() {
+		e.settleStep(slot) // the prefill uses the slot alone; the others stay stacked
+		e.slotStats.add("settle", time.Since(t))
 	} else {
 		e.settleSlots() // the prefill uses the slot alone
 		e.slotStats.add("settle", time.Since(t))
@@ -305,7 +329,11 @@ func (e *Engine) StepChats(rs []Reply) {
 		// Another set of rows than last step: a row that left still holds
 		// its part of the old stack.
 		t := time.Now()
-		e.settleSlots()
+		if e.moveRowsOn() {
+			e.settleStep(-1) // the next step builds its stacks from the old ones
+		} else {
+			e.settleSlots()
+		}
 		e.slotStats.add("settle", time.Since(t))
 		if e.slotStats != nil {
 			e.slotStats.changes++
@@ -355,7 +383,11 @@ func (e *Engine) FinishChat(r Reply) string {
 func (e *Engine) finishSlot(c *chatGen) []int32 {
 	mlxComputeMu.Lock()
 	defer mlxComputeMu.Unlock()
-	if !e.fixedRowsOn() {
+	if e.moveRowsOn() {
+		t := time.Now()
+		e.settleStep(c.slot) // the batch loses this row; the others stay stacked
+		e.slotStats.add("settle", time.Since(t))
+	} else if !e.fixedRowsOn() {
 		t := time.Now()
 		e.settleSlots() // the batch loses a row
 		e.slotStats.add("settle", time.Since(t))

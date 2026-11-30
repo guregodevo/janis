@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/guregodevo/janis/engine"
 	"github.com/guregodevo/janis/ggml"
 	"github.com/guregodevo/janis/hostfit"
 	"github.com/guregodevo/janis/qwen"
@@ -78,11 +79,23 @@ func TestABatchedStepIsEachConversationsOwnStepOnGGML(t *testing.T) {
 	}
 	own, ownOff := sessions()
 	batch, batchOff := sessions()
+	// The caches are pinned, as the engine pins its slots': moving rows
+	// (engine.MoveRows) sweeps what is not.
+	pin := func(caches [][]qwen.LayerCache) {
+		for _, cs := range caches {
+			for _, c := range cs {
+				b.Pin(c.Tensors()...)
+			}
+		}
+	}
+	pin(own)
+	pin(batch)
 	for n, ids := range steps {
 		got := b.Floats(m.ForwardBatch(b, ids, batchOff, batch))
 		V := len(got) / len(ids)
 		for j := range prompts {
 			want := b.Floats(m.forwardCachedT(b, b.FromInt32(ids[j:j+1], 1), 1, ownOff[j], own[j]))
+			pin(own[j : j+1])
 			row := got[j*V : (j+1)*V]
 			maxDiff, wantTop, gotTop := 0.0, 0, 0
 			for i := range want {
@@ -157,6 +170,51 @@ func TestARecordedBatchedStepIsEachConversationsOwnStepOnGGML(t *testing.T) {
 	t.Setenv("JANIS_GGML_REPLAY", "1")
 	t.Setenv("JANIS_GGML_PADDECODE", "1")
 	b, m := ggmlModel(t)
+	recordedBatchedSteps(t, b, m, nil)
+}
+
+// CONVERSATIONS JOINED AHEAD DECODE ON ONE STACK, on ggml.
+//
+// With JANIS_MOVE_ROWS=1 the conversations' states are stacked and their
+// keys and values pooled before the first batched step (joinAhead). The
+// first step runs plain and writes the new states over the stacks, the
+// second is recorded carrying them as they are: every step decodes on the
+// same stack, and each step is still each conversation's own.
+func TestConversationsJoinedAheadDecodeOnOneStackOnGGML(t *testing.T) {
+	t.Setenv("JANIS_GGML_REPLAY", "cpu")
+	t.Setenv("JANIS_GGML_PADDECODE", "1")
+	was := engine.MoveRows
+	engine.MoveRows = true
+	t.Cleanup(func() { engine.MoveRows = was })
+	b, m := ggmlModel(t)
+	var stacks []engine.Tensor
+	first := recordedBatchedSteps(t, b, m, func(batch [][]qwen.LayerCache) {
+		for _, c := range batch[0] {
+			if lc, ok := c.(*LinearCache); ok && lc.lent != nil {
+				stacks = append(stacks, lc.lent.state)
+				return
+			}
+		}
+		stacks = append(stacks, nil)
+	})
+	if first != 1 {
+		t.Errorf("the first recorded step is step %d; want 1, after one plain step", first)
+	}
+	for n, s := range stacks {
+		if s == nil || s != stacks[0] {
+			t.Errorf("after step %d the first recurrent layer's stack is %p; want the one of step 0, %p", n, s, stacks[0])
+		}
+	}
+}
+
+// recordedBatchedSteps decodes three conversations of different lengths
+// six tokens, batched and one at a time, and checks the batched logits
+// against each conversation's own: a batch of rows may take another matmul
+// kernel than one row, so to a tolerance, and the same token. It returns
+// the first step that ran recorded (-1 for none, an error). after, when
+// set, sees the batch's caches after each step.
+func recordedBatchedSteps(t *testing.T, b *ggml.Backend, m *Model, after func([][]qwen.LayerCache)) int {
+	t.Helper()
 	prompts := [][]int32{{785, 6722, 315, 9625, 374}, {9707, 11, 1879}, {40, 1079, 264, 2632, 315, 279, 1879, 13}}
 	toks := [][]int32{{264, 30, 279}, {1879, 11, 315}, {13, 264, 30}, {315, 1879, 11}, {30, 13, 264}, {11, 315, 1879}}
 	sessions := func() ([][]qwen.LayerCache, []int) {
@@ -172,8 +230,15 @@ func TestARecordedBatchedStepIsEachConversationsOwnStepOnGGML(t *testing.T) {
 	own, ownOff := sessions()
 	batch, batchOff := sessions()
 	d := m.NewBatchDecoder()
+	first := -1
 	for n, ids := range toks {
 		got := d.Step(b, ids, batchOff, batch)
+		if first < 0 && d.step != nil {
+			first = n
+		}
+		if after != nil {
+			after(batch)
+		}
 		V := len(got) / len(ids)
 		for j := range prompts {
 			want := b.Floats(m.forwardCachedT(b, b.FromInt32(ids[j:j+1], 1), 1, ownOff[j], own[j]))
@@ -209,6 +274,7 @@ func TestARecordedBatchedStepIsEachConversationsOwnStepOnGGML(t *testing.T) {
 			}
 		}
 	}
+	return first
 }
 
 // Not a check: tokens per second of BatchDecoder steps with replay on.

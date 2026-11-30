@@ -19,6 +19,7 @@ type BatchDecoder struct {
 	all     [][]qwen.LayerCache
 	off     bool
 	failed  int
+	plain   []qwen.LayerCache // each conversation's first cache, in the last plain step's order
 	// Last is how the last Step ran: "replay" (the recorded step run
 	// again), "record" (recorded, then run) or "plain" (computed as usual).
 	Last string
@@ -69,11 +70,27 @@ func (d *BatchDecoder) StepOn(b engine.Backend, toks []int32, offsets []int, cac
 		}
 		d.Settle()
 	}
-	if floats := d.record(b, toks, offsets, caches, on); floats != nil {
-		d.Last = "record"
-		return floats
+	recordNow := true
+	if engine.MoveRows && on == nil {
+		d.joinAhead(b, caches, offsets)
+		// The first step of these rows runs plain on the stacks, in place,
+		// and the next one is recorded, as without the flag: rows that
+		// change after one step do not pay for a recording.
+		recordNow = d.ranPlain(caches)
+	}
+	if recordNow {
+		if floats := d.record(b, toks, offsets, caches, on); floats != nil {
+			d.Last = "record"
+			return floats
+		}
 	}
 	d.Last = "plain"
+	if engine.MoveRows {
+		d.plain = d.plain[:0]
+		for _, cs := range caches {
+			d.plain = append(d.plain, cs[0])
+		}
+	}
 	var held *rowsOn
 	if on != nil {
 		held = rowsOnFor(b, on)
@@ -152,6 +169,20 @@ func (d *BatchDecoder) Drop() {
 		d.step.Close()
 	}
 	d.step, d.members, d.all, d.lens = nil, nil, nil, nil
+}
+
+// ranPlain reports whether the last plain step was of these conversations
+// in this order.
+func (d *BatchDecoder) ranPlain(caches [][]qwen.LayerCache) bool {
+	if len(caches) != len(d.plain) {
+		return false
+	}
+	for j, cs := range caches {
+		if cs[0] != d.plain[j] {
+			return false
+		}
+	}
+	return true
 }
 
 func (d *BatchDecoder) same(caches [][]qwen.LayerCache) bool {
