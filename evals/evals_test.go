@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 )
 
@@ -186,6 +187,94 @@ func TestRunStopsOnAFailedRequest(t *testing.T) {
 	_, err := Run(context.Background(), Config{URL: srv.URL, Parallel: 2}, []Problem{{"q0", "0"}, {"q1", "1"}, {"q2", "2"}}, "set")
 	if err == nil || !strings.Contains(err.Error(), "model gone") {
 		t.Fatalf("err %v", err)
+	}
+}
+
+// failingOnce answers like fakeServer, except that q3 fails until it is
+// allowed; asked counts the chat requests.
+func failingOnce(t *testing.T) (srv *httptest.Server, allow func(), asked *atomic.Int32) {
+	var ok atomic.Bool
+	asked = &atomic.Int32{}
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			http.NotFound(w, r)
+			return
+		}
+		asked.Add(1)
+		var req struct{ Messages []struct{ Content string } }
+		json.NewDecoder(r.Body).Decode(&req)
+		q := req.Messages[0].Content
+		if q == "q3" && !ok.Load() {
+			http.Error(w, "no room on the device", http.StatusInternalServerError)
+			return
+		}
+		json.NewEncoder(w).Encode(map[string]any{
+			"choices": []map[string]any{{"message": map[string]any{"content": `\boxed{` + q[1:] + `}`}, "finish_reason": "stop"}},
+			"usage":   map[string]any{"completion_tokens": 10},
+		})
+	}))
+	t.Cleanup(srv.Close)
+	return srv, func() { ok.Store(true) }, asked
+}
+
+func TestRunStartsAgainFromThePartialFile(t *testing.T) {
+	srv, allow, asked := failingOnce(t)
+	var ps []Problem
+	for i := 0; i < 6; i++ {
+		ps = append(ps, Problem{Question: fmt.Sprintf("q%d", i), Answer: fmt.Sprint(i)})
+	}
+	c := Config{URL: srv.URL, Seed: 5000, MaxTokens: 64, Parallel: 1, Partial: filepath.Join(t.TempDir(), "score.json.partial")}
+	if _, err := Run(context.Background(), c, ps, "set"); err == nil || !strings.Contains(err.Error(), "problem 3") {
+		t.Fatalf("err %v", err)
+	}
+	if asked.Load() != 4 {
+		t.Fatalf("the first run asked %d, want 4 (q0 to q3)", asked.Load())
+	}
+	allow()
+	asked.Store(0)
+	s, err := Run(context.Background(), c, ps, "set")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if asked.Load() != 3 {
+		t.Fatalf("the second run asked %d, want 3 (q3 to q5)", asked.Load())
+	}
+	if s.N != 6 || s.Correct != 6 {
+		t.Fatalf("score %+v", s)
+	}
+	for i, r := range s.Results {
+		if r.Problem != i || r.Seed != 5000+i || !r.Correct {
+			t.Fatalf("result %d: %+v", i, r)
+		}
+	}
+}
+
+func TestRunDoesNotReadAnotherRunsPartialFile(t *testing.T) {
+	srv, allow, asked := failingOnce(t)
+	allow()
+	ps := []Problem{{"q0", "0"}, {"q1", "1"}}
+	c := Config{URL: srv.URL, Seed: 5000, MaxTokens: 64, Partial: filepath.Join(t.TempDir(), "score.json.partial")}
+	if _, err := Run(context.Background(), c, ps, "set"); err != nil {
+		t.Fatal(err)
+	}
+	for _, other := range []Config{
+		{URL: c.URL, Seed: 6000, MaxTokens: 64, Partial: c.Partial},
+		{URL: c.URL, Seed: 6000, MaxTokens: 128, Partial: c.Partial},
+	} {
+		asked.Store(0)
+		if _, err := Run(context.Background(), other, ps, "set"); err != nil {
+			t.Fatal(err)
+		}
+		if asked.Load() != 2 {
+			t.Fatalf("seed %d cap %d asked %d, want 2", other.Seed, other.MaxTokens, asked.Load())
+		}
+	}
+	asked.Store(0)
+	if _, err := Run(context.Background(), Config{URL: c.URL, Seed: 6000, MaxTokens: 128, Partial: c.Partial}, ps, "other set"); err != nil {
+		t.Fatal(err)
+	}
+	if asked.Load() != 2 {
+		t.Fatalf("another problems file asked %d, want 2", asked.Load())
 	}
 }
 

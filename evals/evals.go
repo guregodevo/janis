@@ -87,6 +87,10 @@ type Config struct {
 	// a token seen in the last 64 generated has its logit divided by it).
 	// 0 leaves the server's own.
 	RepetitionPenalty float64
+	// Partial, when set, is a file that keeps each result as it arrives. A
+	// run that stops on a failed request leaves it; the next run asked the
+	// same way starts from it and asks only what is missing.
+	Partial string
 }
 
 // Result is one problem's answer.
@@ -127,7 +131,8 @@ func (s Score) Summary() string {
 const tailChars = 1500
 
 // Run asks every problem and grades each reply. A request that fails stops
-// the run: a score with a hole in it would not pair with another.
+// the run: a score with a hole in it would not pair with another. With
+// c.Partial the results had so far are kept there for the next run.
 func Run(ctx context.Context, c Config, problems []Problem, set string) (Score, error) {
 	if c.Parallel < 1 {
 		c.Parallel = 1
@@ -137,6 +142,13 @@ func Run(ctx context.Context, c Config, problems []Problem, set string) (Score, 
 		return Score{}, err
 	}
 	results := make([]Result, len(problems))
+	head := Score{Model: c.Model, Problems: set, Seed: c.Seed, MaxTokens: c.MaxTokens, RepetitionPenalty: c.RepetitionPenalty,
+		Edits: edits, N: len(problems)}
+	kept, err := openPartial(c.Partial, head, results)
+	if err != nil {
+		return Score{}, err
+	}
+	defer kept.close()
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	// The first failure is the one reported: the requests it cancels fail
@@ -161,11 +173,22 @@ func Run(ctx context.Context, c Config, problems []Problem, set string) (Score, 
 					continue
 				}
 				results[i] = r
+				if err := kept.add(r); err != nil {
+					failMu.Lock()
+					if failed == nil {
+						failed = err
+					}
+					failMu.Unlock()
+					cancel()
+				}
 			}
 		}()
 	}
 feed:
 	for i := range problems {
+		if kept.has(i) {
+			continue
+		}
 		select {
 		case next <- i:
 		case <-ctx.Done():
@@ -180,8 +203,8 @@ feed:
 	if err := ctx.Err(); err != nil {
 		return Score{}, err
 	}
-	s := Score{Model: c.Model, Problems: set, Seed: c.Seed, MaxTokens: c.MaxTokens, RepetitionPenalty: c.RepetitionPenalty,
-		Edits: edits, N: len(results), Results: results}
+	s := head
+	s.Results = results
 	tokens := 0
 	for _, r := range results {
 		if r.Correct {
@@ -194,6 +217,83 @@ feed:
 	}
 	s.MeanTokens = float64(tokens) / float64(len(results))
 	return s, nil
+}
+
+// partial is the file of a run's results so far: a first line that says how
+// the problems are asked, then one result a line.
+type partial struct {
+	mu   sync.Mutex
+	f    *os.File
+	done map[int]bool
+}
+
+// openPartial reads path into results when its first line is head, and
+// starts it again when it is another run's. An empty path keeps nothing.
+func openPartial(path string, head Score, results []Result) (*partial, error) {
+	p := &partial{done: map[int]bool{}}
+	if path == "" {
+		return p, nil
+	}
+	want, err := json.Marshal(head)
+	if err != nil {
+		return nil, err
+	}
+	if b, err := os.ReadFile(path); err == nil {
+		lines := bytes.Split(b, []byte("\n"))
+		if bytes.Equal(lines[0], want) {
+			for _, line := range lines[1:] {
+				var r Result
+				// A line cut short by a kill is asked again.
+				if json.Unmarshal(line, &r) != nil || r.Problem < 0 || r.Problem >= len(results) || r.Seed != head.Seed+r.Problem {
+					continue
+				}
+				results[r.Problem] = r
+				p.done[r.Problem] = true
+			}
+		}
+	}
+	f, err := os.Create(path)
+	if err != nil {
+		return nil, err
+	}
+	p.f = f
+	if _, err := f.Write(append(want, '\n')); err != nil {
+		return nil, err
+	}
+	for i := range results {
+		if p.done[i] {
+			if err := p.write(results[i]); err != nil {
+				return nil, err
+			}
+		}
+	}
+	return p, nil
+}
+
+func (p *partial) has(i int) bool { return p.done[i] }
+
+func (p *partial) add(r Result) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.write(r)
+}
+
+func (p *partial) write(r Result) error {
+	if p.f == nil {
+		return nil
+	}
+	b, err := json.Marshal(r)
+	if err != nil {
+		return err
+	}
+	_, err = p.f.Write(append(b, '\n'))
+	return err
+}
+
+func (p *partial) close() {
+	if p.f != nil {
+		p.f.Close()
+	}
 }
 
 func ask(ctx context.Context, c Config, i int, p Problem) (Result, error) {

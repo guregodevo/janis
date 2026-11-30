@@ -57,14 +57,15 @@ func evalCmd(args []string, out io.Writer) error {
 		return err
 	}
 	c := evals.Config{URL: *u, Model: *model, Seed: *seed, MaxTokens: *maxTokens, Parallel: *parallel,
-		Temperature: *temp, TopP: *topP, TopK: *topK, ReasoningEffort: *effort, RepetitionPenalty: *penalty}
+		Temperature: *temp, TopP: *topP, TopK: *topK, ReasoningEffort: *effort, RepetitionPenalty: *penalty, Partial: *dest + ".partial"}
 	s, err := evals.Run(context.Background(), c, ps, set)
 	if err != nil {
-		return err
+		return fmt.Errorf("%w (the results so far are in %s: the same command again asks only what is missing)", err, c.Partial)
 	}
 	if err := writeJSON(*dest, s); err != nil {
 		return err
 	}
+	os.Remove(c.Partial)
 	fmt.Fprintln(out, s.Summary())
 	return nil
 }
