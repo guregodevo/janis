@@ -166,6 +166,9 @@ func TestEvalWritesTheScore(t *testing.T) {
 	if err := readJSON(dest, &s); err != nil || s.N != 2 || s.Seed != 1000 || s.MaxTokens != 16384 {
 		t.Fatalf("score %+v %v", s, err)
 	}
+	if _, err := os.Stat(dest + ".partial"); err == nil {
+		t.Fatal("the partial file is still there after the score was written")
+	}
 	if err := evalCmd([]string{"--url", srv.URL, "--problems", problems, "--out", dest, "--repetition-penalty", "1.1"}, &out); err != nil {
 		t.Fatal(err)
 	}

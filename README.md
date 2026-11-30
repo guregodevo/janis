@@ -270,7 +270,7 @@ problem by problem, and refuses two that differ in any of them.
 
 | Command | Does |
 |---|---|
-| `janis eval --problems P.jsonl --out S.json [--seed 1000] [--max-tokens 16384] [--parallel 1] [--effort high] [--repetition-penalty R]` | one score; prints `correct 9/24  at cap 12/24  mean tokens 1396` |
+| `janis eval --problems P.jsonl --out S.json [--seed 1000] [--max-tokens 16384] [--parallel 1] [--effort high] [--repetition-penalty R]` | one score; prints `correct 9/24  at cap 12/24  mean tokens 1396`. Each result is kept in `S.json.partial` as it arrives: a run stopped by a failed request loses none, and the same command again asks only the problems that are missing |
 | `janis eval compare [--alpha 0.05] BASE.json [CONTROL.json…] EDITED.json` | the last score against each one before it: gained, lost and a one-sided exact sign test; last line `PASS` (more gained than lost at p < alpha against every one) or `FAIL` |
 | `janis eval failures [--each 10] [--chars 600] SCORE.json` | the wrong answers: how many ran out of tokens, how many finished wrong, and up to `--each` of either kind spread over the set, each with the end of its tail (the thinking's, for a reply that ran out before answering) |
 | `janis weights shift --match REGEXP --by D` | adds D to every weight whose name matches |
