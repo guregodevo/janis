@@ -288,3 +288,31 @@ func TestFailures(t *testing.T) {
 		}
 	}
 }
+
+func TestCurve(t *testing.T) {
+	s := Score{MaxTokens: 16384, Results: []Result{
+		{Tokens: 700, Correct: true},
+		{Tokens: 900},
+		{Tokens: 2048, Correct: true},
+		{Tokens: 5000, Correct: true},
+		{Tokens: 12000, Correct: true},
+		{Tokens: 16384, AtCap: true},
+		// A reply that ends on the cap's last token finished.
+		{Tokens: 16384, Correct: true},
+		{Tokens: 16383, AtCap: true},
+	}}
+	want := "| budget | finished | correct | finished since the row above, right |\n|---|---|---|---|\n" +
+		"| 2048 | 3/8 (37.5%) | 2/8 (25.0%) | 2/3 |\n" +
+		"| 4096 | 3/8 (37.5%) | 2/8 (25.0%) | 0/0 |\n" +
+		"| 8192 | 4/8 (50.0%) | 3/8 (37.5%) | 1/1 |\n" +
+		"| 16384 | 6/8 (75.0%) | 5/8 (62.5%) | 2/2 |\n"
+	if got := Curve(s, nil); got != want {
+		t.Fatalf("got\n%s\nwant\n%s", got, want)
+	}
+	if got := Curve(s, []int{1000}); !strings.HasSuffix(got, "| 1000 | 2/8 (25.0%) | 1/8 (12.5%) | 1/2 |\n") {
+		t.Fatalf("got\n%s", got)
+	}
+	if got := Curve(Score{MaxTokens: 8}, nil); !strings.Contains(got, "| 8 | 0/0 (0.0%) | 0/0 (0.0%) | 0/0 |") {
+		t.Fatalf("an empty score: %s", got)
+	}
+}

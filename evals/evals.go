@@ -475,3 +475,47 @@ func spread(rs []Result, n int) []Result {
 	}
 	return out
 }
+
+// Curve is what a score says of smaller token caps: a reply that finished
+// in T tokens would have finished under any cap of at least T, so one score
+// at a large cap gives the share finished and the share right at each budget
+// under it. Each row also counts the replies that finished between the row
+// above and its own budget, and how many of those are right. budgets nil is
+// the cap halved three times, then the cap.
+func Curve(s Score, budgets []int) string {
+	if len(budgets) == 0 {
+		budgets = []int{s.MaxTokens / 8, s.MaxTokens / 4, s.MaxTokens / 2, s.MaxTokens}
+	}
+	n := len(s.Results)
+	var b strings.Builder
+	fmt.Fprintf(&b, "| budget | finished | correct | finished since the row above, right |\n|---|---|---|---|\n")
+	prev := 0
+	for _, t := range budgets {
+		var fin, ok, band, bandOK int
+		for _, r := range s.Results {
+			if r.AtCap || r.Tokens > t {
+				continue
+			}
+			fin++
+			if r.Correct {
+				ok++
+			}
+			if r.Tokens > prev {
+				band++
+				if r.Correct {
+					bandOK++
+				}
+			}
+		}
+		fmt.Fprintf(&b, "| %d | %d/%d (%.1f%%) | %d/%d (%.1f%%) | %d/%d |\n", t, fin, n, pct(fin, n), ok, n, pct(ok, n), bandOK, band)
+		prev = t
+	}
+	return b.String()
+}
+
+func pct(a, n int) float64 {
+	if n == 0 {
+		return 0
+	}
+	return 100 * float64(a) / float64(n)
+}

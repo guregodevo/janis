@@ -191,3 +191,24 @@ func TestFailuresPrintsTheCounts(t *testing.T) {
 		t.Fatal("no score file and no error")
 	}
 }
+
+func TestCurveTakesRisingBudgetsUpToTheCap(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "s.json")
+	writeJSON(path, evals.Score{MaxTokens: 8192, Results: []evals.Result{{Tokens: 500, Correct: true}, {Tokens: 8192, AtCap: true}}})
+	var out bytes.Buffer
+	if err := evalCmd([]string{"curve", "--budgets", "1024, 8192", path}, &out); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out.String(), "| 1024 | 1/2 (50.0%) | 1/2 (50.0%) | 1/1 |\n| 8192 | 1/2 (50.0%) | 1/2 (50.0%) | 0/0 |") {
+		t.Fatalf("printed %q", out.String())
+	}
+	for _, bad := range []string{"4096,2048", "16384", "x", "0"} {
+		if err := evalCmd([]string{"curve", "--budgets", bad, path}, &out); err == nil {
+			t.Fatalf("--budgets %s was not refused", bad)
+		}
+	}
+	if err := evalCmd([]string{"curve"}, &out); err == nil {
+		t.Fatal("no score was not refused")
+	}
+}

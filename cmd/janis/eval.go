@@ -12,6 +12,8 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
+	"strings"
 
 	"github.com/guregodevo/janis/evals"
 )
@@ -27,6 +29,9 @@ func evalCmd(args []string, out io.Writer) error {
 	}
 	if len(args) > 0 && args[0] == "failures" {
 		return failuresCmd(args[1:], out)
+	}
+	if len(args) > 0 && args[0] == "curve" {
+		return curveCmd(args[1:], out)
 	}
 	fs := flag.NewFlagSet("eval", flag.ContinueOnError)
 	u := fs.String("url", defaultURL, "the janis server")
@@ -124,6 +129,36 @@ func failuresCmd(args []string, out io.Writer) error {
 		return err
 	}
 	fmt.Fprint(out, evals.Failures(s, *each, *chars))
+	return nil
+}
+
+// curveCmd prints, from one score at a large cap, the share of replies
+// finished and right at each smaller token budget.
+func curveCmd(args []string, out io.Writer) error {
+	fs := flag.NewFlagSet("eval curve", flag.ContinueOnError)
+	list := fs.String("budgets", "", "token budgets, comma separated (none: the score's cap halved three times, then the cap)")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() != 1 {
+		return errors.New("janis eval curve [--budgets 2048,4096] SCORE.json")
+	}
+	var s evals.Score
+	if err := readJSON(fs.Arg(0), &s); err != nil {
+		return err
+	}
+	var budgets []int
+	for _, f := range strings.Split(*list, ",") {
+		if f = strings.TrimSpace(f); f == "" {
+			continue
+		}
+		t, err := strconv.Atoi(f)
+		if err != nil || t <= 0 || t > s.MaxTokens || (len(budgets) > 0 && t <= budgets[len(budgets)-1]) {
+			return fmt.Errorf("janis eval curve: --budgets takes rising token counts up to the score's cap, %d: %q", s.MaxTokens, f)
+		}
+		budgets = append(budgets, t)
+	}
+	fmt.Fprint(out, evals.Curve(s, budgets))
 	return nil
 }
 

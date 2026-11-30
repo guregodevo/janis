@@ -11,6 +11,7 @@
 //	janis eval --problems F --out S  a problems file asked of a server with fixed seeds, scored
 //	janis eval compare BASE [CONTROL...] EDITED   the last score paired with each before it: PASS or FAIL
 //	janis eval failures SCORE   the wrong answers' counts and a sample of their tails
+//	janis eval curve SCORE   the share finished and right at each smaller token budget
 //	janis weights shift|revert|save|load   the weight edits of a server started with --edit
 //	janis version                    the release this binary is
 //
@@ -80,6 +81,7 @@ func usage() {
        janis eval    --problems FILE.jsonl --out SCORE.json [--url URL] [--model NAME] [--seed 1000] [--max-tokens 16384] [--parallel 1] [--effort high] [--repetition-penalty R]
        janis eval compare [--alpha 0.05] BASE.json [CONTROL.json...] EDITED.json
        janis eval failures [--each 10] [--chars 600] SCORE.json
+       janis eval curve [--budgets 2048,4096] SCORE.json
        janis weights shift --match REGEXP --by DELTA [--url URL]
        janis weights revert|save|load [--url URL] [PATH]
        janis upgrade [--check] [--force] [VERSION]
