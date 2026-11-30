@@ -168,6 +168,10 @@ type Backend struct {
 	// flash is whether attention is ggml's fused flash attention (SDPA);
 	// else the value cache is kept transposed (AppendValues).
 	flash bool
+	// gdnOnce, gdnInPlaceOK: whether the gated delta net writes its state
+	// in place here (gdnInPlace), found once.
+	gdnOnce      sync.Once
+	gdnInPlaceOK bool
 	// kvQ8 is JANIS_KV=q8_0, read at New: the caches that can be are Q8_0
 	// (cacheType).
 	kvQ8 bool
@@ -3347,6 +3351,7 @@ func (b *Backend) GatedDeltaScan(q, k, v, g, beta, state engine.Tensor) (engine.
 	}
 	rep := Hv / Hk
 	rows := T*B + Dv*B
+	inPlace := b.gdnInPlaceFor(ts)
 	res := b.op(engine.F32, []int{rows, Hv * Dv}, []*tensor{tq, tk, tv, tg, tb, ts}, func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor {
 		heads := func(t *tensor) *C.struct_ggml_tensor {
 			x := C.ggml_reshape_4d(ctx, contig(ctx, f32(ctx, t)), C.int64_t(Dk), 1, C.int64_t(Hk), C.int64_t(T*B))
@@ -3361,9 +3366,16 @@ func (b *Backend) GatedDeltaScan(q, k, v, g, beta, state engine.Tensor) (engine.
 		gh := C.ggml_reshape_4d(ctx, C.ggml_log(ctx, contig(ctx, f32(ctx, tg))), 1, C.int64_t(Hv), C.int64_t(T), C.int64_t(B))
 		bh := C.ggml_reshape_4d(ctx, contig(ctx, f32(ctx, tb)), 1, C.int64_t(Hv), C.int64_t(T), C.int64_t(B))
 		sh := C.ggml_reshape_4d(ctx, contig(ctx, f32(ctx, ts)), C.int64_t(Dk), C.int64_t(Dv), C.int64_t(Hv), C.int64_t(B))
-		return C.ggml_gated_delta_net(ctx, qh, kh, vh, gh, bh, sh)
+		r := C.ggml_gated_delta_net(ctx, qh, kh, vh, gh, bh, sh)
+		if inPlace {
+			r.op_params[0] = 1 // the new state into ts (gdnInPlace)
+		}
+		return r
 	})
 	y := b.Reshape(b.Slice(res, 0, 0, T*B), B, T, Hv, Dv)
+	if inPlace {
+		return y, state
+	}
 	st := b.Reshape(b.Slice(res, 0, T*B, rows), B, Hv, Dv, Dk)
 	return y, st
 }
@@ -3384,6 +3396,7 @@ func (b *Backend) GatedDeltaConvScan(conv, logG, beta, state engine.Tensor, Hk, 
 	rep := Hv / Hk
 	n := C.int64_t(T * B)
 	rows := T*B + D*B
+	inPlace := b.gdnInPlaceFor(ts)
 	res := b.op(engine.F32, []int{rows, Hv * D}, []*tensor{tc, tg, tb, ts}, func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor {
 		x := C.ggml_reshape_2d(ctx, contig(ctx, f32(ctx, tc)), C.int64_t(Cn), n)
 		qk := contig(ctx, C.ggml_view_2d(ctx, x, C.int64_t(keys), n, x.nb[1], 0))
@@ -3402,9 +3415,16 @@ func (b *Backend) GatedDeltaConvScan(conv, logG, beta, state engine.Tensor, Hk, 
 		gh := C.ggml_reshape_4d(ctx, contig(ctx, f32(ctx, tg)), 1, C.int64_t(Hv), C.int64_t(T), C.int64_t(B))
 		bh := C.ggml_reshape_4d(ctx, contig(ctx, f32(ctx, tb)), 1, C.int64_t(Hv), C.int64_t(T), C.int64_t(B))
 		sh := C.ggml_reshape_4d(ctx, contig(ctx, f32(ctx, ts)), C.int64_t(D), C.int64_t(D), C.int64_t(Hv), C.int64_t(B))
-		return C.ggml_gated_delta_net(ctx, half(0), half(Hv), vh, gh, bh, sh)
+		r := C.ggml_gated_delta_net(ctx, half(0), half(Hv), vh, gh, bh, sh)
+		if inPlace {
+			r.op_params[0] = 1 // the new state into ts (gdnInPlace)
+		}
+		return r
 	})
 	y := b.Reshape(b.Slice(res, 0, 0, T*B), B, T, Hv, D)
+	if inPlace {
+		return y, state
+	}
 	st := b.Reshape(b.Slice(res, 0, T*B, rows), B, Hv, D, D)
 	return y, st
 }

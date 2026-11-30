@@ -25,7 +25,11 @@ if [ "$(uname -s)" = Linux ]; then
 	command -v cmake >/dev/null || { echo "cmake is needed to build ggml on Linux" >&2; exit 1; }
 	[ -z "$cuda" ] || command -v nvcc >/dev/null || { echo "nvcc (the CUDA toolkit) is needed" >&2; exit 1; }
 	DEST="$ROOT/ggml/third_party/ubuntu-$(uname -m | sed 's/x86_64/x64/;s/aarch64/arm64/')"
-	flavor=cpu; [ -n "$cuda" ] && flavor=cuda; [ -n "$static" ] && flavor=cpu-static
+	# A CUDA build carries janis's patches to ggml-cuda (scripts/ggml-patches/,
+	# each a script editing the source; the tag names them, so a change
+	# rebuilds): gdn-inplace, the gated delta net's state written in place.
+	patches=(); [ -n "$cuda" ] && patches=("$ROOT"/scripts/ggml-patches/*.py)
+	flavor=cpu; [ -n "$cuda" ] && flavor=cuda-$(cat "${patches[@]}" | cksum | cut -d' ' -f1); [ -n "$static" ] && flavor=cpu-static
 	if [ -f "$DEST/.tag" ] && [ "$(cat "$DEST/.tag")" = "$TAG-$flavor" ]; then
 		exit 0
 	fi
@@ -36,6 +40,7 @@ if [ "$(uname -s)" = Linux ]; then
 	mkdir -p "$tmp"
 	[ -d "$tmp"/llama.cpp-* ] || curl -fsSL "https://github.com/ggml-org/llama.cpp/archive/refs/tags/$TAG.tar.gz" | tar -xz -C "$tmp"
 	src=$(echo "$tmp"/llama.cpp-*)
+	for p in "${patches[@]}"; do python3 "$p" "$src"; done
 	# ggml's own CMake does not configure standalone inside the llama.cpp
 	# tree (no ggml.pc.in there); the root configures with everything but
 	# ggml switched off, and only the ggml targets are built.

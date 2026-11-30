@@ -757,6 +757,9 @@ func (b *Backend) EndStep(ids, logits engine.Tensor, next []engine.Tensor) (engi
 	}
 	for i, nx := range next {
 		x := as(nx)
+		if x == rs.carry[i] {
+			continue // written in place by the step (gdnInPlace)
+		}
 		src := x.t
 		if x.dt != rs.carry[i].dt {
 			src = C.ggml_cast(ctx, src, ggmlType(rs.carry[i].dt))

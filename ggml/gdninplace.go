@@ -1,0 +1,90 @@
+//go:build ggml
+
+package ggml
+
+/*
+#include "ggml.h"
+*/
+import "C"
+
+import (
+	"os"
+
+	"github.com/guregodevo/janis/engine"
+)
+
+// gdnInPlaceWanted is JANIS_GGML_GDN_INPLACE=1: a recorded batched step's
+// gated delta net writes its new states into the carried ones, where the
+// backend's ggml does it (scripts/ggml-patches/gdn-inplace.py), instead of
+// beside its outputs and copied back: 3.0 GB of copies a step of the 27B at
+// 20 rows, 4 ms of 41 (RTX 5090, 2026-11-30).
+var gdnInPlaceWanted = os.Getenv("JANIS_GGML_GDN_INPLACE") == "1"
+
+// gdnInPlace reports whether this backend's gated delta net writes its
+// state in place when asked: a node of 16 values a head, run once with the
+// flag, changed the state it read. An unpatched ggml, the CPU's among them,
+// leaves it as it was, and the step copies as before.
+func (b *Backend) gdnInPlace() bool {
+	b.gdnOnce.Do(func() {
+		if !gdnInPlaceWanted || b.cpu {
+			return
+		}
+		const D = 16
+		state := make([]float32, D*D)
+		for i := range state {
+			state[i] = 0.5
+		}
+		st := as(b.FromFloats(state, 1, 1, D, D))
+		b.Pin(st)
+		one := func(n int, v float32) engine.Tensor {
+			x := make([]float32, n)
+			for i := range x {
+				x[i] = v
+			}
+			return b.FromFloats(x, 1, 1, 1, n)
+		}
+		q, k, v := as(one(D, 0.1)), as(one(D, 0.2)), as(one(D, 0.3))
+		g, beta := as(one(1, -0.1)), as(one(1, 0.5))
+		y := b.op(engine.F32, []int{1 + D, D}, []*tensor{q, k, v, g, beta, st}, func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor {
+			r := C.ggml_gated_delta_net(ctx,
+				C.ggml_reshape_4d(ctx, q.t, D, 1, 1, 1), C.ggml_reshape_4d(ctx, k.t, D, 1, 1, 1),
+				C.ggml_reshape_4d(ctx, v.t, D, 1, 1, 1), C.ggml_reshape_4d(ctx, g.t, 1, 1, 1, 1),
+				C.ggml_reshape_4d(ctx, beta.t, 1, 1, 1, 1), C.ggml_reshape_4d(ctx, st.t, D, D, 1, 1))
+			r.op_params[0] = 1
+			return r
+		})
+		b.Floats(y)
+		after := b.Floats(st)
+		for i := range after {
+			if after[i] != state[i] {
+				b.gdnInPlaceOK = true
+				break
+			}
+		}
+		b.Unpin(st)
+	})
+	return b.gdnInPlaceOK
+}
+
+// gdnInPlaceFor reports whether a gated delta net reading state may write
+// its new state into it: state is a carried state of the step being
+// recorded, no row is held (a held row reads the state it came with after
+// the scan), and the backend writes in place.
+func (b *Backend) gdnInPlaceFor(state *tensor) bool {
+	if !gdnInPlaceWanted || b.cpu {
+		return false
+	}
+	b.mu.Lock()
+	rs := b.rec0
+	carried := false
+	if rs != nil && rs.onB == nil {
+		for _, c := range rs.carry {
+			if c == state {
+				carried = true
+				break
+			}
+		}
+	}
+	b.mu.Unlock()
+	return carried && b.gdnInPlace()
+}
