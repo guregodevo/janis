@@ -1643,6 +1643,17 @@ func (b *Backend) SiLU(x engine.Tensor) engine.Tensor {
 		return C.ggml_silu(c, t)
 	})
 }
+
+// SwiGLU is ggml_swiglu: silu of the first half of x's last axis times the
+// second half (engine.GatedSwiGLU).
+func (b *Backend) SwiGLU(x engine.Tensor) engine.Tensor {
+	tx := as(x)
+	shape := append([]int(nil), tx.shape...)
+	shape[len(shape)-1] /= 2
+	return b.op(engine.F32, shape, []*tensor{tx}, func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor {
+		return C.ggml_swiglu(ctx, contig(ctx, f32(ctx, tx)))
+	})
+}
 func (b *Backend) Gelu(x engine.Tensor) engine.Tensor {
 	return b.unary(x, func(c *C.struct_ggml_context, t *C.struct_ggml_tensor) *C.struct_ggml_tensor {
 		return C.ggml_gelu(c, t)
@@ -2017,6 +2028,11 @@ func (b *Backend) AppendValues(cache, x engine.Tensor) engine.Tensor {
 // the values Q8_0 too: the cache a token is about half of f16's, where the
 // transposed value cache keeps the values f16.
 func flashOnGPU() bool { return os.Getenv("JANIS_GGML_FLASH") == "1" }
+
+// fewerCopies (JANIS_GGML_FEWER_COPIES=1) gives the gated delta scan q, k
+// and v as views of the conv's output instead of copies: the kernel reads
+// them by their strides. Copies were 11% of the 27B's prefill on an RTX 5090.
+var fewerCopies = os.Getenv("JANIS_GGML_FEWER_COPIES") == "1"
 
 // flashOnCPU is whether the CPU backend uses flash attention:
 // JANIS_GGML_FLASH=1 or 0, else on x86 (prefill 14.9 → 19.1 tok/s on four
@@ -3423,11 +3439,21 @@ func (b *Backend) GatedDeltaConvScan(conv, logG, beta, state engine.Tensor, Hk, 
 		}
 		qk = C.ggml_reshape_3d(ctx, qk, C.int64_t(D), C.int64_t(2*Hv), n)
 		half := func(off int) *C.struct_ggml_tensor {
+			if fewerCopies { // the kernel reads q, k and v by their strides, rows contiguous
+				return C.ggml_view_4d(ctx, qk, C.int64_t(D), C.int64_t(Hv), C.int64_t(T), C.int64_t(B),
+					qk.nb[1], qk.nb[2], qk.nb[2]*C.size_t(T), C.size_t(off)*C.size_t(qk.nb[1]))
+			}
 			h := contig(ctx, C.ggml_view_3d(ctx, qk, C.int64_t(D), C.int64_t(Hv), n, qk.nb[1], qk.nb[2], C.size_t(off)*C.size_t(qk.nb[1])))
 			return C.ggml_reshape_4d(ctx, h, C.int64_t(D), C.int64_t(Hv), C.int64_t(T), C.int64_t(B))
 		}
-		v := contig(ctx, C.ggml_view_2d(ctx, x, C.int64_t(Hv*D), n, x.nb[1], C.size_t(keys)*C.size_t(x.nb[0])))
-		vh := C.ggml_reshape_4d(ctx, v, C.int64_t(D), C.int64_t(Hv), C.int64_t(T), C.int64_t(B))
+		var vh *C.struct_ggml_tensor
+		if fewerCopies {
+			vh = C.ggml_view_4d(ctx, x, C.int64_t(D), C.int64_t(Hv), C.int64_t(T), C.int64_t(B),
+				C.size_t(D)*x.nb[0], x.nb[1], x.nb[1]*C.size_t(T), C.size_t(keys)*C.size_t(x.nb[0]))
+		} else {
+			v := contig(ctx, C.ggml_view_2d(ctx, x, C.int64_t(Hv*D), n, x.nb[1], C.size_t(keys)*C.size_t(x.nb[0])))
+			vh = C.ggml_reshape_4d(ctx, v, C.int64_t(D), C.int64_t(Hv), C.int64_t(T), C.int64_t(B))
+		}
 		gh := C.ggml_reshape_4d(ctx, contig(ctx, f32(ctx, tg)), 1, C.int64_t(Hv), C.int64_t(T), C.int64_t(B))
 		bh := C.ggml_reshape_4d(ctx, contig(ctx, f32(ctx, tb)), 1, C.int64_t(Hv), C.int64_t(T), C.int64_t(B))
 		sh := C.ggml_reshape_4d(ctx, contig(ctx, f32(ctx, ts)), C.int64_t(D), C.int64_t(D), C.int64_t(Hv), C.int64_t(B))

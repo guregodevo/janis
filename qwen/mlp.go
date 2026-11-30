@@ -44,6 +44,9 @@ func LoadMLP(b engine.Backend, st *safetensors.File, prefix string, groupSize, b
 // Forward computes the SwiGLU feed-forward.
 func (m *MLP) Forward(b engine.Backend, x engine.Tensor) engine.Tensor {
 	if m.GateUp != nil {
+		if sg, ok := b.(engine.GatedSwiGLU); ok {
+			return m.Down.Forward(b, sg.SwiGLU(m.GateUp.Forward(b, x)))
+		}
 		gu := SplitLast(b, m.GateUp.Forward(b, x), []int{m.ff, m.ff})
 		return m.Down.Forward(b, b.Mul(b.SiLU(gu[0]), gu[1]))
 	}
