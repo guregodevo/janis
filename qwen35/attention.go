@@ -163,20 +163,7 @@ func poolSpare() int {
 // this order or it has no room. q, k, v [1, B, heads, hd] -> [1, B, H*hd].
 func (a *Attention) attendPooled(b engine.Backend, ra engine.RowAttention, kp engine.KVPooler, q, k, v engine.Tensor, caches []*qwen.KVCache, offsets []int) engine.Tensor {
 	B := len(caches)
-	pool := sharedPool(caches, offsets)
-	if pool == nil {
-		ks, vs := make([]engine.Tensor, B), make([]engine.Tensor, B)
-		room := 0
-		for j, c := range caches {
-			c.Own()
-			ks[j], vs[j] = c.K, c.V
-			room = max(room, offsets[j]+1)
-		}
-		pool = kp.PoolKV(ks, vs, a.NKVHeads, a.HeadDim, a.HeadDim, room+poolSpare())
-		for j, c := range caches {
-			c.Lend(pool, j, offsets[j])
-		}
-	}
+	pool := a.pooled(kp, caches, offsets)
 	// [1, B, heads, hd] -> [1, heads, B, hd]: the rows as the tokens RoPE
 	// rotates, each at its own position; then [B, heads, 1, hd].
 	q = ra.RoPEPositions(b.Transpose(q, 0, 2, 1, 3), a.RopeDims, false, a.RopeBase, 1.0, offsets)
@@ -191,6 +178,28 @@ func (a *Attention) attendPooled(b engine.Backend, ra engine.RowAttention, kp en
 		c.Grow(lens[j])
 	}
 	return b.Reshape(b.Transpose(out, 0, 2, 1, 3), 1, B, a.NHeads*a.HeadDim)
+}
+
+// pooled is the pool the conversations decode this step in: the one their
+// caches are lent to, rows in order with room for the step, else a new
+// one their keys and values are copied into.
+func (a *Attention) pooled(kp engine.KVPooler, caches []*qwen.KVCache, offsets []int) engine.Pool {
+	if pool := sharedPool(caches, offsets); pool != nil {
+		return pool
+	}
+	B := len(caches)
+	ks, vs := make([]engine.Tensor, B), make([]engine.Tensor, B)
+	room := 0
+	for j, c := range caches {
+		c.Own()
+		ks[j], vs[j] = c.K, c.V
+		room = max(room, offsets[j]+1)
+	}
+	pool := kp.PoolKV(ks, vs, a.NKVHeads, a.HeadDim, a.HeadDim, room+poolSpare())
+	for j, c := range caches {
+		c.Lend(pool, j, offsets[j])
+	}
+	return pool
 }
 
 // sharedPool is the pool caches are lent to, rows in order, with room for

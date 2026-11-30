@@ -157,6 +157,33 @@ func TestARecordedBatchedStepIsEachConversationsOwnStepOnGGML(t *testing.T) {
 	t.Setenv("JANIS_GGML_REPLAY", "1")
 	t.Setenv("JANIS_GGML_PADDECODE", "1")
 	b, m := ggmlModel(t)
+	recordedBatchedSteps(t, b, m)
+}
+
+// CONVERSATIONS JOINED AHEAD ARE RECORDED AT THE FIRST STEP, on ggml.
+//
+// With JANIS_MOVE_ROWS=1 the conversations' states are stacked and their
+// keys and values pooled before the first batched step (joinAhead), so no
+// plain step comes first, and each step is still each conversation's own.
+func TestConversationsJoinedAheadAreRecordedAtTheFirstStepOnGGML(t *testing.T) {
+	t.Setenv("JANIS_GGML_REPLAY", "cpu")
+	t.Setenv("JANIS_GGML_PADDECODE", "1")
+	was := moveRows
+	moveRows = true
+	t.Cleanup(func() { moveRows = was })
+	b, m := ggmlModel(t)
+	if first := recordedBatchedSteps(t, b, m); first != 0 {
+		t.Errorf("the first recorded step is step %d; want 0", first)
+	}
+}
+
+// recordedBatchedSteps decodes three conversations of different lengths
+// six tokens, batched and one at a time, and checks the batched logits
+// against each conversation's own: a batch of rows may take another matmul
+// kernel than one row, so to a tolerance, and the same token. It returns
+// the first step that ran recorded (-1 for none, an error).
+func recordedBatchedSteps(t *testing.T, b *ggml.Backend, m *Model) int {
+	t.Helper()
 	prompts := [][]int32{{785, 6722, 315, 9625, 374}, {9707, 11, 1879}, {40, 1079, 264, 2632, 315, 279, 1879, 13}}
 	toks := [][]int32{{264, 30, 279}, {1879, 11, 315}, {13, 264, 30}, {315, 1879, 11}, {30, 13, 264}, {11, 315, 1879}}
 	sessions := func() ([][]qwen.LayerCache, []int) {
@@ -172,8 +199,12 @@ func TestARecordedBatchedStepIsEachConversationsOwnStepOnGGML(t *testing.T) {
 	own, ownOff := sessions()
 	batch, batchOff := sessions()
 	d := m.NewBatchDecoder()
+	first := -1
 	for n, ids := range toks {
 		got := d.Step(b, ids, batchOff, batch)
+		if first < 0 && d.step != nil {
+			first = n
+		}
 		V := len(got) / len(ids)
 		for j := range prompts {
 			want := b.Floats(m.forwardCachedT(b, b.FromInt32(ids[j:j+1], 1), 1, ownOff[j], own[j]))
@@ -209,6 +240,7 @@ func TestARecordedBatchedStepIsEachConversationsOwnStepOnGGML(t *testing.T) {
 			}
 		}
 	}
+	return first
 }
 
 // Not a check: tokens per second of BatchDecoder steps with replay on.

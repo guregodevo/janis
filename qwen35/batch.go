@@ -69,6 +69,9 @@ func (d *BatchDecoder) StepOn(b engine.Backend, toks []int32, offsets []int, cac
 		}
 		d.Settle()
 	}
+	if moveRows && on == nil {
+		d.joinAhead(b, caches, offsets)
+	}
 	if floats := d.record(b, toks, offsets, caches, on); floats != nil {
 		d.Last = "record"
 		return floats

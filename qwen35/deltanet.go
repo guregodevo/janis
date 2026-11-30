@@ -252,21 +252,6 @@ func (d *GatedDeltaNet) scan(b engine.Backend, qkv, aProj, bProj engine.Tensor, 
 			c.own()
 		}
 	}
-	stack := func(part func(c *LinearCache) engine.Tensor, zeros func() engine.Tensor) engine.Tensor {
-		var out engine.Tensor
-		for _, c := range caches {
-			t := part(c)
-			if t == nil {
-				t = zeros()
-			}
-			if out == nil {
-				out = t
-			} else {
-				out = b.Concat(out, t, 0)
-			}
-		}
-		return out
-	}
 	unstack := func(t engine.Tensor, set func(c *LinearCache, t engine.Tensor)) {
 		for j, c := range caches {
 			if c == nil {
@@ -287,14 +272,7 @@ func (d *GatedDeltaNet) scan(b engine.Backend, qkv, aProj, bProj engine.Tensor, 
 	if lent != nil {
 		tails = lent.conv
 	} else {
-		tails = stack(func(c *LinearCache) engine.Tensor {
-			if c == nil {
-				return nil
-			}
-			return c.Conv
-		}, func() engine.Tensor {
-			return b.FromFloats(make([]float32, (d.ConvK-1)*convDim), 1, d.ConvK-1, convDim)
-		})
+		tails = d.stackTails(b, caches)
 	}
 	convIn := b.Concat(tails, qkv, 1)
 	total := convIn.Shape()[1]
@@ -310,14 +288,7 @@ func (d *GatedDeltaNet) scan(b engine.Backend, qkv, aProj, bProj engine.Tensor, 
 	if lent != nil {
 		state = lent.state
 	} else {
-		state = stack(func(c *LinearCache) engine.Tensor {
-			if c == nil {
-				return nil
-			}
-			return c.State
-		}, func() engine.Tensor {
-			return b.FromFloats(make([]float32, d.VHeads*d.VDim*d.KDim), 1, d.VHeads, d.VDim, d.KDim)
-		})
+		state = d.stackStates(b, caches)
 	}
 
 	// The whole recurrence is one fused op (a metal kernel on MLX, a plain
@@ -362,6 +333,44 @@ func (d *GatedDeltaNet) scan(b engine.Backend, qkv, aProj, bProj engine.Tensor, 
 		ys = b.Reshape(ys, 1, B*S, d.VHeads, d.VDim)
 	}
 	return ys
+}
+
+// stackTails is the conversations' conv tails stacked in their order,
+// [B, K-1, convDim]: zeros for a conversation with none.
+func (d *GatedDeltaNet) stackTails(b engine.Backend, caches []*LinearCache) engine.Tensor {
+	convDim := 2*d.KHeads*d.KDim + d.VHeads*d.VDim
+	return stackRows(b, caches, func(c *LinearCache) engine.Tensor { return c.Conv }, func() engine.Tensor {
+		return b.FromFloats(make([]float32, (d.ConvK-1)*convDim), 1, d.ConvK-1, convDim)
+	})
+}
+
+// stackStates is the conversations' states stacked in their order,
+// [B, Hv, Dv, Dk]: zeros for a conversation with none.
+func (d *GatedDeltaNet) stackStates(b engine.Backend, caches []*LinearCache) engine.Tensor {
+	return stackRows(b, caches, func(c *LinearCache) engine.Tensor { return c.State }, func() engine.Tensor {
+		return b.FromFloats(make([]float32, d.VHeads*d.VDim*d.KDim), 1, d.VHeads, d.VDim, d.KDim)
+	})
+}
+
+// stackRows concatenates part of each cache along the first axis, zeros
+// for a cache that is nil or has no part.
+func stackRows(b engine.Backend, caches []*LinearCache, part func(c *LinearCache) engine.Tensor, zeros func() engine.Tensor) engine.Tensor {
+	var out engine.Tensor
+	for _, c := range caches {
+		var t engine.Tensor
+		if c != nil {
+			t = part(c)
+		}
+		if t == nil {
+			t = zeros()
+		}
+		if out == nil {
+			out = t
+		} else {
+			out = b.Concat(out, t, 0)
+		}
+	}
+	return out
 }
 
 // rowsOn are a batched step's rows on and off, [B, 1, 1, 1] each
