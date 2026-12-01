@@ -80,10 +80,26 @@ func (s *Server) chatBatched(ctx context.Context, b Batcher, msgs []llm.Message,
 // an RTX 5090) and the first steps decoded few rows. Not every one at once:
 // the 27B's 20th prefill beside 19 replies not yet in the batch's stacks
 // and pools found no room for 4.2 GB on a 32 GB card; 12 at once fit.
+//
+// Unset, it is what janis resolved for the model it opened
+// (llm.DefaultPrefillAll: 6 for the Qwen3.5 family on CUDA at 6 streams and
+// more), else 1. prefillAll 0 means unset.
 var prefillAll = func() int {
-	n, _ := strconv.Atoi(os.Getenv("JANIS_PREFILL_ALL"))
+	v, set := os.LookupEnv("JANIS_PREFILL_ALL")
+	if !set {
+		return 0
+	}
+	n, _ := strconv.Atoi(v)
 	return max(n, 1)
 }()
+
+// prefillAllNow is prefillAll, or the default resolved when it is unset.
+func prefillAllNow() int {
+	if prefillAll > 0 {
+		return prefillAll
+	}
+	return max(llm.DefaultPrefillAll(), 1)
+}
 
 // runBatch is the batch loop, on the engine thread. Each round it runs the
 // engine calls queued meanwhile (a new request's set-up among them, so it
@@ -122,7 +138,7 @@ func (s *Server) runBatch(b Batcher) {
 				// JANIS_PREFILL_ALL=N: up to N requests waiting that a
 				// slot can take start before the next step, so the batch
 				// changes once for them, not once a request.
-				for n := 1; n < prefillAll && len(replies) < b.Slots(); n++ {
+				for n := 1; n < prefillAllNow() && len(replies) < b.Slots(); n++ {
 					pc := s.nextWaiting(false)
 					if pc == nil {
 						break

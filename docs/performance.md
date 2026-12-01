@@ -350,6 +350,7 @@ What each flag did is in #113 and findings 42–54.
 | 76 | Recording the step at a join, not a plain step first, gains nothing measured | `JANIS_RECORD_AT_JOIN=1` (a throwaway build): the work after a join 71–99 ms plain + 28–32 recorded → 57–96 ms recorded; staggered 254.3 / 253.8 → 254.4 / 255.8 tok/s, burst 568.1 → 562.0 (r45). A join's step is the host building a forward of ~4,000 ops either way; a timed run put 50–80 ms of the plain step outside any flush (r44) | dropped |
 | 77 | A prompt is GPU-bound; decode replay is most of the engine's time | Go CPU profile, 30 s of staggered arrivals on main (r46): replayed steps 16.8 s, prompts 7.5 s (~375 ms each: the prompt's graph 6.4 s, its mark copied to host 0.75 s, Go recording its ops ~0.5 s), joins 1.6 s (`joinAhead`, mostly sweeping freed buffers), host sampling 1.0 s, the collector 4.2 s on other threads. Batch stats put a prompt at 455–577 ms against 340 ms of graph compute (r44); a CPU profile does not see a thread asleep in a device wait, so the rest is not attributed | principle 2.13; the gap wants a GPU timeline (nsys) |
 | 78 | A decode step's conv in one kernel a layer is 0.95 ms shorter, the same bits | `JANIS_GGML_CONV_UPDATE=1` (patch `conv-update.py`), one binary, the switch alternating on one host (r48): a 20-row step 23.85 / 24.20 → 22.97 / 23.17 ms, burst 599.7 / 588.8 → 612.0 / 607.3 tok/s, staggered 255.4 → 257.7 (step 19.71 → 19.02 ms). The op against the joined conv: the same bits, with rows in slots 0..3 and in permuted slots, the other slots untouched; 8 batched steps (plain, recorded, 6 replayed) the same logits and tails with and without it | #130 |
+| 79 | With no flag set janis now runs what the flags ran | the measured fast paths on by default for the Qwen3.5 family on CUDA (`defaults.go`); one host (r49): 20 streams 630.5 / 618.8 tok/s with no flag set, 623.9 / 617.1 with every flag set by hand; a 20-row step 22.70 / 23.13 against 22.95 / 23.15 ms; staggered 258.3 against 258.6 tok/s. `JANIS_GGML_TOPK=0 JANIS_GGML_CONV_UPDATE=0` set: 583.9 tok/s, the step 24.97 ms. 12 streams: 468.3 tok/s with no flag set (rows not kept stacked there), 314.6 with every fast path off, what `janis serve` did before | #131 |
 
 ## Against OpenRouter (ceilings, 16k context)
 
@@ -393,7 +394,7 @@ Measured on 1× RTX 5090, ~1,400-token prompts (2026-11-29):
 | 9 | ggml-cuda's pool of temporaries (finding 47) | give it back after a burst, or bound it |
 | 10 | The host's work between decode steps (findings 59, 60): the logits read done (`JANIS_GGML_TOPK`, #125, −0.7 ms a step) | the GPU busy as vLLM's: ~4.3 ms a step |
 | 12 | One kernel for a decode step's convolution: done opt-in (`JANIS_GGML_CONV_UPDATE=1`, finding 78), −0.95 ms a step; it addresses states by slot, as vLLM does: a slot pool would let a join write one row and move none (item 1c) | vLLM's `_causal_conv1d_update` 0.15 ms a step |
-| 11 | Defaults resolved from the host (`docs/flags.md`) | every measured fast path on where it was measured |
+| 11 | Defaults resolved from the host (`docs/flags.md`): done for the Qwen3.5 family on CUDA (finding 79); the crossover of `JANIS_MOVE_ROWS` and `JANIS_HOST_MARKS` between 12 and 16 streams from a sweep; other GPUs than the RTX 5090; Inkling's flags | every measured fast path on where it was measured |
 
 ## Operating notes
 

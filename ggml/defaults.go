@@ -1,0 +1,31 @@
+//go:build ggml
+
+package ggml
+
+import "strings"
+
+// IsCUDA reports whether the backend runs on an NVIDIA GPU (ggml-cuda), where
+// janis's fast paths were measured.
+func (b *Backend) IsCUDA() bool { return strings.HasPrefix(b.name, "CUDA") }
+
+// SetFastPath sets one of the switches this package reads from the
+// environment, for the graphs built from now on: the defaults janis resolves
+// at start (janis.Open). name is the env var; on its value when on.
+func SetFastPath(name string, on bool, n int) {
+	switch name {
+	case "JANIS_GGML_GQA_ROWS":
+		gqaRows = on
+	case "JANIS_GGML_GDN_INPLACE":
+		gdnInPlaceWanted = on
+	case "JANIS_GGML_FEWER_COPIES":
+		fewerCopies = on
+	case "JANIS_GGML_GDN_TILES":
+		gdnTiles = n
+	case "JANIS_GGML_TOPK":
+		TopKCandidates = n
+	case "JANIS_GGML_CONV_UPDATE":
+		convUpdateWanted = on
+	case "JANIS_PARALLEL_SAMPLE":
+		keepRowLogits = on
+	}
+}

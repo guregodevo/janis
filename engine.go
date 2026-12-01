@@ -176,6 +176,7 @@ func Open(modelDir string) (*Engine, error) {
 	}
 	e := &Engine{bk: newBackend(), mtype: cfg.ModelType, stops: map[int32]bool{}, vocab: cfg.Vocab, modelDir: modelDir, window: ContextLength(modelDir)}
 	b := e.bk
+	resolveFastPaths(b, cfg.ModelType)
 
 	st, err := safetensors.OpenModel(modelDir)
 	if err != nil {

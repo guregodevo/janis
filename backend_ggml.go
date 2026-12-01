@@ -7,4 +7,7 @@ import (
 	"github.com/guregodevo/janis/ggml"
 )
 
-func init() { ggmlBackend = func() engine.Backend { return ggml.New() } }
+func init() {
+	ggmlBackend = func() engine.Backend { return ggml.New() }
+	ggmlFastPath = ggml.SetFastPath
+}
