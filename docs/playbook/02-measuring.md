@@ -16,6 +16,7 @@
 | 2.10 | Measure a toolchain bump like any change. Go 1.25 → 1.26 changed nothing on the 27B; the bump was for fixes and the build it unblocked. | findings 58, 62 |
 | 2.11 | An A/B runs both builds on one host, back to back. An arm from another run, another branch or another host is not a baseline: a change looked +17% against another branch on another host and was +5.9% against main on its own. | finding 70 (r37, r38, r40) |
 | 2.12 | Stop a server by what it alone has (its port), and log which binary answered each arm. Servers stopped by a name the binaries did not carry: seven arms measured the first one. | finding 70 (r39) |
+| 2.13 | A CPU profile does not see a thread asleep in a device wait. Read time beyond a graph's compute as host work only once a GPU timeline or a profile accounts for it: a prompt's "~200 ms of host work" was, by profile, ~25 ms of Go and a wait the profile cannot place. | finding 77 (r44, r46) |
 
 ## Tools on a rented GPU host
 

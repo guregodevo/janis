@@ -42,6 +42,7 @@ Every model family janis serves (`qwen`, `qwen35`, `gemma`, `inkling2`, and the 
 | The CPU's `GATED_DELTA_NET` and `ggml_gated_delta_net` read no `op_params` | `ops.cpp`, `ggml.c` | A patch can switch the CUDA kernel by `op_params` (`gdn-inplace.py` uses [0], `gdn-tiles.py` [1]); an unpatched build ignores them. |
 | A `ggml_gallocr` whose reserve failed lays a graph out over no buffer if tried again | `ggml-alloc.c` | SIGSEGV; a retry takes a new allocator (finding 49). |
 | ggml-cuda's pool of temporaries keeps what it grew to | `ggml-cuda.cu` (pool) | 1.1 GB idle, 4.1 GB after 20 streams of the 27B, outside janis's buffers (finding 47). |
+| ggml-cuda's `TOP_K` sorts each whole row | `top-k.cu` | 1.26–1.49 ms for 20 rows of the 27B's 248,320 logits; `topk-select.py` selects by radix in 0.16–0.24 ms (#125, finding 75). |
 | Prefill attention without flash attention: `soft_max`, a QK gemm, f16↔f32 converts | `ggml.go` `SDPA` | 13.9 ms of the 27B's prefill against vLLM's 2.4 (finding 51). `JANIS_GGML_FLASH=1` is backend-wide and changes the value cache's layout. |
 
 ## Inkling 2 Mini on an RTX 5090 (2026-11-29)
@@ -73,7 +74,7 @@ Batched decode on pooled sliding rings is not always bit-identical to a step alo
 
 | Family | Batched decode | Measured share of the ceiling |
 |---|---|---|
-| `qwen35` (Qwen3.5, Qwen3.8) | yes (`qwen35.BatchDecoder`) | Qwen3.8-27B on an RTX 5090 (2026-11-29), ~1,400-token prompts: 1 stream 69%, 4 streams 52%, 12 streams 36% (312.8 tok/s, $0.435/M at $0.49/h); 16 out of memory (#95), 20 fit with `JANIS_MOVE_ROWS=1` (346.4 tok/s against 309.9 at 12 off on the same box, 2026-11-30). 16k prompts: 2 streams bf16, 4 with `JANIS_KV=q8_0` (docs/performance.md) |
+| `qwen35` (Qwen3.5, Qwen3.8) | yes (`qwen35.BatchDecoder`) | Qwen3.8-27B on an RTX 5090 (2026-11-29), ~1,400-token prompts: 1 stream 69%, 4 streams 52%, 12 streams 36% (312.8 tok/s, $0.435/M at $0.49/h); 16 out of memory (#95), 20 fit with `JANIS_MOVE_ROWS=1` (346.4 tok/s against 309.9 at 12 off on the same box, 2026-11-30); with the fast paths of `docs/flags.md` and `JANIS_GGML_TOPK=84`, ~1,100-token prompts: 588.6 tok/s at 20 (2026-12-01, r47), about 76% of vLLM 0.34.0's 771.9 on another host (r13). 16k prompts: 2 streams bf16, 4 with `JANIS_KV=q8_0` (docs/performance.md) |
 | `inkling2` (Inkling 2) | pooled rows, recorded (`JANIS_INKLING_ROWS=1`, #83); per-conversation rows without it (#75) | RTX 5090: 1 stream 18%; pooled 4 and 8 streams 25% (161, 196 tok/s); per-conversation 6%. With Q8_0 8-bit experts, flat convolutions and parallel sampling (opt-in): a decode step of 32 rows 45% (611 tok/s); the server's sweep at 32 requests 19% (258 tok/s), prefill and rows joining or ending the rest. With fixed rows and host marks (`JANIS_FIXED_ROWS=1 JANIS_INKLING_HOST_MARKS=1`): 32 requests 26% (349 tok/s, $0.40/M at $0.50/h), 40 requests 24% (373 tok/s, $0.37/M). With short dots and #92 (2026-11-29): 40 requests 30% (462.5 tok/s, $0.378/M at $0.63/h) |
 | `qwen` (Qwen3) | no | — |
 | `gemma` | no | — |
