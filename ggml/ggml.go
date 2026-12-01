@@ -204,7 +204,7 @@ type Backend struct {
 	// conversations of the 27B in memory, and 33 to 48 flushes moved the
 	// rows of each conversation that joined a batch (RTX 5090, 2026-12-01).
 	sweeping bool
-	flushes int
+	flushes  int
 	// lastBatch is what the last flush's batch took on the device, and how
 	// many of its results were held: what a test of the reuse reads.
 	lastBatch struct {
