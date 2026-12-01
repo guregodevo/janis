@@ -2,8 +2,6 @@ package llm
 
 import (
 	"fmt"
-
-	"github.com/guregodevo/janis/chat"
 )
 
 // HiddenStates is the residual stream of one prompt at its last positions.
@@ -35,7 +33,7 @@ func (e *Engine) Hidden(msgs []Message, effort, prefix string, layers []int, las
 			return HiddenStates{}, fmt.Errorf("hidden states: layer %d is not one of 0 to %d", l, n-1)
 		}
 	}
-	ids := e.tok.Encode(chat.ApplyTemplateEffort(e.mtype, msgs, effort) + prefix)
+	ids := e.tok.Encode(e.prompt(msgs, Options{ReasoningEffort: effort}) + prefix)
 	if len(ids) == 0 {
 		return HiddenStates{}, fmt.Errorf("hidden states: the prompt has no token")
 	}

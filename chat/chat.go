@@ -27,6 +27,24 @@ func qwenThinks(effort string) bool {
 	return true
 }
 
+// ThinkOpen is how Qwen3.5's own template ends the prompt of a turn that
+// thinks: the think block opened, so the reply starts inside it.
+const ThinkOpen = "<think>\n"
+
+// OpensThinking reports whether a turn's prompt ends with ThinkOpen, as the
+// family's chat_template.jinja writes it (Qwen3.5, a turn that thinks).
+// Left to the model, the 4B skipped the block in about half its replies.
+// JANIS_OPEN_THINK=0 leaves it to the model.
+func OpensThinking(modelType, effort string) bool {
+	return modelType == "qwen3_5" && qwenThinks(effort) && os.Getenv("JANIS_OPEN_THINK") != "0"
+}
+
+// SplitOpenedThinking is SplitThinking for a reply to a prompt that ended
+// with ThinkOpen: the reply starts inside the block.
+func SplitOpenedThinking(modelType, reply string) (text, reasoning string) {
+	return SplitThinking(modelType, "<think>"+reply)
+}
+
 // thinksInline reports whether a family writes its thinking in the reply,
 // as <think>…</think> before the answer (Qwen3, Qwen3.5).
 func thinksInline(modelType string) bool {

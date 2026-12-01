@@ -278,11 +278,35 @@ func Open(modelDir string) (*Engine, error) {
 
 // reply is the generated tokens as text, and the thinking apart: a
 // message of its own for Inkling 2, the <think> block for Qwen3.
-func (e *Engine) reply(ids []int32) (text, reasoning string) {
+func (e *Engine) reply(ids []int32, opened bool) (text, reasoning string) {
 	if e.ink == nil {
-		return chat.SplitThinking(e.mtype, e.tok.Decode(ids))
+		return e.splitThinking(e.tok.Decode(ids), opened)
 	}
 	return chat.InklingReply(ids, *e.ink, e.tok.Decode)
+}
+
+// splitThinking parts a reply's text into the answer and the thinking;
+// opened says the prompt ended inside the think block.
+func (e *Engine) splitThinking(reply string, opened bool) (text, reasoning string) {
+	if opened {
+		return chat.SplitOpenedThinking(e.mtype, reply)
+	}
+	return chat.SplitThinking(e.mtype, reply)
+}
+
+// opensThinking reports whether opts' prompt ends with the think block
+// opened. A forced tool call does not: its first token opens the call.
+func (e *Engine) opensThinking(opts Options) bool {
+	return !opts.ForceToolCall && chat.OpensThinking(e.mtype, opts.ReasoningEffort)
+}
+
+// prompt is msgs in the model's template, the assistant turn opened.
+func (e *Engine) prompt(msgs []Message, opts Options) string {
+	s := chat.ApplyTemplateEffort(e.mtype, msgs, opts.ReasoningEffort)
+	if e.opensThinking(opts) {
+		s += chat.ThinkOpen
+	}
+	return s
 }
 
 // tailDecoder is a reply's text as its tokens come, decoding the last few
@@ -465,6 +489,7 @@ func (e *Engine) sampleParams(opts Options, onDelta func(string)) (qwen.SamplePa
 		var gen []int32
 		var emitted, thought string
 		tail := tailDecoder{decode: e.tok.Decode}
+		opened := e.opensThinking(opts)
 		var ink inklingTail
 		if e.ink != nil {
 			ink = newInklingTail(*e.ink, e.tok.Decode)
@@ -472,12 +497,12 @@ func (e *Engine) sampleParams(opts Options, onDelta func(string)) (qwen.SamplePa
 		p.OnToken = func(tok int32) {
 			var full, thinking string
 			if e.ink == nil {
-				full, thinking = chat.SplitThinking(e.mtype, tail.add(tok))
+				full, thinking = e.splitThinking(tail.add(tok), opened)
 			} else if inkTail {
 				full, thinking = ink.add(tok)
 			} else {
 				gen = append(gen, tok)
-				full, thinking = e.reply(gen)
+				full, thinking = e.reply(gen, opened)
 			}
 			if onDelta != nil && len(full) > len(emitted) {
 				onDelta(full[len(emitted):])
@@ -571,7 +596,7 @@ func ContextLength(dir string) int {
 }
 
 func (e *Engine) chat(msgs []Message, opts Options, onDelta func(string), sess *qwen.Session) string {
-	ids := e.tok.Encode(chat.ApplyTemplateEffort(e.mtype, msgs, opts.ReasoningEffort))
+	ids := e.tok.Encode(e.prompt(msgs, opts))
 	var images [][]byte
 	for _, m := range msgs {
 		images = append(images, m.Images...)
@@ -581,7 +606,7 @@ func (e *Engine) chat(msgs []Message, opts Options, onDelta func(string), sess *
 	maxTok = e.replyBudget(opts, maxTok, len(ids))
 
 	out := e.generate(sess, ids, images, maxTok, p)
-	text, _ := e.reply(out)
+	text, _ := e.reply(out, e.opensThinking(opts))
 	return text
 }
 
