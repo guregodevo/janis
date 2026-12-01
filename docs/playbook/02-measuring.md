@@ -14,6 +14,8 @@
 | 2.8 | When a cost model and a measurement disagree by more than 2×, find why before changing the parts. Three changes aimed at the delta net's memory loads did nothing: the cost was instruction count. | finding 53 |
 | 2.9 | Count the host's calls on the device in one step before changing the step: what reads, writes and waits, and how often. The ~80 calls a step nsys counted were 54 embedding-row reads, 23 small writes and one logits read. | finding 60 (`JANIS_GGML_HOSTLOG=1`) |
 | 2.10 | Measure a toolchain bump like any change. Go 1.25 → 1.26 changed nothing on the 27B; the bump was for fixes and the build it unblocked. | findings 58, 62 |
+| 2.11 | An A/B runs both builds on one host, back to back. An arm from another run, another branch or another host is not a baseline: a change looked +17% against another branch on another host and was +5.9% against main on its own. | finding 70 (r37, r38, r40) |
+| 2.12 | Stop a server by what it alone has (its port), and log which binary answered each arm. Servers stopped by a name the binaries did not carry: seven arms measured the first one. | finding 70 (r39) |
 
 ## Tools on a rented GPU host
 

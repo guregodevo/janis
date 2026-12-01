@@ -198,6 +198,12 @@ type Backend struct {
 	// tracked is every tensor made since Open, weakly: Sweep frees the ones
 	// that are alive and not pinned; a collected one needs nothing.
 	tracked map[weak.Pointer[tensor]]struct{}
+	// sweeping is set while Sweep flushes: the batch holds only the pinned
+	// results, Sweep frees the others after it. Without it, a flush over
+	// reuseAbove ran the collector to learn the same: 7 ms a flush with 20
+	// conversations of the 27B in memory, and 33 to 48 flushes moved the
+	// rows of each conversation that joined a batch (RTX 5090, 2026-12-01).
+	sweeping bool
 	flushes int
 	// lastBatch is what the last flush's batch took on the device, and how
 	// many of its results were held: what a test of the reuse reads.
@@ -1039,7 +1045,9 @@ func (b *Backend) flushLocked() {
 	for _, p := range pending {
 		total += p.bytes
 	}
-	if !check && total >= reuseAbove {
+	// A sweep's flush knows what is held without the collector: Sweep frees
+	// every result not pinned right after it, so those are temporaries.
+	if !check && !b.sweeping && total >= reuseAbove {
 		runtime.GC()
 	}
 	live := make([]*tensor, 0, len(pending))
@@ -1048,7 +1056,7 @@ func (b *Backend) flushLocked() {
 		if t == nil {
 			t = p.wp.Value()
 		}
-		if t != nil {
+		if t != nil && (check || !b.sweeping || t.pin) {
 			live = append(live, t)
 			// A backend's op fusion (ggml-cuda folds a SiLU into the
 			// multiply after it, a matmul into the add after it) skips
@@ -1523,7 +1531,12 @@ func (b *Backend) Unpin(ts ...engine.Tensor) {
 
 // Sweep frees every tracked tensor that is not pinned: a step's temporaries.
 func (b *Backend) Sweep() {
-	b.flush()
+	b.mu.Lock()
+	b.sweeping = true
+	func() {
+		defer func() { b.sweeping = false; b.mu.Unlock() }()
+		b.flushLocked()
+	}()
 	if prof {
 		profPrint()
 	}

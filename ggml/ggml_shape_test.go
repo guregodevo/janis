@@ -637,3 +637,47 @@ func TestALayersKeysAndValuesGetTheSameRoom(t *testing.T) {
 		t.Errorf("room for %d tokens: the reservation was not cut", kc.cap)
 	}
 }
+
+// A SWEEP'S BATCH HOLDS ONLY THE PINNED RESULTS. 200 results of 1 MiB, every
+// one still held by the caller, the last pinned: Sweep frees the others right
+// after its flush, so the batch lays them out as temporaries, without asking
+// the collector (a collection cost 7 ms with 20 conversations of the 27B in
+// memory, 2026-12-01). Floats in its place gives each held result its own.
+// With engine.MoveRows, as the rows a batch moves are pinned (qwen.Mover).
+func TestASweepsBatchHoldsOnlyThePinnedResults(t *testing.T) {
+	g := New()
+	defer g.Close()
+	x := g.FromFloats(rnd(512*512, 41), 512, 512) // 1 MiB
+	chain := func() []engine.Tensor {
+		ys := []engine.Tensor{x}
+		for i := 0; i < 200; i++ {
+			ys = append(ys, g.SiLU(ys[len(ys)-1]))
+		}
+		return ys
+	}
+	saved := engine.MoveRows
+	engine.MoveRows = true // Pin records the copy into the result's own buffer; the flush is Sweep's
+	defer func() { engine.MoveRows = saved }()
+	first := chain()
+	want := g.Floats(first[len(first)-1])
+	read := g.lastBatch
+	runtime.KeepAlive(first)
+	ys := chain()
+	g.Pin(ys[len(ys)-1])
+	g.Sweep()
+	swept := g.lastBatch
+	got := g.Floats(ys[len(ys)-1])
+	t.Logf("read: %d results, %d held, %.1f MiB; swept: %d results, %d held, %.1f MiB", read.results, read.held, float64(read.bytes)/(1<<20), swept.results, swept.held, float64(swept.bytes)/(1<<20))
+	if read.held < 200 {
+		t.Errorf("a read held %d of the 200 results the caller holds", read.held)
+	}
+	if swept.held > 1 || swept.bytes > 16<<20 {
+		t.Errorf("a sweep held %d results in %.1f MiB: the unpinned ones are freed after it", swept.held, float64(swept.bytes)/(1<<20))
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("value %d: %v swept, %v read", i, got[i], want[i])
+		}
+	}
+	runtime.KeepAlive(ys)
+}
