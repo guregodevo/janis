@@ -195,6 +195,10 @@ type Backend struct {
 	// result depends on through the graph. extraDeps keeps what they read.
 	extra     []*C.struct_ggml_tensor
 	extraDeps []*tensor
+	// copyCtx and copyLast: the recording context copyLog counts in and the
+	// last node it counted there (JANIS_GGML_COPYLOG=1); newRec resets them.
+	copyCtx  *C.struct_ggml_context
+	copyLast *C.struct_ggml_tensor
 	// tracked is every tensor made since Open, weakly: Sweep frees the ones
 	// that are alive and not pinned; a collected one needs nothing.
 	tracked map[weak.Pointer[tensor]]struct{}
@@ -263,6 +267,8 @@ func (b *Backend) newRec() {
 	}
 	b.rec = C.janis_ctx(C.size_t(C.ggml_tensor_overhead())*C.size_t(n) + C.ggml_graph_overhead_custom(C.size_t(n), false))
 	b.recCap = n
+	// A new context can take a freed one's address: copyLog starts over in it.
+	b.copyCtx, b.copyLast = b.rec, nil
 }
 
 // New opens the CPU backend, or a GPU one when JANIS_GGML_DEVICE=gpu and a
@@ -966,6 +972,9 @@ func (b *Backend) op(dt engine.DType, shape []int, inputs []*tensor, fn func(ctx
 		b.newRec()
 	}
 	node := fn(b.rec)
+	if copyLog {
+		b.copyLast = countCopies(b.rec, b.copyLast)
+	}
 	out := &tensor{t: node, shape: append([]int(nil), shape...), dt: dt}
 	if check {
 		_, file, line, _ := runtime.Caller(1)

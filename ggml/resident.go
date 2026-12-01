@@ -186,7 +186,7 @@ func (b *Backend) LogResident(after string) {
 
 // logResident arms the timer. Called at every flush.
 func (b *Backend) logResident() {
-	if !memLog {
+	if !memLog && !copyLog {
 		return
 	}
 	residentTimer.Lock()
@@ -199,8 +199,11 @@ func (b *Backend) logResident() {
 		b.mu.Lock()
 		closed := b.be == nil
 		b.mu.Unlock()
-		if !closed {
+		if !closed && memLog {
 			fmt.Fprintf(os.Stderr, "ggml resident: %s\n", b.Resident())
+		}
+		if !closed && copyLog {
+			fmt.Fprintf(os.Stderr, "ggml copies: %s\n", CopiesReport())
 		}
 	})
 }
