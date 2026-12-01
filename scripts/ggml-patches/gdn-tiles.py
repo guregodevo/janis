@@ -1,0 +1,170 @@
+#!/usr/bin/env python3
+"""gdn-tiles.py LLAMA_SRC_DIR: ggml-cuda's GATED_DELTA_NET reads a tile of tokens' q, k, v, g and beta into
+shared memory once a block when the node's op_params[1] is 1, and steps through them from there. The
+kernel as it is gives each warp one column of a head's state and reads every token's q and k from
+global memory in the token loop: a prefill of the 27B (1,124 tokens) spent 48.9 of 365.8 ms of
+kernels there, about 1 ms a layer, on an RTX 5090 (vLLM's chunked kernel: 7.8 ms). Each warp here
+keeps two columns, so their reductions overlap, and a block holds 16 columns, so the eight blocks of
+a head read its q and k from global memory eight times rather than 32. Every column does the same
+arithmetic in the same order as before: the results are the same bits. S_v 128 and no KDA only;
+op_params[1] 0, the default, runs the kernel as it was. Applied after gdn-inplace.py. Idempotent."""
+import pathlib, sys
+
+p = pathlib.Path(sys.argv[1]) / "ggml/src/ggml-cuda/gated_delta_net.cu"
+s = p.read_text()
+MARK = "// janis: gdn-tiles"
+if MARK in s:
+    sys.exit(0)
+if "// janis: gdn-inplace" not in s:
+    sys.exit("gdn-tiles: apply gdn-inplace.py first")
+
+def edit(old, new):
+    global s
+    if s.count(old) != 1:
+        sys.exit(f"gdn-tiles: not found once: {old[:80]!r}")
+    s = s.replace(old, new)
+
+KERNEL = MARK + r'''
+// A block: NW warps of CPW columns each, for one head of one sequence; TT tokens a tile.
+template <int S_v, int NW, int CPW, int TT>
+__global__ void __launch_bounds__(32 * NW, 1)
+gated_delta_net_tiled_cuda(const float * q, const float * k, const float * v, const float * g,
+                           const float * beta, const float * curr_state, float * dst, float * state_out,
+                           int64_t H, int64_t n_tokens, int64_t n_seqs,
+                           int64_t sq1, int64_t sq2, int64_t sq3, int64_t sv1, int64_t sv2, int64_t sv3,
+                           int64_t sb1, int64_t sb2, int64_t sb3,
+                           const uint3 neqk1_magic, const uint3 rq3_magic, float scale) {
+    constexpr int warp_size     = 32;
+    constexpr int rows_per_lane = S_v / warp_size;
+    constexpr int COLS          = NW * CPW;
+    static_assert(S_v % warp_size == 0, "S_v must be a multiple of 32");
+
+    __shared__ float sq[TT][S_v];
+    __shared__ float sk[TT][S_v];
+    __shared__ float sv[TT][COLS];
+    __shared__ float sg[TT];
+    __shared__ float sb[TT];
+
+    const uint32_t h_idx    = blockIdx.x;
+    const uint32_t sequence = blockIdx.y;
+    const int      lane     = threadIdx.x;
+    const int      warp     = threadIdx.y;
+    const int      tid      = warp * warp_size + lane;
+    const int      col0     = blockIdx.z * COLS;
+
+    const uint32_t iq1 = fastmodulo(h_idx, neqk1_magic);
+    const uint32_t iq3 = fastdiv(sequence, rq3_magic);
+
+    const int64_t attn_score_elems = S_v * H * n_tokens * n_seqs;
+    float *       attn_data        = dst + (sequence * n_tokens * H + h_idx) * S_v;
+    const int64_t state_offset     = (sequence * H + h_idx) * S_v * S_v;
+    float *       state            = (state_out ? state_out : dst + attn_score_elems) + state_offset;
+    const float * cs               = curr_state + state_offset;
+
+    // state is stored transposed: M[col][i] = S[i][col], row col is contiguous
+    float s_shard[CPW][rows_per_lane];
+#pragma unroll
+    for (int c = 0; c < CPW; c++) {
+        const int col = col0 + warp * CPW + c;
+#pragma unroll
+        for (int r = 0; r < rows_per_lane; r++) {
+            s_shard[c][r] = cs[col * S_v + r * warp_size + lane];
+        }
+    }
+
+    for (int64_t t0 = 0; t0 < n_tokens; t0 += TT) {
+        const int nt = (int) min((int64_t) TT, n_tokens - t0);
+        __syncthreads();
+        for (int idx = tid; idx < nt * S_v; idx += NW * warp_size) {
+            const int     tt  = idx / S_v;
+            const int     i   = idx % S_v;
+            const int64_t off = iq3 * sq3 + (t0 + tt) * sq2 + iq1 * sq1 + i;
+            sq[tt][i] = q[off];
+            sk[tt][i] = k[off];
+        }
+        for (int idx = tid; idx < nt * COLS; idx += NW * warp_size) {
+            const int tt = idx / COLS;
+            const int c  = idx % COLS;
+            sv[tt][c] = v[sequence * sv3 + (t0 + tt) * sv2 + h_idx * sv1 + col0 + c];
+        }
+        for (int tt = tid; tt < nt; tt += NW * warp_size) {
+            const int64_t off = sequence * sb3 + (t0 + tt) * sb2 + h_idx * sb1;
+            sg[tt] = g[off];
+            sb[tt] = beta[off];
+        }
+        __syncthreads();
+
+        for (int tt = 0; tt < nt; tt++) {
+            float k_reg[rows_per_lane];
+            float q_reg[rows_per_lane];
+#pragma unroll
+            for (int r = 0; r < rows_per_lane; r++) {
+                k_reg[r] = sk[tt][r * warp_size + lane];
+                q_reg[r] = sq[tt][r * warp_size + lane];
+            }
+            const float g_val    = expf(sg[tt]);
+            const float beta_val = sb[tt];
+
+            float kv_col[CPW];
+#pragma unroll
+            for (int c = 0; c < CPW; c++) {
+                float kv_shard = 0.0f;
+#pragma unroll
+                for (int r = 0; r < rows_per_lane; r++) {
+                    kv_shard += s_shard[c][r] * k_reg[r];
+                }
+                kv_col[c] = warp_reduce_sum<warp_size>(kv_shard);
+            }
+            float attn_partial[CPW];
+#pragma unroll
+            for (int c = 0; c < CPW; c++) {
+                const float delta_col = (sv[tt][warp * CPW + c] - g_val * kv_col[c]) * beta_val;
+                attn_partial[c] = 0.0f;
+#pragma unroll
+                for (int r = 0; r < rows_per_lane; r++) {
+                    s_shard[c][r]    = g_val * s_shard[c][r] + k_reg[r] * delta_col;
+                    attn_partial[c] += s_shard[c][r] * q_reg[r];
+                }
+            }
+#pragma unroll
+            for (int c = 0; c < CPW; c++) {
+                const float attn_col = warp_reduce_sum<warp_size>(attn_partial[c]);
+                if (lane == 0) {
+                    attn_data[(t0 + tt) * S_v * H + col0 + warp * CPW + c] = attn_col * scale;
+                }
+            }
+        }
+    }
+
+#pragma unroll
+    for (int c = 0; c < CPW; c++) {
+        const int col = col0 + warp * CPW + c;
+#pragma unroll
+        for (int r = 0; r < rows_per_lane; r++) {
+            state[col * S_v + r * warp_size + lane] = s_shard[c][r];
+        }
+    }
+}
+
+'''
+
+edit('''template <bool KDA>
+static void launch_gated_delta_net(''', KERNEL + '''template <bool KDA>
+static void launch_gated_delta_net(''')
+
+edit('''    if (kda) {
+        launch_gated_delta_net<true>(''', '''    if (!kda && S_v == 128 && ggml_get_op_params_i32(dst, 1) == 1 &&
+        ggml_cuda_info().devices[ggml_cuda_get_device()].warp_size == 32) {
+        constexpr int NW = 8, CPW = 2, TT = 32;
+        dim3 grid_dims(H, n_seqs, 128 / (NW * CPW));
+        dim3 block_dims(32, NW, 1);
+        gated_delta_net_tiled_cuda<128, NW, CPW, TT><<<grid_dims, block_dims, 0, stream>>>(
+            q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_out, H, n_tokens, n_seqs,
+            sq1, sq2, sq3, sv1, sv2, sv3, sb1, sb2, sb3,
+            init_fastdiv_values(neqk1), init_fastdiv_values(rq3), scale);
+        return;
+    }
+    if (kda) {
+        launch_gated_delta_net<true>(''')
+p.write_text(s)
+print("gdn-tiles: patched", p)

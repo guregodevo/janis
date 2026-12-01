@@ -3454,6 +3454,7 @@ func (b *Backend) GatedDeltaScan(q, k, v, g, beta, state engine.Tensor) (engine.
 		if inPlace {
 			r.op_params[0] = 1 // the new state into ts (gdnInPlace)
 		}
+		gdnTiled(r, T)
 		return r
 	})
 	y := b.Reshape(b.Slice(res, 0, 0, T*B), B, T, Hv, Dv)
@@ -3513,6 +3514,7 @@ func (b *Backend) GatedDeltaConvScan(conv, logG, beta, state engine.Tensor, Hk, 
 		if inPlace {
 			r.op_params[0] = 1 // the new state into ts (gdnInPlace)
 		}
+		gdnTiled(r, T)
 		return r
 	})
 	y := b.Reshape(b.Slice(res, 0, 0, T*B), B, T, Hv, D)
