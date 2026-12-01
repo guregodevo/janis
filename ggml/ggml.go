@@ -743,6 +743,14 @@ func (b *Backend) newFrom(dt engine.DType, shape []int, raw unsafe.Pointer, size
 	return out
 }
 
+// Zeros is a tensor of zeros made on the device: a memset, no host copy
+// (engine.Zeroer).
+func (b *Backend) Zeros(dt engine.DType, shape ...int) engine.Tensor {
+	t := b.newFrom(dt, shape, nil, 0)
+	C.ggml_backend_tensor_memset(t.t, 0, 0, C.ggml_nbytes(t.t))
+	return t
+}
+
 // newWeight is a pinned weight of a ggml type (a repacked quantized one),
 // filled from raw.
 func (b *Backend) newWeight(typ C.enum_ggml_type, shape []int, raw []byte, what string) *tensor {
