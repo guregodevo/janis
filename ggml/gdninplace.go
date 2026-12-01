@@ -25,7 +25,9 @@ var gdnInPlaceWanted = os.Getenv("JANIS_GGML_GDN_INPLACE") == "1"
 // reads its tokens' q, k, v, g and beta from shared memory, a tile at a
 // time, where the backend's ggml does it (scripts/ggml-patches/gdn-tiles.py):
 // the same results. 1 is the layout used; 2-5 other block layouts, for
-// measuring. ggml without the patch, the CPU's among them, ignores it.
+// measuring; 6 and 7 a column's rows held in 4 or 8 lanes, summed in
+// another order (results within rounding of the kernel's). ggml without
+// the patch, the CPU's among them, ignores it.
 var gdnTiles = func() int {
 	n, _ := strconv.Atoi(os.Getenv("JANIS_GGML_GDN_TILES"))
 	return n

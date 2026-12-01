@@ -10,7 +10,7 @@ import (
 )
 
 // THE GATED DELTA NET'S TIME AT THE 27B'S SIZES, the kernel as it was and
-// each tiled layout (JANIS_GGML_GDN_TILES=1-5): 48 value heads of 128, a
+// tiled layouts (JANIS_GGML_GDN_TILES=1, 4, 6, 7): 48 value heads of 128, a
 // 1,124-token prompt. Ten scans run one after another, each on the state
 // the last gave, and only the last state is read back, so the time is the
 // kernels'. For a profiler (ncu) more than a verdict: it checks nothing.
@@ -33,7 +33,7 @@ func TestTheGatedDeltaNetTimeAtThe27BsSizes(t *testing.T) {
 	v, gt, bt := b.FromFloats(rnd(T*Hv*D, 75), 1, T, Hv, D), b.FromFloats(g, 1, T, Hv), b.FromFloats(bb, 1, T, Hv)
 	st0 := b.FromFloats(rnd(Hv*D*D, 76), 1, Hv, D, D)
 	defer func(was int) { gdnTiles = was }(gdnTiles)
-	for _, layout := range []int{0, 1, 2, 3, 4, 5, 0, 1} {
+	for _, layout := range []int{0, 1, 4, 6, 7, 0, 6, 7} {
 		gdnTiles = layout
 		t0 := time.Now()
 		st := st0
