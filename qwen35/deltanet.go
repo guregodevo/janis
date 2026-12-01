@@ -428,9 +428,13 @@ func (d *GatedDeltaNet) stackStates(b engine.Backend, caches []*LinearCache) eng
 }
 
 // stackRows concatenates part of each cache along the first axis, zeros
-// for a cache that is nil or has no part.
+// for a cache that is nil or has no part. Pairs are joined, then pairs of
+// pairs: each row is copied about log2(B) times. Joined one after another,
+// the first row was copied B-1 times and B rows about B²/2 in all: 196 GB
+// of copies in 53 s of staggered arrivals of the 27B at up to 20 rows
+// (RTX 5090, 2026-12-01, JANIS_GGML_COPYLOG=1).
 func stackRows(b engine.Backend, caches []*LinearCache, part func(c *LinearCache) engine.Tensor, zeros func() engine.Tensor) engine.Tensor {
-	var out engine.Tensor
+	rows := make([]engine.Tensor, 0, len(caches))
 	for _, c := range caches {
 		var t engine.Tensor
 		if c != nil {
@@ -439,13 +443,22 @@ func stackRows(b engine.Backend, caches []*LinearCache, part func(c *LinearCache
 		if t == nil {
 			t = zeros()
 		}
-		if out == nil {
-			out = t
-		} else {
-			out = b.Concat(out, t, 0)
-		}
+		rows = append(rows, t)
 	}
-	return out
+	for len(rows) > 1 {
+		next := rows[:0:0]
+		for i := 0; i+1 < len(rows); i += 2 {
+			next = append(next, b.Concat(rows[i], rows[i+1], 0))
+		}
+		if len(rows)%2 == 1 {
+			next = append(next, rows[len(rows)-1])
+		}
+		rows = next
+	}
+	if len(rows) == 0 {
+		return nil
+	}
+	return rows[0]
 }
 
 // rowsOn are a batched step's rows on and off, [B, 1, 1, 1] each
