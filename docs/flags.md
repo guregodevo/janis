@@ -1,0 +1,47 @@
+# Flags: what each fast path does, what it measured, and its default
+
+Every `JANIS_*` switch of a fast path, with the measurement behind it. `AGENTS.md` rule 9: a fast path is on by default once measured on a GPU, with an env var to turn it off; an unmeasured one is opt-in. The proposed default is resolved when janis starts, from the host: the backend (CUDA, Metal, CPU), whether janis's ggml patches are in the build (a probe, as `GDN_INPLACE` does), and the card's free memory against `JANIS_PARALLEL`. Setting a flag to `1` or `0` overrides it.
+
+Numbers: Qwen3.8-27B 4-bit on an RTX 5090 unless the row names Inkling 2 Mini; findings are in `docs/performance.md`.
+
+## Qwen3.5 family and the ggml backend
+
+| Flag | What it does | Measured | Same bits | Today | Proposed default |
+|---|---|---|---|---|---|
+| `JANIS_PARALLEL_SAMPLE=1` | samples a step's rows on every core, not in turn | 20 streams 351.1 → 373.7 tok/s, 12 streams 300.6 → 320.3 (2026-11-30); Inkling 107 → 62 ms a step at 32 rows (finding 23) | yes (`TestRowsDrawnInParallelAreTheRowsDrawnInTurn`) | off | on, every backend (host only) |
+| `JANIS_GGML_GQA_ROWS=1` | a pool's attention reads each key once for the query heads that share it | 20 streams 425.5 → 449.7 tok/s (#113) | batched = alone (aeda6a3) | off | on, CUDA |
+| `JANIS_FUSE_PROJ=1` | a layer's projections of one input in one matmul (~500 → ~260 a step) | 20 streams 308.4 → 327.7 tok/s (#113) | exact on the CPU tests | off | on, CUDA |
+| `JANIS_GGML_GDN_INPLACE=1` | a recorded step's delta net writes its state in place (patch `gdn-inplace.py`) | 20 streams 376.7 → 404.3 tok/s; 3.0 GB of copies a step gone (#113) | yes | off | on when the probe finds the patch |
+| `JANIS_GGML_FEWER_COPIES=1` | the delta net reads q, k, v, the conv's input and the gate where they lie | prefill 438 → 426 ms, strided copies 17.6 → 8.3 ms (r28, branch `chunked-gdn` for the conv and gate); decode +0.2–1% (#113) | yes (CUDA test) | off | on, CUDA |
+| `JANIS_MOVE_ROWS=1` | rows stay stacked when a reply joins or ends | 16 and 20 streams fit where they ran out of memory; 12 streams 309.9 → 302.5 tok/s (#100) | yes | off | on, CUDA, when `JANIS_PARALLEL` ≥ 16 (the crossover not measured yet) |
+| `JANIS_HOST_MARKS=1` | a recurrent layer's prompt mark in host memory | 20-stream peak 31.7 → 27.5 GB; 24 streams fit (582.2 tok/s); 20 streams −2.6% (finding 46) | yes | off | on, CUDA, when the marks (streams × 149.6 MiB on the 27B) would take a set share of free memory (the share not measured yet) |
+| `JANIS_PREFILL_ALL=N` | up to N waiting requests begin before the next step | N=6: 20 streams 447.5 → 522.5 tok/s, last first token 14.1 → 11.0 s; all 20 ran out of memory before host marks (findings 44, 45) | yes | 1 | 6, CUDA, when `JANIS_PARALLEL` ≥ 6 |
+| `JANIS_GGML_GDN_TILES=6` | the delta net over a prompt, 4 lanes a state column (patch `gdn-tiles.py`, branch `chunked-gdn`) | delta net 47.5 → 25.8 ms a prompt, prefill 424 → 404 ms (finding 54) | no: KL to the kernel 0.003–0.03 nats, within the noise floor (layouts 6 against 7: 0.004–0.012); README perplexity 5.0949 against 5.1105 (r28) | off | on, CUDA with the patch and 32-wide warps, once merged |
+| `JANIS_GGML_GDN_TILES=1-5`, `7` | other layouts of the same kernel | 1–5: the kernel's bits, 1.09–1.47 ms a scan, no gain; 7: 1.00 ms | 1–5 yes, 7 no | off | for measuring only |
+
+## Inkling 2 family
+
+| Flag | What it does | Measured | Same bits | Today | Proposed default |
+|---|---|---|---|---|---|
+| `JANIS_GGML_SHORTDOTS=1` | dots of ~8 as products and adds, not a warp an element | prefill −21%, 40 streams +10% (#91, finding 34) | no: ggml's dot uses FMA | off | to review: needs a quality figure (rule 9, playbook 7.6) |
+| `JANIS_GGML_FLATCONV=1` | the conv's taps summed as ggml-cuda's `sum_rows` does | part of 69.6 → 52.4 ms a step at 32 rows (finding 21) | yes, by construction | off | to review |
+| `JANIS_FIXED_ROWS=1`, `JANIS_INKLING_HOST_MARKS=1` | rows kept in place across joins; sliding windows of marks in host memory | joins and ends 26.1 → 3.6 s at 32 streams, 272.5 → 348.6 tok/s (#90) | yes | off | to review |
+| `JANIS_GGML_MXFP8=q8_0` | 8-bit float experts as Q8_0 | −3.6 GB idle; off by 0.54–0.59% of the weights' norm (finding 12) | no | off | opt-in: no quality figure |
+
+## Debug switches (no default to choose)
+
+| Flag | Prints |
+|---|---|
+| `JANIS_GGML_MEMLOG=1` | what device memory each buffer holds (`ggml resident`) |
+| `JANIS_GGML_COPYLOG=1` | the bytes each backend method copies, by call site (branch `host-paths`) |
+| `JANIS_GGML_HOSTLOG=1` | the host's reads, writes and waits on the device, by call site, with time, every 10 s (branch `host-paths`) |
+| `JANIS_PPROF=ADDR` | Go's profiles over HTTP (branch `host-paths`) |
+| `JANIS_PREFILL_TRACE=1`, `JANIS_BATCH_STATS=1`, `JANIS_GGML_TIMING=1` | where a prefill's and a step's wall time goes |
+
+## Before a default changes
+
+| Check | Why |
+|---|---|
+| One GPU run with no `JANIS_*` set matches the run with the flags set (tok/s, the GPU tests) | the resolution picks what was measured |
+| The Mac (MLX) and CPU tests unchanged | nothing was measured there; the defaults leave them as they are |
+| A threshold (streams, memory share) comes from a sweep across it | `MOVE_ROWS` lost 2.4% at 12 streams; `HOST_MARKS` 2.6% at 20 |

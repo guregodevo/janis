@@ -12,6 +12,8 @@
 | 2.6 | Check in the trace or log that the new path ran. A flag the build ignores measures the old code. | finding 56 (r26: "layout 6" ran the old kernel, nsys showed `gated_delta_net_cuda`) |
 | 2.7 | Time a kernel on its own at the model's sizes, chaining runs and reading back only the end. A read-back of the outputs can be larger than the kernel. | r24: 27 MB read back hid the kernel; r25: ten scans chained through their state |
 | 2.8 | When a cost model and a measurement disagree by more than 2×, find why before changing the parts. Three changes aimed at the delta net's memory loads did nothing: the cost was instruction count. | finding 53 |
+| 2.9 | Count the host's calls on the device in one step before changing the step: what reads, writes and waits, and how often. The ~80 calls a step nsys counted were 54 embedding-row reads, 23 small writes and one logits read. | finding 60 (`JANIS_GGML_HOSTLOG=1`) |
+| 2.10 | Measure a toolchain bump like any change. Go 1.25 → 1.26 changed nothing on the 27B; the bump was for fixes and the build it unblocked. | findings 58, 62 |
 
 ## Tools on a rented GPU host
 
@@ -21,6 +23,7 @@
 | ncu | no on vast | `ERR_NVGPUCTRPERM` (finding 55): time variants of the kernel instead |
 | `JANIS_GGML_MEMLOG=1` | yes | `ggml resident` lines: what each buffer holds, and how much of the device is outside janis's buffers |
 | `JANIS_PREFILL_TRACE=1`, `JANIS_BATCH_STATS=1`, `JANIS_GGML_TIMING=1` | yes | where a prefill's and a step's wall time goes |
+| `JANIS_GGML_COPYLOG=1`, `JANIS_GGML_HOSTLOG=1`, `JANIS_PPROF=ADDR` (branch `host-paths`) | yes | copy bytes by call site; host reads, writes, waits and their time by call site; Go's profiles |
 | `nvidia-smi -lms 500` | yes | peak memory over a run |
 
 ## Traps met

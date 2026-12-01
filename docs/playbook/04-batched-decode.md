@@ -12,6 +12,7 @@
 | 4.6 | Sample the B rows in parallel on the host. | finding 23: 107 → 62 ms a step at 32 rows |
 | 4.7 | Keep rows where they are when a reply joins or ends. Each change that takes every row back costs ~0.5 s. | finding 24; `JANIS_MOVE_ROWS=1`, fixed rows |
 | 4.8 | A kernel picked by batch size can break "alone equals batched". Test it on each backend, and hold such paths to rounding with the reason. | `AGENTS.md` rule 15; finding 22 |
+| 4.9 | A decode step's lookups belong where the step runs. janis reads each token's embedding row from the device, dequantizes it on the host and writes it back: 54 reads a 20-row step, each a wait; vLLM looks it up on the GPU. | finding 60 (the cost counted; the fix not measured yet) |
 
 ## What did not work
 

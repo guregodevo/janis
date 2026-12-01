@@ -314,6 +314,13 @@ What each flag did is in #113 and findings 42–54.
 | 55 | ncu cannot read the GPU's counters on a vast host | `ERR_NVGPUCTRPERM` (r25) | nsys (no counters needed) and timed variants |
 | 56 | hyperscalr resolves a branch through the GitHub API | seconds after a push it gave the previous head: r26 built 335aa57, not 1f9bccc | pin the commit (`--janis-ref <sha>`); read the manifest's janis line before the results |
 | 57 | A host can fail janis's setup for reasons of its own | one RTX 5090 host reached neither go.dev nor proxy.golang.org; an RTX 3060 host's Pentium G5420 has no AVX and janis stops with SIGILL as ggml loads | replace the host; hyperscalr #25 installs a release without Go |
+| 58 | A newer Go makes janis no faster | the same commit (015a3ab) with Go 1.25.0 and 1.26.0, RTX 5090: prefill 433 / 432 ms, 20 streams 549.6 / 554.8 tok/s, replayed step 24.7–25.3 ms both; `GODEBUG=gctrace=1`: 468 collections a sweep, 0% of the CPU (r29) | the bump is for fixes, not speed (#119) |
+| 59 | A replayed 20-row decode step leaves the GPU idle ~4.3 ms; vLLM's leaves it ~0 | janis 25.3 ms wall, 21.0 ms of kernels; vLLM 19.4 ms wall, 19.6 ms of kernels. Kernels a step: matmul 15.2 against 13.7 (Marlin and a bf16 head), delta net 2.49 against 2.45, copies 1.5 against 0.1 (nsys, the same host, r30) | finding 60 |
+| 60 | The idle is the host's calls and its Go work between steps | a replayed step: 54 reads of embedding rows (`dequantRows`: words, scales, biases a token, dequantized on the host), 23 int32 writes, 2 float writes, one 19.4 MB read of every row's logits (`JANIS_GGML_HOSTLOG=1`, r31); nsys put ~1.4 ms of the step in these copies (r30) | open: the Go work measured next (`JANIS_PPROF`) |
+| 61 | A burst's wall time is the last first token plus its steps | 20 streams of 1,024 tokens: vLLM 6.4 s + 1,024 × 19.4 ms = 26.3 s against 26.4 measured; janis 10.3 s + 1,024 × 25.3 ms = 36.2 s against 36.4 (r30, r31) | prompt chunks mixed into decode steps would not shorten a burst; prefill speed and the step do. Staggered arrivals measured apart (r33) |
+| 62 | Every current Go refuses the tokenizer archive | Go 1.26.11 and 1.27.4: `disallowed LTO section ".llvmbc"` (Linux), `__LLVM,__bitcode` (macOS) in daulet/tokenizers' prebuilt v1.27.0; rebuilt with `-Cembed-bitcode=no` it kept 270 of 646 objects' bitcode | #119: the build script strips the sections; README.md's 7,240 token ids the same |
+| 63 | A strided concat costs about what the strided copy it replaced did | the conv's join read in place: `cpy_scalar` 17.6 → 8.3 ms a prompt, `concat_f32_non_cont` 1.4 → 5.6 ms (r28) | the conv tail kept in the layout the conv reads, no join |
+| 64 | Attention now makes most of the 27B's prompt copies | `JANIS_GGML_COPYLOG=1`, 6 prompts of 1,118 tokens with the delta net's paths in place: 38.2 GB, the conv's join 12.7 GB (33%), attention's q/k/v cut, transposes, rope, slices and SDPA 24.5 GB (64%) (r29) | open: attention's layouts |
 
 ## Against OpenRouter (ceilings, 16k context)
 
@@ -355,6 +362,8 @@ Measured on 1× RTX 5090, ~1,400-token prompts (2026-11-29):
 | 7 | Repack the weights at load (finding 38) | no ~26 s first request, no ~30 GB peak |
 | 8 | Prefill to vLLM's: the delta net (finding 54, then a chunked kernel), copies as views (52), flash attention for prompt chunks (51) | 324 ms a 1,170-token prompt |
 | 9 | ggml-cuda's pool of temporaries (finding 47) | give it back after a burst, or bound it |
+| 10 | The host's work between decode steps (findings 59, 60) | the GPU busy as vLLM's: ~4.3 ms a step |
+| 11 | Defaults resolved from the host (`docs/flags.md`) | every measured fast path on where it was measured |
 
 ## Operating notes
 

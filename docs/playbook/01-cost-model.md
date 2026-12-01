@@ -10,6 +10,7 @@
 | 1.4 | Measure the best other server on the same box before choosing what to change. vLLM's numbers separated a decode problem from a ramp problem in one run. | finding 42 (vLLM 2.1–2.5× janis); finding 43 (janis's steady decode was already vLLM's rate) |
 | 1.5 | A run's throughput is decode plus the ramp: prefill, replies joining and ending. At 20 streams of 1,000-token replies janis's steady decode (784 tok/s) matched vLLM's whole run (775): most of the gap was the ramp. | finding 43; finding 33 (Inkling: 21 of 93 s prefill) |
 | 1.6 | The first token of the last of N requests is at least N × one prefill, whatever the order they start in. Only a faster prefill moves it. | finding 45 (20 × 0.41 s = 8.2 s; vLLM 20 × 0.32 s) |
+| 1.7 | A burst's wall time is its last first token plus its decode steps. Mixing prompt chunks into decode steps lets early streams start sooner but does not move the last first token: for a burst, only prefill speed and the step count. Mixing matters for staggered arrivals, measured apart. | finding 61 (both servers within 0.2 s of the formula) |
 
 ## Numbers to keep in mind (RTX 5090, 32 GB, ~1,450 GB/s)
 

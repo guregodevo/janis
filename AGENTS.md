@@ -15,7 +15,7 @@ Every model family janis serves (`qwen`, `qwen35`, `gemma`, `inkling2`, and the 
 | 6 | A batching claim shows the requests decoded together: time to first token must not grow by a fixed step per request. A queued run is one stream, whatever `JANIS_PARALLEL` says. |
 | 7 | Cache bytes a token come from the config (kv heads, head dim, cache type, sliding window, linear state), in one place the fit and the estimate both read. |
 | 8 | A request that sets no sampling gets the model's own `generation_config.json` (`serve/sampling.go`). Never copy another model's settings into a family. |
-| 9 | A fast path is on by default once measured on a GPU, with an env var to turn it off. An unmeasured one is opt-in. |
+| 9 | A fast path is on by default once measured on a GPU, with an env var to turn it off. An unmeasured one is opt-in. Each flag, its measurement and its default: `docs/flags.md`. |
 | 10 | GPU checks run on a rented on-demand box, under $1, destroyed after. Results go in the PR: card, model, command, numbers. |
 | 11 | Memory a stream is measured (the GPU's memory used, from idle to N streams, divided by N) and compared with the formula's cache a stream (`hyperscalr speed`). Above twice the formula is a bug to fix before more streams are claimed: pooled Inkling held 0.75 GB a stream at 2k tokens against 0.22 GB, and 12 streams did not fit on 32 GB. |
 | 12 | A cache format change reports speed as well as memory, at the same streams. Q8_0 keys on Inkling let 12 streams fit where 8 did, and cut the box from 196 to 162 tok/s at 8. |

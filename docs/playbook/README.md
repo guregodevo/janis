@@ -12,6 +12,7 @@ What janis's experiments taught about making LLM inference fast and cheap, writt
 | [06 Kernels](06-kernels.md) | What ggml-cuda does, and how to change it |
 | [07 Correctness](07-correctness.md) | How a faster path is proven to give the same answers |
 | [08 Architectures](08-architectures.md) | What each family needs, and the checklist for a new one |
+| [Flags](../flags.md) | Each fast path's switch, what it measured, and its default on each host |
 
 ## How to add to it
 
