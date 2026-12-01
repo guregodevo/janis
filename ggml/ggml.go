@@ -1076,8 +1076,13 @@ func (b *Backend) flushLocked() {
 		// back before the layout is tried once more. 20 conversations of
 		// the 27B on an RTX 5090 failed a batch of 62 results while rows
 		// moved, at 31 of 32 GB (2026-11-30).
+		// The second try takes a new allocator: one whose buffer failed
+		// lays the graph out again over no buffer (a SIGSEGV on an RTX
+		// 5090, 2026-12-01).
 		before := b.devFree()
+		C.ggml_gallocr_free(galloc)
 		b.reclaim()
+		galloc = C.ggml_gallocr_new(b.buft)
 		fmt.Fprintf(os.Stderr, "ggml: no room for a batch of %d results: %.1f MiB free after a reclaim, %.1f before\n",
 			len(pending), float64(b.devFree())/(1<<20), float64(before)/(1<<20))
 	}
