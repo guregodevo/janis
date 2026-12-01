@@ -244,6 +244,7 @@ The same sweep on both servers, on the same box: N requests at once, 1,100-word 
 | + layout 6 of the delta net, branch `chunked-gdn` (r26b) | 24 | 595.1 | (772 at 20) | |
 | main 41b52ef (#121, #122, #124), another host (r47) | 20 | 579.2 (582.8, 575.5) | (771.9 at 20, r13) | ~75% |
 | + `JANIS_GGML_TOPK=84` (#125), the same host (r47) | 20 | 588.6 (590.2, 587.0) | (771.9 at 20, r13) | ~76% |
+| + `JANIS_GGML_CONV_UPDATE=1`, another host (r48; 594.3 without it there) | 20 | 609.7 (612.0, 607.3) | (771.9 at 20, r13) | ~79% |
 
 The last two rows are on another host than vLLM's (principle 2.11): the share is an estimate.
 
@@ -255,6 +256,7 @@ Requests arriving one at a time: 20 requests, one every 1.5 s, ~1,100-token prom
 | main 8b3a165, another host (r40) | 227.4 | 0.87 s | 1.24 s | |
 | + a sweep's flush without the collector (#121, r40) | 240.7 | 0.77 s | 0.87 s | |
 | main 41b52ef (#121, #122, #124's copy-free paths) + `JANIS_GGML_TOPK=84`, another host (r47) | 255.6 | 0.63 s | 0.60 s | |
+| + `JANIS_GGML_CONV_UPDATE=1`, another host (r48) | 257.7 | 0.62 s | 0.59 s | |
 
 | Measure | janis | vLLM |
 |---|---|---|
@@ -347,6 +349,7 @@ What each flag did is in #113 and findings 42–54.
 | 75 | A replayed step that reads 84 candidates a row is 0.7 ms shorter | one host, main against `JANIS_GGML_TOPK=84` (r47): a 20-row step 24.71 / 25.17 → 24.13 / 24.28 ms, burst 582.8 / 575.5 → 590.2 / 587.0 tok/s, staggered 255.0 → 255.6. The 20 rows' logits were 19.4 MB a step (0.93 ms, finding 60). ggml-cuda's TOP_K sorts each row: 1.26–1.49 ms for 20 rows of 248,320; a radix select a row, 0.16–0.24 ms, the same indices with and without ties. Sampled replies the same with candidates on and off (r47, r34b) | #125 |
 | 76 | Recording the step at a join, not a plain step first, gains nothing measured | `JANIS_RECORD_AT_JOIN=1` (a throwaway build): the work after a join 71–99 ms plain + 28–32 recorded → 57–96 ms recorded; staggered 254.3 / 253.8 → 254.4 / 255.8 tok/s, burst 568.1 → 562.0 (r45). A join's step is the host building a forward of ~4,000 ops either way; a timed run put 50–80 ms of the plain step outside any flush (r44) | dropped |
 | 77 | A prompt is GPU-bound; decode replay is most of the engine's time | Go CPU profile, 30 s of staggered arrivals on main (r46): replayed steps 16.8 s, prompts 7.5 s (~375 ms each: the prompt's graph 6.4 s, its mark copied to host 0.75 s, Go recording its ops ~0.5 s), joins 1.6 s (`joinAhead`, mostly sweeping freed buffers), host sampling 1.0 s, the collector 4.2 s on other threads. Batch stats put a prompt at 455–577 ms against 340 ms of graph compute (r44); a CPU profile does not see a thread asleep in a device wait, so the rest is not attributed | principle 2.13; the gap wants a GPU timeline (nsys) |
+| 78 | A decode step's conv in one kernel a layer is 0.95 ms shorter, the same bits | `JANIS_GGML_CONV_UPDATE=1` (patch `conv-update.py`), one binary, the switch alternating on one host (r48): a 20-row step 23.85 / 24.20 → 22.97 / 23.17 ms, burst 599.7 / 588.8 → 612.0 / 607.3 tok/s, staggered 255.4 → 257.7 (step 19.71 → 19.02 ms). The op against the joined conv: the same bits, with rows in slots 0..3 and in permuted slots, the other slots untouched; 8 batched steps (plain, recorded, 6 replayed) the same logits and tails with and without it | #129 |
 
 ## Against OpenRouter (ceilings, 16k context)
 
@@ -389,7 +392,7 @@ Measured on 1× RTX 5090, ~1,400-token prompts (2026-11-29):
 | 8 | Prefill to vLLM's: layout 6 (#124) and zero states on the device (#122) done, 434–473 ms a 1,100-token prompt (r47); flash attention for prompt chunks (finding 51: 13.9 against 2.4 ms); where the ~100–200 ms beyond the graph's compute goes (finding 77) | 324 ms a 1,170-token prompt |
 | 9 | ggml-cuda's pool of temporaries (finding 47) | give it back after a burst, or bound it |
 | 10 | The host's work between decode steps (findings 59, 60): the logits read done (`JANIS_GGML_TOPK`, #125, −0.7 ms a step) | the GPU busy as vLLM's: ~4.3 ms a step |
-| 12 | One kernel for a decode step's convolution: the conv tail joined, transposed, convolved and cut again is ~5 nodes a layer, ~1.6 ms a step (r30); vLLM's `_causal_conv1d_update` 0.15 ms | the tail kept in the layout the kernel reads, updated in place |
+| 12 | One kernel for a decode step's convolution: done opt-in (`JANIS_GGML_CONV_UPDATE=1`, finding 78), −0.95 ms a step; it addresses states by slot, as vLLM does: a slot pool would let a join write one row and move none (item 1c) | vLLM's `_causal_conv1d_update` 0.15 ms a step |
 | 11 | Defaults resolved from the host (`docs/flags.md`) | every measured fast path on where it was measured |
 
 ## Operating notes
