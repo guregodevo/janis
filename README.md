@@ -176,6 +176,11 @@ prompt opens the `<think>` block, as the model's own chat template does, so a
 turn that is asked to think does. `JANIS_OPEN_THINK=0` leaves the choice to
 the model.
 
+In a turn that thinks, the assistant turns of the tool loop open with a think
+block, as the same template writes them: the turn's `reasoning_content` when
+the request sends it back, an empty block when it does not.
+`JANIS_PAST_THINK=0` leaves the blocks out.
+
 ### Many requests on one GPU
 
 `JANIS_PARALLEL=N` decodes up to N requests together on a GPU. A step reads
