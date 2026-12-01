@@ -772,7 +772,8 @@ func (b *Backend) EndStep(ids, logits engine.Tensor, next []engine.Tensor) (engi
 		// Each row's candN most likely tokens and their logits
 		// (JANIS_GGML_TOPK): a run may read these instead of every logit.
 		V, rows := tl.t.ne[0], tl.t.ne[1]
-		candIdx = C.ggml_top_k(ctx, tl.t, C.int(candN))                                   // ne (candN, rows)
+		candIdx = C.ggml_top_k(ctx, tl.t, C.int(candN)) // ne (candN, rows)
+		topKSelected(candIdx)
 		candVal = C.ggml_get_rows(ctx, C.ggml_reshape_3d(ctx, tl.t, 1, V, rows), candIdx) // ne (1, candN, rows)
 		keep(candIdx)
 		keep(candVal)
@@ -954,6 +955,33 @@ var TopKCandidates = func() int {
 	n, _ := strconv.Atoi(os.Getenv("JANIS_GGML_TOPK"))
 	return max(n, 0)
 }()
+
+// topKSelect is whether a TOP_K node selects its rows' k largest values
+// by a radix select where the backend's ggml does it (scripts/ggml-patches/
+// topk-select.py) instead of sorting each row: the same indices, in
+// another order. JANIS_GGML_TOPK_SELECT=0 sorts, as ggml does.
+var topKSelect = os.Getenv("JANIS_GGML_TOPK_SELECT") != "0"
+
+// topKSelected asks a TOP_K node for the radix select (topKSelect).
+func topKSelected(n *C.struct_ggml_tensor) {
+	if topKSelect {
+		n.op_params[1] = 1
+	}
+}
+
+// topK is the indices of each row's k largest values of x [rows, cols]
+// (ggml_top_k), selected or sorted (topKSelect): for the tests.
+func (b *Backend) topK(x engine.Tensor, k int, sel bool) engine.Tensor {
+	tx := as(x)
+	rows := tx.shape[0]
+	return b.op(engine.I32, []int{rows, k}, []*tensor{tx}, func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor {
+		n := C.ggml_top_k(ctx, contig(ctx, f32(ctx, tx)), C.int(k))
+		if sel {
+			n.op_params[1] = 1
+		}
+		return n
+	})
+}
 
 // keepRowLogits is JANIS_PARALLEL_SAMPLE=1's part here (qwen.ParallelSample).
 var keepRowLogits = os.Getenv("JANIS_PARALLEL_SAMPLE") == "1"
