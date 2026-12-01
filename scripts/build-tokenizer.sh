@@ -15,6 +15,14 @@
 # source with cargo — the fallback that works in networks where the GitHub
 # release asset is blocked but crates.io is reachable.
 #
+# The archive is installed without the LLVM bitcode its Rust objects carry
+# (.llvmbc and .llvmcmd on Linux, __LLVM,__bitcode and __LLVM,__cmdline on
+# macOS): Go 1.26.11 and 1.27.4 refuse a library with LTO sections in #cgo
+# LDFLAGS ("disallowed LTO section"), on both systems (2026-12-01). Stripped,
+# README.md tokenizes to the same 7,240 ids. Linux strips with objcopy, macOS
+# with llvm-objcopy (PATH, Homebrew's llvm, or rustup's llvm-tools, which this
+# script adds when rustup is there and no llvm-objcopy is).
+#
 # Idempotent: exits immediately when the archive is already present and whole.
 # The archive is written to its place only once it is complete, and its size
 # is kept beside it (libtokenizers.a.ok): a download cut off midway used to
@@ -43,8 +51,11 @@ mkdir -p "$dest_dir"
 
 stamp="$dest.ok"
 size() { wc -c < "$1" | tr -d ' '; }
+# The stamp names the archive's size and that it was stripped: one installed
+# before the strip (its stamp the size alone) is fetched again.
+mark() { echo "$(size "$1") stripped"; }
 
-if [ -s "$dest" ] && [ "$(cat "$stamp" 2>/dev/null)" = "$(size "$dest")" ]; then
+if [ -s "$dest" ] && [ "$(cat "$stamp" 2>/dev/null)" = "$(mark "$dest")" ]; then
 	echo "✓ libtokenizers.a present ($dest)"
 	exit 0
 fi
@@ -54,10 +65,45 @@ fi
 unverified=""
 [ -s "$dest" ] && unverified=1 && echo "→ libtokenizers.a has no record of a complete install: fetching it again"
 
-# install puts a complete archive in place in one rename, then its stamp.
+# objcopy_for is the tool that removes sections from this system's archives.
+objcopy_for() {
+	if [ "$os" = Linux ]; then
+		command -v objcopy || command -v llvm-objcopy || return 1
+		return 0
+	fi
+	command -v llvm-objcopy && return 0
+	for c in /opt/homebrew/opt/llvm/bin/llvm-objcopy /usr/local/opt/llvm/bin/llvm-objcopy; do
+		[ -x "$c" ] && echo "$c" && return 0
+	done
+	find_rustup() { find "${RUSTUP_HOME:-$HOME/.rustup}/toolchains" -name llvm-objcopy -type f 2>/dev/null | head -1; }
+	c="$(find_rustup)"
+	if [ -z "$c" ] && command -v rustup >/dev/null 2>&1; then
+		echo "  adding rustup's llvm-tools for llvm-objcopy" >&2
+		rustup component add llvm-tools >&2 && c="$(find_rustup)"
+	fi
+	[ -n "$c" ] && echo "$c"
+}
+
+# strip_lto removes the archive's LLVM bitcode sections in place.
+strip_lto() {
+	local tool
+	tool="$(objcopy_for)" || tool=""
+	if [ -z "$tool" ]; then
+		echo "✗ no objcopy to strip libtokenizers.a's LLVM bitcode, which Go refuses: on macOS 'rustup component add llvm-tools' or 'brew install llvm'; on Linux binutils" >&2
+		exit 1
+	fi
+	if [ "$os" = Linux ]; then
+		"$tool" --remove-section=.llvmbc --remove-section=.llvmcmd "$1"
+	else
+		"$tool" --remove-section=__LLVM,__bitcode --remove-section=__LLVM,__cmdline "$1"
+	fi
+}
+
+# install strips a complete archive, puts it in place in one rename, then
+# its stamp.
 install() {
-	cp "$1" "$dest.tmp" && mv -f "$dest.tmp" "$dest"
-	size "$dest" > "$stamp"
+	cp "$1" "$dest.tmp" && strip_lto "$dest.tmp" && mv -f "$dest.tmp" "$dest"
+	mark "$dest" > "$stamp"
 }
 
 work="$(mktemp -d)"

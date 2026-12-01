@@ -1,6 +1,6 @@
 module github.com/guregodevo/janis
 
-go 1.25.0
+go 1.27.4
 
 require (
 	github.com/daulet/tokenizers v1.27.0
