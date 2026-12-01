@@ -212,6 +212,24 @@ type DeltaConvScanner interface {
 	GatedDeltaConvScan(conv, logG, beta, state Tensor, Hk, Hv, D int) (y, newState Tensor)
 }
 
+// CutConvolver is a backend that runs a depthwise causal conv over a conv
+// tail [B, K-1, width] and the channels [start, start+width) of a wider input
+// y [B, S, W], reading that cut where it lies: cut out first, then joined to
+// the tail and transposed, it was three copies of the conv's input a layer of
+// a prefill. nil when the backend does not take this path (then cut, join
+// and convolve as before). The result is [B, K-1+S-K+1, width], the conv's.
+type CutConvolver interface {
+	Conv1dDepthwiseOver(tail, y Tensor, start, width int, w Tensor) Tensor
+}
+
+// CutSiLUMuler is a backend that computes silu(y[..., start:start+width]) * x,
+// x [..., width] laid out as the cut's rows, in one node reading the cut where
+// it lies: cut out first, it was a copy of the gate a layer of a prefill. nil
+// when the backend does not take this path.
+type CutSiLUMuler interface {
+	SiLUMulCut(y Tensor, start, width int, x Tensor) Tensor
+}
+
 // GatedSwiGLU is a backend that computes silu(x[..., :n]) * x[..., n:] on
 // a fused gate and up projection [..., 2n] in one node, reading the halves
 // where they are: splitting them first copied both out (the 27B's prefill).

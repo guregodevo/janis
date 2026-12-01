@@ -2086,6 +2086,14 @@ func flashOnGPU() bool { return os.Getenv("JANIS_GGML_FLASH") == "1" }
 // them by their strides. Copies were 11% of the 27B's prefill on an RTX 5090.
 var fewerCopies = os.Getenv("JANIS_GGML_FEWER_COPIES") == "1"
 
+// SetFewerCopies sets JANIS_GGML_FEWER_COPIES for the graphs built from now
+// on and returns the value it replaces: for tests.
+func SetFewerCopies(on bool) bool {
+	old := fewerCopies
+	fewerCopies = on
+	return old
+}
+
 // flashOnCPU is whether the CPU backend uses flash attention:
 // JANIS_GGML_FLASH=1 or 0, else on x86 (prefill 14.9 → 19.1 tok/s on four
 // Xeon cores) and off on ARM, where llama.cpp's prompt reading is faster
@@ -3413,6 +3421,51 @@ func (b *Backend) Conv1dDepthwise(x, w engine.Tensor) engine.Tensor {
 	})
 }
 
+// Conv1dDepthwiseOver is Conv1dDepthwise over [tail ++ y[..., start:start+width]]
+// (engine.CutConvolver), with JANIS_GGML_FEWER_COPIES=1: the tail and the cut
+// are joined already transposed, by one concat reading the cut by its
+// strides, where cutting, joining and transposing were three copies. nil
+// without the flag.
+func (b *Backend) Conv1dDepthwiseOver(tail, y engine.Tensor, start, width int, w engine.Tensor) engine.Tensor {
+	if !fewerCopies {
+		return nil
+	}
+	tt, ty, tw := as(tail), as(y), as(w)
+	B, S := ty.shape[0], ty.shape[1]
+	Kt, K := tt.shape[1], tw.shape[1]
+	shape := []int{B, Kt + S - K + 1, width}
+	return b.op(engine.F32, shape, []*tensor{tt, ty, tw}, func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor {
+		yy := f32(ctx, ty)
+		cut := C.ggml_view_3d(ctx, yy, C.int64_t(width), C.int64_t(S), C.int64_t(B), yy.nb[1], yy.nb[2], C.size_t(start)*yy.nb[0])
+		tl := C.ggml_reshape_3d(ctx, contig(ctx, f32(ctx, tt)), C.int64_t(width), C.int64_t(Kt), C.int64_t(B))
+		sx := C.ggml_concat(ctx, C.ggml_transpose(ctx, tl), C.ggml_transpose(ctx, cut), 0) // [Kt+S, width, B]
+		c := C.ggml_reshape_2d(ctx, contig(ctx, f32(ctx, tw)), C.int64_t(K), C.int64_t(width))
+		return C.ggml_ssm_conv(ctx, sx, c)
+	})
+}
+
+// SiLUMulCut is silu(y[..., start:start+width]) * x in one ggml_swiglu_split
+// node (engine.CutSiLUMuler), with JANIS_GGML_FEWER_COPIES=1: the cut is read
+// by its row stride. x has the cut's rows. nil without the flag.
+func (b *Backend) SiLUMulCut(y engine.Tensor, start, width int, x engine.Tensor) engine.Tensor {
+	if !fewerCopies {
+		return nil
+	}
+	ty, tx := as(y), as(x)
+	rows := 1
+	for _, d := range ty.shape[:len(ty.shape)-1] {
+		rows *= d
+	}
+	shape := append([]int(nil), tx.shape...)
+	return b.op(engine.F32, shape, []*tensor{ty, tx}, func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor {
+		yy := f32(ctx, ty)
+		cut := C.ggml_view_2d(ctx, yy, C.int64_t(width), C.int64_t(rows), yy.nb[1], C.size_t(start)*yy.nb[0])
+		xx := C.ggml_reshape_2d(ctx, contig(ctx, f32(ctx, tx)), C.int64_t(width), C.int64_t(rows))
+		m := ne(shape)
+		return C.ggml_reshape_4d(ctx, C.ggml_swiglu_split(ctx, cut, xx), m[0], m[1], m[2], m[3])
+	})
+}
+
 // GatedDeltaScan is ggml_gated_delta_net, one fused node for the whole
 // recurrence (a CUDA kernel for head sizes 16, 32, 64 and 128; the CPU op for
 // any). The contract is engine.Backend's; three things differ from ggml's
@@ -3484,8 +3537,14 @@ func (b *Backend) GatedDeltaConvScan(conv, logG, beta, state engine.Tensor, Hk, 
 	inPlace := b.gdnInPlaceFor(ts)
 	res := b.op(engine.F32, []int{rows, Hv * D}, []*tensor{tc, tg, tb, ts}, func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor {
 		x := C.ggml_reshape_2d(ctx, contig(ctx, f32(ctx, tc)), C.int64_t(Cn), n)
-		qk := contig(ctx, C.ggml_view_2d(ctx, x, C.int64_t(keys), n, x.nb[1], 0))
-		qk = C.ggml_reshape_4d(ctx, qk, C.int64_t(D), 1, C.int64_t(2*Hk), n)
+		var qk *C.struct_ggml_tensor
+		if fewerCopies { // rms_norm reads its rows by their strides: q and k where they lie
+			qk = C.ggml_view_4d(ctx, x, C.int64_t(D), 1, C.int64_t(2*Hk), n,
+				C.size_t(D)*x.nb[0], C.size_t(D)*x.nb[0], x.nb[1], 0)
+		} else {
+			qk = contig(ctx, C.ggml_view_2d(ctx, x, C.int64_t(keys), n, x.nb[1], 0))
+			qk = C.ggml_reshape_4d(ctx, qk, C.int64_t(D), 1, C.int64_t(2*Hk), n)
+		}
 		qk = C.ggml_scale(ctx, C.ggml_rms_norm(ctx, qk, 1e-6), C.float(1/math.Sqrt(float64(D))))
 		if rep > 1 {
 			qk = C.ggml_repeat_4d(ctx, qk, C.int64_t(D), C.int64_t(rep), C.int64_t(2*Hk), n)
