@@ -126,10 +126,14 @@ func TestAPromptReadWithTheTiledGatedDeltaNetGivesTheKernelsNextTokens(t *testin
 
 // THE PERPLEXITY OF TEXT AFTER A PROMPT READ WITH EACH LAYOUT (JANIS_GDN_PPL=1).
 //
-// The repository's README is tokenized; its first 1,024 tokens are prefilled
-// with a layout of the gated delta net, the next 256 are read one at a time
-// (every layout decodes with the same kernel) and scored. A layout that reads
-// a prompt worse gives the text after it a higher perplexity. It prints and
+// Text is tokenized (the repository's README, or the files JANIS_GDN_TEXT
+// lists, comma-separated) and cut into windows of 1,024 + 256 tokens, at most
+// JANIS_GDN_WINDOWS of them (1 by default). In each window the first 1,024
+// tokens are prefilled with a layout of the gated delta net, the next 256 are
+// read one at a time (every layout decodes with the same kernel) and scored.
+// A layout that reads a prompt worse gives the text after it a higher
+// perplexity. Each layout's mean NLL is printed, and its difference from the
+// first layout's, window by window: the mean and its standard error. It
 // checks nothing: a measurement. JANIS_GDN_LAYOUTS lists the layouts ("0,6,7").
 //
 //	JANIS_GDN_PPL=1 JANIS_BATCH_E2E=1 JANIS_GGML_DEVICE=gpu go test -tags ggml ./qwen35 -run Perplexity -v
@@ -150,14 +154,26 @@ func TestThePerplexityOfTextAfterAPromptReadWithEachLayout(t *testing.T) {
 		t.Skip("no tokenizer: ", err)
 	}
 	defer tk.Close()
-	text, err := os.ReadFile("../README.md")
-	if err != nil {
-		t.Fatal(err)
+	files := []string{"../README.md"}
+	if f := os.Getenv("JANIS_GDN_TEXT"); f != "" {
+		files = strings.Split(f, ",")
 	}
-	ids := tk.Encode(string(text))
+	var ids []int32
+	for _, f := range files {
+		text, err := os.ReadFile(f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ids = append(ids, tk.Encode(string(text))...)
+	}
 	const prefix, scored = 1024, 256
-	if len(ids) < prefix+scored {
-		t.Skipf("the README is %d tokens, %d wanted", len(ids), prefix+scored)
+	windows := 1
+	if n, err := strconv.Atoi(os.Getenv("JANIS_GDN_WINDOWS")); err == nil && n > 0 {
+		windows = n
+	}
+	windows = min(windows, len(ids)/(prefix+scored))
+	if windows == 0 {
+		t.Skipf("the text is %d tokens, %d wanted", len(ids), prefix+scored)
 	}
 	layouts := []int{0, 6, 7}
 	if l := os.Getenv("JANIS_GDN_LAYOUTS"); l != "" {
@@ -167,24 +183,52 @@ func TestThePerplexityOfTextAfterAPromptReadWithEachLayout(t *testing.T) {
 			layouts = append(layouts, n)
 		}
 	}
-	for _, layout := range layouts {
+	nlls := make([][]float64, len(layouts)) // [layout][window], mean NLL a token
+	for li, layout := range layouts {
 		ggml.SetGDNTiles(layout)
-		s := m.NewSession()
-		l := s.Prefill(b, ids[:prefix], nil)
-		nll := 0.0
-		for i := 0; i < scored; i++ {
-			mx := math.Inf(-1)
-			for _, x := range l {
-				mx = math.Max(mx, float64(x))
+		for w := 0; w < windows; w++ {
+			win := ids[w*(prefix+scored) : (w+1)*(prefix+scored)]
+			s := m.NewSession()
+			l := s.Prefill(b, win[:prefix], nil)
+			nll := 0.0
+			for i := 0; i < scored; i++ {
+				mx := math.Inf(-1)
+				for _, x := range l {
+					mx = math.Max(mx, float64(x))
+				}
+				sum := 0.0
+				for _, x := range l {
+					sum += math.Exp(float64(x) - mx)
+				}
+				tok := win[prefix+i]
+				nll += mx + math.Log(sum) - float64(l[tok])
+				l = b.Floats(m.forwardCachedT(b, b.FromInt32([]int32{tok}, 1), 1, prefix+i, s.Caches))
 			}
-			sum := 0.0
-			for _, x := range l {
-				sum += math.Exp(float64(x) - mx)
-			}
-			tok := ids[prefix+i]
-			nll += mx + math.Log(sum) - float64(l[tok])
-			l = b.Floats(m.forwardCachedT(b, b.FromInt32([]int32{tok}, 1), 1, prefix+i, s.Caches))
+			nlls[li] = append(nlls[li], nll/scored)
+			b.Sweep()
 		}
-		t.Logf("layout %d: %d tokens scored after a %d-token prompt, mean NLL %.5f, perplexity %.4f", layout, scored, prefix, nll/scored, math.Exp(nll/scored))
+		mean := 0.0
+		for _, v := range nlls[li] {
+			mean += v
+		}
+		mean /= float64(windows)
+		t.Logf("layout %d: %d windows of %d tokens scored after %d, mean NLL %.5f, perplexity %.4f", layout, windows, scored, prefix, mean, math.Exp(mean))
+	}
+	for li := 1; li < len(layouts); li++ {
+		d := make([]float64, windows)
+		mean := 0.0
+		for w := range d {
+			d[w] = nlls[li][w] - nlls[0][w]
+			mean += d[w]
+		}
+		mean /= float64(windows)
+		se := 0.0
+		if windows > 1 {
+			for _, v := range d {
+				se += (v - mean) * (v - mean)
+			}
+			se = math.Sqrt(se / float64(windows-1) / float64(windows))
+		}
+		t.Logf("layout %d against %d: NLL difference a token %+.5f ± %.5f (standard error over %d windows), per window %.4f", layouts[li], layouts[0], mean, se, windows, d)
 	}
 }
