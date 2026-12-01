@@ -31,6 +31,18 @@ commands in [bench/mlx.md](bench/mlx.md) and [docs/backends.md](docs/backends.md
 | Inkling 2 Mini, RTX 5000 Ada 32 GB: prefill 3,200 tokens | 1,041 tok/s | not measured | 1,219 tok/s |
 | Inkling 2 Mini, RTX 5000 Ada 32 GB: prefill 13,000 tokens | 807 tok/s | not measured | 1,147 tok/s |
 
+Many requests at once on one GPU, next to vLLM 0.34.0 (AWQ INT4, Marlin
+kernels). janis with the flags of [Many requests on one GPU](#many-requests-on-one-gpu),
+2026-12-01; vLLM's figures are from another RTX 5090 host
+([docs/performance.md](docs/performance.md)):
+
+| | janis | vLLM |
+|---|---:|---:|
+| Qwen3.8-27B, RTX 5090: 20 streams, ~1,100-token prompts, 1,024 tokens out | 588.6 tok/s | 771.9 tok/s |
+| Qwen3.8-27B, RTX 5090: 20 requests, one every 1.5 s, 512 tokens out | 255.6 tok/s | 286.7 tok/s |
+| Qwen3.8-27B, RTX 5090: first token, median, one every 1.5 s | 0.63 s | 0.32 s |
+| Qwen3.8-27B, RTX 5090: a replayed decode step, 20 rows | 24.1 ms | ~19.4 ms |
+
 On the Mac, janis runs `mlx-community`'s 4-bit weights (4.3 GB for the 8B)
 and llama.cpp and Ollama the Q4_K_M GGUF (5.2 GB). Decode reads every weight
 once per token, so part of the decode lead is the smaller file. On Inkling 2
@@ -60,7 +72,9 @@ janis does not load ([Models](#models)), several models loaded at once, or
 the fastest decode of a small model on NVIDIA (Qwen3-8B on an L4:
 llama.cpp's 47.0 tok/s against 43.2), 8-bit weights there (the 27B on
 an A100: 39.6 against 33.3), or the fastest prompt reading of Inkling 2 Mini
-(Ollama's 1,219 tok/s against 1,041).
+(Ollama's 1,219 tok/s against 1,041). Use vLLM for the most tokens a second
+from many requests at once on NVIDIA: on the 27B at 20 streams on an RTX
+5090 it did 771.9 tok/s, janis 588.6.
 
 ## Install
 
