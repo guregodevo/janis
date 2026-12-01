@@ -5,7 +5,9 @@ kernel as it is gives each warp one column of a head's state and reads every tok
 global memory in the token loop: a prefill of the 27B (1,124 tokens) spent 48.9 of 365.8 ms of
 kernels there, about 1 ms a layer, on an RTX 5090 (vLLM's chunked kernel: 7.8 ms). Each warp here
 keeps two columns, so their reductions overlap, and a block holds 16 columns, so the eight blocks of
-a head read its q and k from global memory eight times rather than 32. Every column does the same
+a head read its q and k from global memory eight times rather than 32. A thread issues a tile's loads
+together into registers, the next tile's while this one is computed: loaded one at a time into shared
+memory, a tile still waited on memory once a token (40.9 ms, 2026-12-01). Every column does the same
 arithmetic in the same order as before: the results are the same bits. S_v 128 and no KDA only;
 op_params[1] 0, the default, runs the kernel as it was. Applied after gdn-inplace.py. Idempotent."""
 import pathlib, sys
@@ -72,27 +74,70 @@ gated_delta_net_tiled_cuda(const float * q, const float * k, const float * v, co
         }
     }
 
+    // A tile's loads, issued together into registers: the next tile's are in
+    // flight while this one is computed.
+    constexpr int THREADS = NW * warp_size;
+    constexpr int PER     = TT * S_v / THREADS;   // q and k values a thread loads a tile
+    constexpr int PER_V   = (TT * COLS + THREADS - 1) / THREADS;
+    static_assert(TT * S_v % THREADS == 0, "a tile of q and k splits evenly over the block");
+    float rq[PER], rk[PER], rv[PER_V], rg = 0.0f, rb = 0.0f;
+    auto fetch = [&](int64_t t0) {
+        const int nt = (int) min((int64_t) TT, n_tokens - t0);
+#pragma unroll
+        for (int j = 0; j < PER; j++) {
+            const int idx = tid + j * THREADS;
+            const int tt  = idx / S_v;
+            if (tt < nt) {
+                const int64_t off = iq3 * sq3 + (t0 + tt) * sq2 + iq1 * sq1 + idx % S_v;
+                rq[j] = q[off];
+                rk[j] = k[off];
+            }
+        }
+#pragma unroll
+        for (int j = 0; j < PER_V; j++) {
+            const int idx = tid + j * THREADS;
+            const int tt  = idx / COLS;
+            if (idx < TT * COLS && tt < nt) {
+                rv[j] = v[sequence * sv3 + (t0 + tt) * sv2 + h_idx * sv1 + col0 + idx % COLS];
+            }
+        }
+        if (tid < nt) {
+            const int64_t off = sequence * sb3 + (t0 + tid) * sb2 + h_idx * sb1;
+            rg = g[off];
+            rb = beta[off];
+        }
+    };
+    auto stash = [&](int nt) {
+#pragma unroll
+        for (int j = 0; j < PER; j++) {
+            const int idx = tid + j * THREADS;
+            if (idx / S_v < nt) {
+                sq[idx / S_v][idx % S_v] = rq[j];
+                sk[idx / S_v][idx % S_v] = rk[j];
+            }
+        }
+#pragma unroll
+        for (int j = 0; j < PER_V; j++) {
+            const int idx = tid + j * THREADS;
+            if (idx < TT * COLS && idx / COLS < nt) {
+                sv[idx / COLS][idx % COLS] = rv[j];
+            }
+        }
+        if (tid < nt) {
+            sg[tid] = rg;
+            sb[tid] = rb;
+        }
+    };
+
+    fetch(0);
     for (int64_t t0 = 0; t0 < n_tokens; t0 += TT) {
         const int nt = (int) min((int64_t) TT, n_tokens - t0);
         __syncthreads();
-        for (int idx = tid; idx < nt * S_v; idx += NW * warp_size) {
-            const int     tt  = idx / S_v;
-            const int     i   = idx % S_v;
-            const int64_t off = iq3 * sq3 + (t0 + tt) * sq2 + iq1 * sq1 + i;
-            sq[tt][i] = q[off];
-            sk[tt][i] = k[off];
-        }
-        for (int idx = tid; idx < nt * COLS; idx += NW * warp_size) {
-            const int tt = idx / COLS;
-            const int c  = idx % COLS;
-            sv[tt][c] = v[sequence * sv3 + (t0 + tt) * sv2 + h_idx * sv1 + col0 + c];
-        }
-        for (int tt = tid; tt < nt; tt += NW * warp_size) {
-            const int64_t off = sequence * sb3 + (t0 + tt) * sb2 + h_idx * sb1;
-            sg[tt] = g[off];
-            sb[tt] = beta[off];
-        }
+        stash(nt);
         __syncthreads();
+        if (t0 + TT < n_tokens) {
+            fetch(t0 + TT);
+        }
 
         for (int tt = 0; tt < nt; tt++) {
             float k_reg[rows_per_lane];
