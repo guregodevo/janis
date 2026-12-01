@@ -14,6 +14,7 @@ import (
 	"math"
 	"os"
 	"runtime"
+	"strconv"
 	"strings"
 	"time"
 	"unsafe"
@@ -700,6 +701,14 @@ type step struct {
 	vocab  int
 	held   []*tensor
 	out    []float32 // Run's logits, read into the same slice every step
+	// candIdx, candVal: each row's candN most likely tokens and their
+	// logits, nodes of the step (JANIS_GGML_TOPK); readCands has a run read
+	// them, not the logits, into candIDs and candVals.
+	candIdx, candVal *C.struct_ggml_tensor
+	candN            int
+	readCands        bool
+	candIDs          []int32
+	candVals         []float32
 }
 
 // EndStep ends the recording and computes the step (engine.StepReplayer).
@@ -757,6 +766,19 @@ func (b *Backend) EndStep(ids, logits engine.Tensor, next []engine.Tensor) (engi
 		keep(t.t)
 		C.ggml_build_forward_expand(g, t.t)
 	}
+	var candIdx, candVal *C.struct_ggml_tensor
+	candN := TopKCandidates
+	if candN > 0 && rs.offs != nil && int(tl.t.ne[0]) >= candN && tl.t.ne[2] == 1 && tl.t.ne[3] == 1 {
+		// Each row's candN most likely tokens and their logits
+		// (JANIS_GGML_TOPK): a run may read these instead of every logit.
+		V, rows := tl.t.ne[0], tl.t.ne[1]
+		candIdx = C.ggml_top_k(ctx, tl.t, C.int(candN))                                   // ne (candN, rows)
+		candVal = C.ggml_get_rows(ctx, C.ggml_reshape_3d(ctx, tl.t, 1, V, rows), candIdx) // ne (1, candN, rows)
+		keep(candIdx)
+		keep(candVal)
+		C.ggml_build_forward_expand(g, candIdx)
+		C.ggml_build_forward_expand(g, candVal)
+	}
 	for i, nx := range next {
 		x := as(nx)
 		if x == rs.carry[i] {
@@ -776,6 +798,9 @@ func (b *Backend) EndStep(ids, logits engine.Tensor, next []engine.Tensor) (engi
 	}
 	b.noteGalloc(galloc, heldSteps)
 	s := &step{b: b, rs: rs, ctx: ctx, g: g, galloc: galloc, ids: as(ids), logits: tl, vocab: numel(tl.shape)}
+	if candIdx != nil {
+		s.candIdx, s.candVal, s.candN = candIdx, candVal, candN
+	}
 	s.ids.pin = true
 	for _, l := range rs.leaves {
 		l.pin = true
@@ -798,7 +823,16 @@ func (s *step) computeInto(out []float32) []float32 {
 	t1 := time.Now()
 	s.b.stats.addGraph(int(C.ggml_graph_n_nodes(s.g)), 0, 0, int64(C.ggml_gallocr_get_buffer_size(s.galloc, 0)), 0, t1.Sub(t0))
 	ageOwned()
-	tensorGet(s.logits.t, unsafe.Pointer(&out[0]), 0, C.size_t(4*s.vocab))
+	if s.readCands {
+		n := int(C.ggml_nelements(s.candIdx))
+		if len(s.candIDs) != n {
+			s.candIDs, s.candVals = make([]int32, n), make([]float32, n)
+		}
+		tensorGet(s.candIdx, unsafe.Pointer(&s.candIDs[0]), 0, C.size_t(4*n))
+		tensorGet(s.candVal, unsafe.Pointer(&s.candVals[0]), 0, C.size_t(4*n))
+	} else {
+		tensorGet(s.logits.t, unsafe.Pointer(&out[0]), 0, C.size_t(4*s.vocab))
+	}
 	if timing {
 		// JANIS_GGML_TIMING: a replayed step's graph call and its read of
 		// the logits, averaged over a hundred steps, with the time between
@@ -860,6 +894,35 @@ func (s *step) RunRowsOn(toks []int32, offs []int, on []bool) []float32 {
 	return s.RunRows(toks, offs)
 }
 
+// Candidates is how many a row the step was recorded with, 0 for none
+// (engine.CandidateStep).
+func (s *step) Candidates() int {
+	if s.candIdx == nil {
+		return 0
+	}
+	return s.candN
+}
+
+// RunRowsCandidates is RunRows reading each row's candidates, not its
+// logits (engine.CandidateStep): ids and vals hold n a row, rows one after
+// another, in no order. ok false, nothing run, when the step was recorded
+// without them.
+func (s *step) RunRowsCandidates(toks []int32, offs []int) (ids []int32, vals []float32, n int, ok bool) {
+	if s.candIdx == nil {
+		return nil, nil, 0, false
+	}
+	setInt32(s.ids, toks)
+	s.ids.host = append([]int32(nil), toks...)
+	for _, e := range s.rs.embeds {
+		setFloat32(e.out, dequantRows(e.w, e.s, e.b, toks, e.groupSize, e.bits))
+	}
+	s.rs.fillRows(offs)
+	s.readCands = true
+	s.computeInto(nil)
+	s.readCands = false
+	return s.candIDs, s.candVals, s.candN, true
+}
+
 // RunRows computes the batched step for toks[j] at offs[j] (engine.BatchStep).
 func (s *step) RunRows(toks []int32, offs []int) []float32 {
 	setInt32(s.ids, toks)
@@ -879,6 +942,18 @@ func (s *step) RunRows(toks []int32, offs []int) []float32 {
 	}
 	return s.compute()
 }
+
+// TopKCandidates is JANIS_GGML_TOPK=N: a recorded batched step also
+// computes each row's N most likely tokens and their logits, which a run
+// may read instead of every logit (RunRowsCandidates): 20 rows of the 27B's
+// 248,320 logits were 19.9 MB read and sampled on the host every step. The
+// host draws from them what it draws from every logit when N is at least
+// the top-k plus the repetition penalty's window (qwen.candidatesFor): 20 +
+// 64 with the 27B's defaults. 0 (unset) computes none.
+var TopKCandidates = func() int {
+	n, _ := strconv.Atoi(os.Getenv("JANIS_GGML_TOPK"))
+	return max(n, 0)
+}()
 
 // keepRowLogits is JANIS_PARALLEL_SAMPLE=1's part here (qwen.ParallelSample).
 var keepRowLogits = os.Getenv("JANIS_PARALLEL_SAMPLE") == "1"

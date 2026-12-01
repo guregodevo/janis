@@ -295,6 +295,54 @@ func sampleTopK(logits []float32, p SampleParams, rng *rand.Rand, constrain bool
 		// full set rather than a deadlock.
 		idx = topProbs(logits, p.TopK, nil)
 	}
+	return int32(idx[drawTopK(idx, logits, p, rng)])
+}
+
+// sampleCandidates is sampleToken, top-k at a temperature and no grammar,
+// over a row's most likely tokens ids and their logits vals, in no order
+// (JANIS_GGML_TOPK): the same token as from every logit when there are at
+// least the top-k plus the penalty window of them (qwen.candidatesFor).
+// Ordered by id first, so ties break by the lower id, as topProbs breaks
+// them; the repetition penalty is sampleToken's.
+func sampleCandidates(ids []int32, vals []float32, p SampleParams, rng *rand.Rand, recent []int32) int32 {
+	ord := make([]int, len(ids))
+	for i := range ord {
+		ord[i] = i
+	}
+	sort.Slice(ord, func(a, b int) bool { return ids[ord[a]] < ids[ord[b]] })
+	v := make([]float32, len(ids))
+	at := make(map[int32]int, len(ids))
+	for i, o := range ord {
+		v[i] = vals[o]
+		at[ids[o]] = i
+	}
+	if p.RepeatPenalty > 1 && len(recent) > 0 {
+		lastN := p.RepeatLastN
+		if lastN <= 0 || lastN > len(recent) {
+			lastN = len(recent)
+		}
+		seen := make(map[int32]struct{}, lastN)
+		for _, id := range recent[len(recent)-lastN:] {
+			if _, ok := seen[id]; ok {
+				continue
+			}
+			seen[id] = struct{}{}
+			if i, ok := at[id]; ok {
+				if v[i] > 0 {
+					v[i] /= p.RepeatPenalty
+				} else {
+					v[i] *= p.RepeatPenalty
+				}
+			}
+		}
+	}
+	idx := topProbs(v, p.TopK, nil)
+	return ids[ord[idx[drawTopK(idx, v, p, rng)]]]
+}
+
+// drawTopK draws a rank among idx, the top-k of logits in candidate order:
+// top-p over their weights at the temperature, then one draw.
+func drawTopK(idx []int, logits []float32, p SampleParams, rng *rand.Rand) int {
 	topP := float64(p.TopP)
 	if topP <= 0 || topP > 1 {
 		topP = 1.0
@@ -320,10 +368,10 @@ func sampleTopK(logits []float32, p SampleParams, rng *rand.Rand, constrain bool
 	for rank := 0; rank < cut; rank++ {
 		acc += w[rank]
 		if r <= acc {
-			return int32(idx[rank])
+			return rank
 		}
 	}
-	return int32(idx[cut-1])
+	return cut - 1
 }
 
 // SampledGenerate decodes nGen tokens with temperature/top-p sampling. Unlike
