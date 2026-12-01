@@ -263,9 +263,9 @@ func LoadGatedDeltaNet(b engine.Backend, st *safetensors.File, prefix string, cf
 // a stateless single pass), returning [1, S, hidden].
 func (d *GatedDeltaNet) Forward(b engine.Backend, x engine.Tensor, cache *LinearCache) engine.Tensor {
 	S := x.Shape()[1]
-	qkv, z, aProj, bProj := d.project(b, x, S)
-	ys := d.scan(b, qkv, aProj, bProj, []*LinearCache{cache}, S, nil)
-	return d.output(b, x, ys, z, S)
+	qkv, z, aProj, bProj, whole := d.project(b, x, S)
+	ys := d.scan(b, qkv, aProj, bProj, []*LinearCache{cache}, S, nil, whole)
+	return d.output(b, x, ys, z, S, whole)
 }
 
 // ForwardBatch runs B conversations' next tokens, x [1, B, hidden], one row
@@ -274,22 +274,38 @@ func (d *GatedDeltaNet) Forward(b engine.Backend, x engine.Tensor, cache *Linear
 // held row (held, nil for none) keeps its tail and state.
 func (d *GatedDeltaNet) ForwardBatch(b engine.Backend, x engine.Tensor, caches []*LinearCache, held *rowsOn) engine.Tensor {
 	B := x.Shape()[1]
-	qkv, z, aProj, bProj := d.project(b, x, B)
-	ys := d.scan(b, qkv, aProj, bProj, caches, 1, held)
-	return d.output(b, x, ys, z, B)
+	qkv, z, aProj, bProj, whole := d.project(b, x, B)
+	if whole != nil {
+		qkv, z = d.cut(b, whole, 0), b.Reshape(d.cut(b, whole, 1), 1, B, d.VHeads, d.VDim)
+	}
+	ys := d.scan(b, qkv, aProj, bProj, caches, 1, held, nil)
+	return d.output(b, x, ys, z, B, nil)
 }
 
-// project is the layer's input projections for S rows.
-func (d *GatedDeltaNet) project(b engine.Backend, x engine.Tensor, S int) (qkv, z, aProj, bProj engine.Tensor) {
+// project is the layer's input projections for S rows. With the fused
+// projection (JANIS_FUSE_PROJ=1), whole is it, a and b are cut from it, and
+// qkv and z are nil: they are cut (d.cut) where a path reads them, so a path
+// that reads them where they lie makes no copy of them.
+func (d *GatedDeltaNet) project(b engine.Backend, x engine.Tensor, S int) (qkv, z, aProj, bProj, whole engine.Tensor) {
 	if d.InAll != nil {
-		parts := qwen.SplitLast(b, d.InAll.Forward(b, x), d.inRows)
-		return parts[0], b.Reshape(parts[1], 1, S, d.VHeads, d.VDim), parts[2], parts[3]
+		whole = d.InAll.Forward(b, x)
+		return nil, nil, d.cut(b, whole, 2), d.cut(b, whole, 3), whole
 	}
 	qkv = d.InQKV.Forward(b, x) // [1, S, convDim]
 	z = b.Reshape(d.InZ.Forward(b, x), 1, S, d.VHeads, d.VDim)
 	aProj = d.InA.Forward(b, x) // [1, S, Hv]
 	bProj = d.InB.Forward(b, x) // [1, S, Hv]
-	return qkv, z, aProj, bProj
+	return qkv, z, aProj, bProj, nil
+}
+
+// cut is the fused projection's part i (qkv, z, a, b), as qwen.SplitLast cuts it.
+func (d *GatedDeltaNet) cut(b engine.Backend, whole engine.Tensor, i int) engine.Tensor {
+	at := 0
+	for _, w := range d.inRows[:i] {
+		at += w
+	}
+	axis := len(whole.Shape()) - 1
+	return b.Slice(whole, axis, at, at+d.inRows[i])
 }
 
 // scan is the conv and the recurrence for len(caches) conversations of S new
@@ -297,7 +313,12 @@ func (d *GatedDeltaNet) project(b engine.Backend, x engine.Tensor, S int) (qkv, 
 // on its cache's tail and state -> ys [1, B*S, Hv, Dv]. The B conversations'
 // tails and states are stacked into one conv and one scan; one conversation
 // builds exactly the graph it always did.
-func (d *GatedDeltaNet) scan(b engine.Backend, qkv, aProj, bProj engine.Tensor, caches []*LinearCache, S int, held *rowsOn) engine.Tensor {
+//
+// whole, when not nil, is the fused projection qkv was cut from (its first
+// convDim channels): one conversation's prompt of at least the conv's tail
+// is then convolved from it where it lies (engine.CutConvolver), and the cut
+// itself is never computed.
+func (d *GatedDeltaNet) scan(b engine.Backend, qkv, aProj, bProj engine.Tensor, caches []*LinearCache, S int, held *rowsOn, whole engine.Tensor) engine.Tensor {
 	B := len(caches)
 	convDim := 2*d.KHeads*d.KDim + d.VHeads*d.VDim
 	keyDim := d.KHeads * d.KDim
@@ -339,10 +360,23 @@ func (d *GatedDeltaNet) scan(b engine.Backend, qkv, aProj, bProj engine.Tensor, 
 	} else {
 		tails = d.stackTails(b, caches)
 	}
-	convIn := b.Concat(tails, qkv, 1)
-	total := convIn.Shape()[1]
-	newTails := b.Slice(convIn, 1, total-(d.ConvK-1), total)
-	convOut := b.SiLU(d.Conv(b, convIn)) // [B, S, convDim]
+	var newTails, convOut engine.Tensor
+	if cc, ok := b.(engine.CutConvolver); ok && whole != nil && B == 1 && S >= d.ConvK-1 {
+		if c := cc.Conv1dDepthwiseOver(tails, whole, 0, convDim, d.ConvW); c != nil {
+			convOut = b.SiLU(c) // [1, S, convDim]
+			// The last K-1 rows of [tail ++ qkv] are qkv's: S >= K-1.
+			newTails = b.Cast(b.Slice(b.Slice(whole, 1, S-(d.ConvK-1), S), 2, 0, convDim), engine.F32)
+		}
+	}
+	if convOut == nil {
+		if qkv == nil {
+			qkv = d.cut(b, whole, 0)
+		}
+		convIn := b.Concat(tails, qkv, 1)
+		total := convIn.Shape()[1]
+		newTails = b.Slice(convIn, 1, total-(d.ConvK-1), total)
+		convOut = b.SiLU(d.Conv(b, convIn)) // [B, S, convDim]
+	}
 
 	// Gates, computed in f32 like the reference: beta = sigmoid(b),
 	// g = exp(-exp(A_log) * softplus(a + dt_bias)).
@@ -467,10 +501,21 @@ func (c *LinearCache) lentStack(caches []*LinearCache) *lentRow {
 }
 
 // output is the gated RMSNorm (norm over Dv, then silu(z) gate in f32) and
-// out_proj, for S rows: ys [1, S, Hv, Dv] -> [1, S, hidden].
-func (d *GatedDeltaNet) output(b engine.Backend, x, ys, z engine.Tensor, S int) engine.Tensor {
+// out_proj, for S rows: ys [1, S, Hv, Dv] -> [1, S, hidden]. whole, when not
+// nil, is the fused projection z was cut from: a prompt's gate is read from
+// it where it lies (engine.CutSiLUMuler).
+func (d *GatedDeltaNet) output(b engine.Backend, x, ys, z engine.Tensor, S int, whole engine.Tensor) engine.Tensor {
 	yn := b.RMSNorm(ys, d.NormW, d.Eps)
-	out := b.Mul(b.SiLU(b.Cast(z, engine.F32)), yn) // [1, S, Hv, Dv]
+	var out engine.Tensor
+	if cm, ok := b.(engine.CutSiLUMuler); ok && whole != nil && S > 1 {
+		out = cm.SiLUMulCut(whole, d.inRows[0], d.VHeads*d.VDim, yn) // [1, S, Hv, Dv]
+	}
+	if out == nil {
+		if z == nil {
+			z = b.Reshape(d.cut(b, whole, 1), 1, S, d.VHeads, d.VDim)
+		}
+		out = b.Mul(b.SiLU(b.Cast(z, engine.F32)), yn) // [1, S, Hv, Dv]
+	}
 	// Back to the activation dtype, as the reference does (precise_swiglu's
 	// astype): left in f32 it made out_proj's output f32, and the residual
 	// add promoted the whole stream to f32 from the first layer on.
