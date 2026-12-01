@@ -1,0 +1,34 @@
+# 02 Measuring
+
+## Principles
+
+| # | Principle | Evidence |
+|---|---|---|
+| 2.1 | Profile before choosing what to change: kernels (`nsys stats --report cuda_gpu_kern_sum`), API calls (`cuda_api_sum`), host (Go pprof). A guess ranked the costs wrong twice in one day. | `AGENTS.md` rule 13 |
+| 2.2 | Compare arms on one box in one run. Hosts with the same GPU differ by up to 1.6×. | `AGENTS.md` rule 14 (166 against 273 tok/s); the 27B at 20 streams: 503.5 on one 5090 host, 556 on another (r17, r16) |
+| 2.3 | Send one short request after each start before timing anything. The first forward repacks the weights: ~26 s, and with a long prompt it runs out of memory. | findings 38, 50 |
+| 2.4 | Batched or queued: if the time to first token grows by a fixed step per request, the requests were queued, whatever `JANIS_PARALLEL` says. | finding 1; `AGENTS.md` rule 6 |
+| 2.5 | Pin the commit a GPU host builds, and read the build's own record before the results. A branch name resolved seconds after a push gave the previous commit. | finding 56 |
+| 2.6 | Check in the trace or log that the new path ran. A flag the build ignores measures the old code. | finding 56 (r26: "layout 6" ran the old kernel, nsys showed `gated_delta_net_cuda`) |
+| 2.7 | Time a kernel on its own at the model's sizes, chaining runs and reading back only the end. A read-back of the outputs can be larger than the kernel. | r24: 27 MB read back hid the kernel; r25: ten scans chained through their state |
+| 2.8 | When a cost model and a measurement disagree by more than 2×, find why before changing the parts. Three changes aimed at the delta net's memory loads did nothing: the cost was instruction count. | finding 53 |
+
+## Tools on a rented GPU host
+
+| Tool | Works | Note |
+|---|---|---|
+| nsys | yes | not in the CUDA image: `apt-get install -y cuda-nsight-systems-12-9`; `--cuda-graph-trace=node`, or kernels inside CUDA graphs are missed |
+| ncu | no on vast | `ERR_NVGPUCTRPERM` (finding 55): time variants of the kernel instead |
+| `JANIS_GGML_MEMLOG=1` | yes | `ggml resident` lines: what each buffer holds, and how much of the device is outside janis's buffers |
+| `JANIS_PREFILL_TRACE=1`, `JANIS_BATCH_STATS=1`, `JANIS_GGML_TIMING=1` | yes | where a prefill's and a step's wall time goes |
+| `nvidia-smi -lms 500` | yes | peak memory over a run |
+
+## Traps met
+
+| Trap | What happened | Finding |
+|---|---|---|
+| A host without network to a dependency | go.dev and proxy.golang.org unreachable: setup failed | 57 |
+| A CPU without AVX | SIGILL as ggml loads | 57 |
+| Compat `libcuda` on a GeForce card | janis served on the CPU | 32 |
+| `pkill -f` over ssh | killed the ssh shell itself | operating notes |
+| A test whose inputs explode | random keys grew the delta net's state to 1e18; a relative tolerance meant nothing | chapter 07 |

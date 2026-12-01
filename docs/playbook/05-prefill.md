@@ -1,0 +1,28 @@
+# 05 Prefill
+
+Prefill reads a prompt in a few large forwards. It sets the time to first token and, with many short replies, a large part of a run.
+
+## Principles
+
+| # | Principle | Evidence |
+|---|---|---|
+| 5.1 | Compare prefill kernels against the best server on the same card, by kernel name. On the 27B the 4-bit matmul was within 4% of vLLM's; the rest was 111 against 21 ms. Classify by name with care: vLLM's attention and delta net kernels contain `cutlass` and a matmul pattern took them. | finding 51 |
+| 5.2 | Start waiting requests before the next decode step, but bound how many a round: all at once runs out of memory beside the running replies. | finding 44 (`JANIS_PREFILL_ALL=N`) |
+| 5.3 | Order does not beat speed: the last of N first tokens is at least N prefills. | finding 45 |
+| 5.4 | A cut of a fused projection over many tokens is not contiguous: a slice copies it. Feed consumers views where the kernels take strides. | findings 52 (480 copies, 17.3 ms), `JANIS_GGML_FEWER_COPIES=1` (49 → 21.8 ms) |
+| 5.5 | A recurrent layer's prompt scan is a sequence of dependent steps: its kernel must keep the per-token work small, or be chunked. ggml's token-serial delta net spends two 5-step shuffle reductions a column a token. | findings 53, 54 |
+| 5.6 | Attention over a long prompt chunk without flash attention materializes the scores and converts types around them: 13.9 ms against vLLM's 2.4 on the 27B. | finding 51; open item 8 |
+| 5.7 | Larger prefill chunks are faster until memory: 2,048 / 512 / 256 tokens gave 407 / 428 / 457 ms for the 27B. | r14/r15 in #113 |
+
+## The 27B's prefill, one ~1,150-token prompt (nsys, RTX 5090)
+
+| Kind | janis (r21) | vLLM 0.34.0 (r18) | Lever |
+|---|---|---|---|
+| 4-bit matmul | 254.6 ms | 244.2 ms (Marlin) | 4%: Marlin's kernel |
+| Gated delta net | 48.9 ms; 25.8 with layout 6 (finding 54) | 7.8 ms (chunked, FlashInfer) | kernel mapping, then chunking |
+| Copies | 21.5 ms | 0 | views (5.4) |
+| Attention | 13.9 ms: softmax 6.1, QK gemm 2.5, f16/f32 converts 5.3 | 2.4 ms | flash attention for prompt chunks |
+| The rest: elementwise, norms, conv | 26.9 ms | 11.1 ms | fusion |
+| All kernels | 365.8 ms | 265.4 ms | |
+| GPU idle between kernels | ~45 ms | ~17 ms | fewer kernels |
+| Wall | 410 ms | 282–324 ms (hosts differ) | |

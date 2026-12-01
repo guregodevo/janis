@@ -1,0 +1,26 @@
+# 06 Kernels
+
+janis runs ggml (llama.cpp b8640). Facts about ggml-cuda that decided a change are in `AGENTS.md` ("ggml-cuda (b8640) facts"); this chapter is how to work with them.
+
+## Principles
+
+| # | Principle | Evidence |
+|---|---|---|
+| 6.1 | Change ggml by a patch script in `scripts/ggml-patches/`, applied by `scripts/fetch-ggml.sh --cuda`. The build's tag carries the patches' checksum, so a changed patch rebuilds; the release cache key names them too. | `gdn-inplace.py`; #115 |
+| 6.2 | Add a new kernel beside ggml's and switch to it by the node's `op_params`, set from Go behind a flag. The CPU op and the op's constructor ignore `op_params`, so an unpatched build runs as before. | `gdn-inplace.py` (`op_params[0]`); `gdn-tiles.py` (`op_params[1]`, branch `chunked-gdn`) |
+| 6.3 | Count a kernel's instructions per unit of work, not only its bytes. By its code, ggml's delta net spends ~43 warp instructions a state column a token, 12 of them arithmetic (a count, not a profile). Measured: three changes to its memory reads did nothing; a mapping with fewer shuffles cut a scan from 1.25–1.44 to 0.91–0.94 ms. | findings 53, 54 |
+| 6.4 | Put the reduced dimension in a lane, not across the warp, when the reduction repeats every step. 4 lanes a 128-row column: 2 shuffles instead of 5, four accumulators a lane. | finding 54 |
+| 6.5 | Measure layouts of one kernel in one build, chosen at run time, so one GPU run compares them. | `JANIS_GGML_GDN_TILES=1-7` (branch `chunked-gdn`) |
+| 6.6 | A changed summation order changes the bits. A kernel that keeps each output's arithmetic order gives the same bits; say which one a change is. | layouts 1–5 the kernel's bits, 6–7 not (findings 53, 54) |
+| 6.7 | ggml-cuda gives each output element of `mul_mat_vec_f` a warp, gives up CUDA graphs past 8 rows of `mul_mat_id`, runs cuBLAS in TF32, and quantizes a 4-bit matmul's input to 8 bits. Plan around these. | `AGENTS.md` facts; findings 22, 34 |
+| 6.8 | A graph allocator whose reserve failed is not reused: make a new one for a retry. | finding 49 |
+
+## The delta net kernel, measured (1,124 tokens × 48 heads of 128, RTX 5090)
+
+| Layout | ms a scan | Bits |
+|---|---|---|
+| ggml's (a warp a column) | 1.25–1.44 | reference |
+| Tiles in shared memory, 5 block shapes (1–5) | 1.09–1.47 | same |
+| 4 lanes a column (6) | 0.91–0.94 | rounding |
+| 8 lanes a column (7) | 1.00 | rounding |
+| vLLM's chunked kernel, for scale | ~0.16 (7.8 ms ÷ 48) | |
