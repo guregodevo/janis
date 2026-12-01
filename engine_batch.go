@@ -7,7 +7,6 @@ import (
 	"slices"
 	"time"
 
-	"github.com/guregodevo/janis/chat"
 	"github.com/guregodevo/janis/engine"
 	"github.com/guregodevo/janis/qwen"
 )
@@ -38,8 +37,9 @@ type Reply interface{ Done() bool }
 
 // chatGen is the Engine's Reply: a generation on one slot's session.
 type chatGen struct {
-	slot int
-	g    *qwen.Gen
+	slot   int
+	g      *qwen.Gen
+	opened bool // the prompt ended inside the think block
 }
 
 func (c *chatGen) Done() bool { return c.g.Done() }
@@ -211,7 +211,7 @@ func (e *Engine) BeginChat(msgs []Message, opts Options, onDelta func(string)) (
 		}
 	}
 	te := time.Now()
-	ids := e.tok.Encode(chat.ApplyTemplateEffort(e.mtype, msgs, opts.ReasoningEffort))
+	ids := e.tok.Encode(e.prompt(msgs, opts))
 	p, maxTok := e.sampleParams(opts, onDelta)
 	maxTok = e.replyBudget(opts, maxTok, len(ids))
 	encoded := time.Since(te)
@@ -228,7 +228,7 @@ func (e *Engine) BeginChat(msgs []Message, opts Options, onDelta func(string)) (
 	if g == nil {
 		return nil, nil
 	}
-	return &chatGen{slot: slot, g: g}, nil
+	return &chatGen{slot: slot, g: g, opened: e.opensThinking(opts)}, nil
 }
 
 // beginSlot prefills ids on the free slot and begins its reply: BeginChat
@@ -375,7 +375,8 @@ func (e *Engine) ResetSessions() {
 
 // FinishChat ends a reply, done or not, frees its slot and returns its text.
 func (e *Engine) FinishChat(r Reply) string {
-	text, _ := e.reply(e.finishSlot(r.(*chatGen)))
+	c := r.(*chatGen)
+	text, _ := e.reply(e.finishSlot(c), c.opened)
 	return text
 }
 

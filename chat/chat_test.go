@@ -186,3 +186,37 @@ func TestSplitThinkingPartsQwensReply(t *testing.T) {
 		lastText, lastReasoning = text, reasoning
 	}
 }
+
+// Qwen3.5's own template opens the think block of a turn that thinks; the
+// reply then starts inside it. Qwen3's does not, and JANIS_OPEN_THINK=0
+// leaves Qwen3.5's to the model.
+func TestQwen35OpensTheThinkBlock(t *testing.T) {
+	cases := []struct {
+		mt, env, effort string
+		opens           bool
+	}{
+		{"qwen3_5", "", "high", true},
+		{"qwen3_5", "", "none", false},
+		{"qwen3_5", "", "", false},
+		{"qwen3_5", "0", "high", false},
+		{"qwen3", "", "high", false},
+		{"qwen3_moe", "", "high", false},
+		{"inkling2_loop", "", "high", false},
+	}
+	for _, c := range cases {
+		t.Setenv("JANIS_OPEN_THINK", c.env)
+		if got := OpensThinking(c.mt, c.effort); got != c.opens {
+			t.Errorf("%s env=%q effort=%q: opens %v, want %v", c.mt, c.env, c.effort, got, c.opens)
+		}
+	}
+	split := []struct{ reply, text, reasoning string }{
+		{"Let me see.\n</think>\n\nThe answer.", "The answer.", "Let me see.\n"},
+		{"Still going", "", "Still going"},
+		{"\n</think>\n\n<tool_call>{}</tool_call>", "<tool_call>{}</tool_call>", ""},
+	}
+	for _, c := range split {
+		if text, reasoning := SplitOpenedThinking("qwen3_5", c.reply); text != c.text || reasoning != c.reasoning {
+			t.Errorf("%q: (%q, %q), want (%q, %q)", c.reply, text, reasoning, c.text, c.reasoning)
+		}
+	}
+}

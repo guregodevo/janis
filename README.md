@@ -156,6 +156,12 @@ another installed model swaps it. `/v1/models` carries each model's
 Memdoor connects it with `memdoor connect local --base http://localhost:8090/v1`,
 no key, on this machine or on a box reached over ssh.
 
+`reasoning_effort` turns thinking on (any level) or off (`none`) for Qwen3 and
+Qwen3.5. The thinking comes back as `reasoning_content`. For Qwen3.5 the
+prompt opens the `<think>` block, as the model's own chat template does, so a
+turn that is asked to think does. `JANIS_OPEN_THINK=0` leaves the choice to
+the model.
+
 ### Many requests on one GPU
 
 `JANIS_PARALLEL=N` decodes up to N requests together on a GPU. A step reads
