@@ -44,13 +44,17 @@ var hostCalls = struct {
 	sync.Mutex
 	n     map[string]int64
 	bytes map[string]int64
-}{n: map[string]int64{}, bytes: map[string]int64{}}
+	ns    map[string]int64
+}{n: map[string]int64{}, bytes: map[string]int64{}, ns: map[string]int64{}}
 
-func countHost(what string, bytes int64) {
+// countHost adds a call of what that moved bytes and took since t0.
+func countHost(what string, bytes int64, t0 time.Time) {
+	d := time.Since(t0).Nanoseconds()
 	key := what + " " + hostSite()
 	hostCalls.Lock()
 	hostCalls.n[key]++
 	hostCalls.bytes[key] += bytes
+	hostCalls.ns[key] += d
 	hostCalls.Unlock()
 }
 
@@ -78,28 +82,28 @@ func hostSite() string {
 
 func tensorGet(t *C.struct_ggml_tensor, data unsafe.Pointer, offset, size C.size_t) {
 	if hostLog {
-		countHost("get", int64(size))
+		defer countHost("get", int64(size), time.Now())
 	}
 	C.ggml_backend_tensor_get(t, data, offset, size)
 }
 
 func tensorSet(t *C.struct_ggml_tensor, data unsafe.Pointer, offset, size C.size_t) {
 	if hostLog {
-		countHost("set", int64(size))
+		defer countHost("set", int64(size), time.Now())
 	}
 	C.ggml_backend_tensor_set(t, data, offset, size)
 }
 
 func backendSync(be C.ggml_backend_t) {
 	if hostLog {
-		countHost("sync", 0)
+		defer countHost("sync", 0, time.Now())
 	}
 	C.ggml_backend_synchronize(be)
 }
 
 func graphCompute(be C.ggml_backend_t, g *C.struct_ggml_cgraph) C.enum_ggml_status {
 	if hostLog {
-		countHost("compute", 0)
+		defer countHost("compute", 0, time.Now())
 	}
 	return C.ggml_backend_graph_compute(be, g)
 }
@@ -116,9 +120,10 @@ func HostReport() string {
 	sort.Slice(keys, func(i, j int) bool { return hostCalls.n[keys[i]] > hostCalls.n[keys[j]] })
 	parts := make([]string, 0, len(keys))
 	for _, k := range keys {
-		parts = append(parts, fmt.Sprintf("%s %d× %.1f KiB", k, hostCalls.n[k], float64(hostCalls.bytes[k])/1024))
+		parts = append(parts, fmt.Sprintf("%s %d× %.1f KiB %.1f ms", k, hostCalls.n[k], float64(hostCalls.bytes[k])/1024, float64(hostCalls.ns[k])/1e6))
 	}
 	clear(hostCalls.n)
 	clear(hostCalls.bytes)
+	clear(hostCalls.ns)
 	return strings.Join(parts, "; ")
 }
