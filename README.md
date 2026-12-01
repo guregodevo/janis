@@ -252,6 +252,7 @@ keep the flag.
 | `POST /v1/weights/revert` | `{}` | every weight back to the checkpoint |
 | `POST /v1/weights/save` | `{"path":"…"}` | the edits to a safetensors file |
 | `POST /v1/weights/load` | `{"path":"…"}` | an edits file applied, all of it or none |
+| `POST /v1/hidden` | `{"messages":[…],"reasoning_effort":"high","prefix":"…","layers":[8,16],"last":1}` | the residual stream after each of `layers`' blocks (0 is the first) at the prompt's last `last` tokens: `tokens`, `width`, `layers`, `positions`, `states[layer][position]`. `prefix` is the start of a reply, added after the chat template as it is. A forward pass of its own: no session is read or changed |
 
 A call that changes weights answers `{"edits":[…]}`, the weights replaced
 now. Every edit resets the sessions. A cached prefix of other weights is

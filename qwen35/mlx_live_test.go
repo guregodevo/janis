@@ -151,3 +151,40 @@ func TestABatchedStepIsEachConversationsOwnStep(t *testing.T) {
 		}
 	}
 }
+
+// THE LAST LAYER'S HIDDEN STATE IS WHAT THE HEAD READS.
+//
+// Hidden's state after the last block, through the final norm and the head,
+// is Logits' answer; an earlier layer's is another vector.
+func TestHiddenAfterTheLastBlockGivesTheLogits(t *testing.T) {
+	b, m := smallModel(t)
+	ids := []int32{785, 6722, 315, 9625, 374}
+	want := b.Floats(m.Logits(b, ids))
+	last := m.Cfg.Layers - 1
+	hs := m.Hidden(b, ids, []int{0, last})
+	h := b.Slice(hs[1], 1, len(ids)-1, len(ids))
+	got := b.Floats(m.head(b, m.Norm.Forward(b, h)))
+	if len(got) != len(want) {
+		t.Fatalf("%d logits from the hidden state, %d from Logits", len(got), len(want))
+	}
+	for i := range want {
+		if math.Abs(float64(got[i]-want[i])) > 1e-3 {
+			t.Fatalf("logit %d is %v from the hidden state, %v from Logits", i, got[i], want[i])
+		}
+	}
+	first := b.Floats(b.Slice(hs[0], 1, len(ids)-1, len(ids)))
+	lastV := b.Floats(h)
+	if len(first) != m.Cfg.Hidden || len(lastV) != m.Cfg.Hidden {
+		t.Fatalf("states of %d and %d values, the width is %d", len(first), len(lastV), m.Cfg.Hidden)
+	}
+	same := true
+	for i := range first {
+		if first[i] != lastV[i] {
+			same = false
+			break
+		}
+	}
+	if same {
+		t.Fatal("layer 0's state is the last layer's")
+	}
+}
