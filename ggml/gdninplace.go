@@ -20,6 +20,21 @@ import (
 // 20 rows, 4 ms of 41 (RTX 5090, 2026-11-30).
 var gdnInPlaceWanted = os.Getenv("JANIS_GGML_GDN_INPLACE") == "1"
 
+// gdnTiles is JANIS_GGML_GDN_TILES=1: a gated delta net over a prompt
+// reads its tokens' q, k, v, g and beta from shared memory, a tile at a
+// time, where the backend's ggml does it (scripts/ggml-patches/gdn-tiles.py):
+// the same results. ggml without the patch, the CPU's among them, ignores it.
+var gdnTiles = os.Getenv("JANIS_GGML_GDN_TILES") == "1"
+
+// gdnTiled asks r, a gated delta net over T tokens, for the tiled kernel,
+// with JANIS_GGML_GDN_TILES=1 and more than one token: a decode step's
+// single token gains nothing from a tile.
+func gdnTiled(r *C.struct_ggml_tensor, T int) {
+	if gdnTiles && T > 1 {
+		r.op_params[1] = 1
+	}
+}
+
 // gdnInPlace reports whether this backend's gated delta net writes its
 // state in place when asked: a node of 16 values a head, run once with the
 // flag, changed the state it read. An unpatched ggml, the CPU's among them,
