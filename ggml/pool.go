@@ -10,6 +10,8 @@ package ggml
 import "C"
 
 import (
+	"os"
+
 	"github.com/guregodevo/janis/engine"
 )
 
@@ -202,6 +204,22 @@ func (p *kvPool) Attend(q engine.Tensor, lens []int, scale float32) engine.Tenso
 		mask = as(b.FromFloats(poolMaskAt(lens, L), B, 1, 1, L))
 	}
 	kShape, vShape := []int{B, p.hk, L, p.d}, []int{B, p.hk, L, p.dv}
+	if rep := H / p.hk; gqaRows && rep > 1 && H%p.hk == 0 {
+		// The rep query heads that share a key head are the rows of one
+		// matmul against it (JANIS_GGML_GQA_ROWS=1), so each key and value
+		// is read once: broadcast to every query head, the 27B's keys
+		// were read six times, 3.6 ms of a 25 ms step at 20 rows (RTX 5090).
+		return b.op(engine.F32, []int{B, H, 1, p.dv}, []*tensor{tq, p.k, p.v, mask}, func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor {
+			kk := cachePrefix(ctx, p.k.grp, kShape) // ne (D, L, Hk, B)
+			vv := cachePrefix(ctx, p.v.grp, vShape) // ne (Dv, L, Hk, B)
+			q := C.ggml_reshape_4d(ctx, contig(ctx, f32(ctx, tq)), C.int64_t(p.d), C.int64_t(rep), C.int64_t(p.hk), C.int64_t(B))
+			kq := C.ggml_mul_mat(ctx, kk, q) // ne (L, rep, Hk, B)
+			m := C.ggml_repeat_4d(ctx, mask.t, C.int64_t(L), C.int64_t(rep), 1, C.int64_t(B))
+			pr := C.ggml_soft_max_ext(ctx, kq, m, C.float(scale), 0)
+			out := C.ggml_mul_mat(ctx, valuesT(ctx, vv, p.v.kv8()), pr) // ne (Dv, rep, Hk, B)
+			return C.ggml_reshape_4d(ctx, out, C.int64_t(p.dv), 1, C.int64_t(H), C.int64_t(B))
+		})
+	}
 	return b.op(engine.F32, []int{B, H, 1, p.dv}, []*tensor{tq, p.k, p.v, mask}, func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor {
 		kk := cachePrefix(ctx, p.k.grp, kShape)     // ne (D, L, Hk, B)
 		vv := cachePrefix(ctx, p.v.grp, vShape)     // ne (Dv, L, Hk, B)
@@ -210,6 +228,9 @@ func (p *kvPool) Attend(q engine.Tensor, lens []int, scale float32) engine.Tenso
 		return C.ggml_mul_mat(ctx, valuesT(ctx, vv, p.v.kv8()), pr) // ne (Dv, 1, H, B)
 	})
 }
+
+// gqaRows is JANIS_GGML_GQA_ROWS=1 (kvPool.Attend).
+var gqaRows = os.Getenv("JANIS_GGML_GQA_ROWS") == "1"
 
 // poolMaskAt is the [B, n] mask: row j 0 for its first lens[j] keys, -inf
 // past them.

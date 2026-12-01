@@ -16,10 +16,14 @@ import (
 // output is sigmoid-gated before o_proj.
 type Attention struct {
 	QProj, KProj, VProj, OProj *qwen.QuantLinear
-	QNorm, KNorm               *qwen.RMSNorm
-	NHeads, NKVHeads, HeadDim  int
-	RopeDims                   int
-	RopeBase, Scale            float32
+	// QKV is q_proj, k_proj and v_proj as one layer (qwen.FuseProjections),
+	// the three nil; qkvRows their output widths in order.
+	QKV                       *qwen.QuantLinear
+	qkvRows                   []int
+	QNorm, KNorm              *qwen.RMSNorm
+	NHeads, NKVHeads, HeadDim int
+	RopeDims                  int
+	RopeBase, Scale           float32
 }
 
 // LoadAttention loads the projections under prefix (".../self_attn").
@@ -35,14 +39,27 @@ func LoadAttention(b engine.Backend, st *safetensors.File, prefix string, cfg qw
 		Scale:    float32(1.0 / math.Sqrt(float64(cfg.HeadDim))),
 	}
 	var err error
-	if a.QProj, err = load("q_proj"); err != nil {
-		return nil, err
+	if qwen.FuseProjections {
+		ps := []string{prefix + ".q_proj", prefix + ".k_proj", prefix + ".v_proj"}
+		gs, bits := cfg.QuantFor(ps[0])
+		g1, b1 := cfg.QuantFor(ps[1])
+		g2, b2 := cfg.QuantFor(ps[2])
+		if g1 == gs && g2 == gs && b1 == bits && b2 == bits {
+			if a.QKV, a.qkvRows, err = qwen.LoadQuantLinearRows(b, st, ps, gs, bits); err != nil {
+				a.QKV = nil
+			}
+		}
 	}
-	if a.KProj, err = load("k_proj"); err != nil {
-		return nil, err
-	}
-	if a.VProj, err = load("v_proj"); err != nil {
-		return nil, err
+	if a.QKV == nil {
+		if a.QProj, err = load("q_proj"); err != nil {
+			return nil, err
+		}
+		if a.KProj, err = load("k_proj"); err != nil {
+			return nil, err
+		}
+		if a.VProj, err = load("v_proj"); err != nil {
+			return nil, err
+		}
 	}
 	if a.OProj, err = load("o_proj"); err != nil {
 		return nil, err
@@ -91,12 +108,19 @@ func (a *Attention) ForwardBatch(b engine.Backend, x engine.Tensor, caches []*qw
 
 // project is q, its gate, k and v for L rows, each [1, L, heads, hd].
 func (a *Attention) project(b engine.Backend, x engine.Tensor, L int) (q, gate, k, v engine.Tensor) {
+	var qo, ko, vo engine.Tensor
+	if a.QKV != nil {
+		parts := qwen.SplitLast(b, a.QKV.Forward(b, x), a.qkvRows)
+		qo, ko, vo = parts[0], parts[1], parts[2]
+	} else {
+		qo, ko, vo = a.QProj.Forward(b, x), a.KProj.Forward(b, x), a.VProj.Forward(b, x)
+	}
 	// q_proj packs [query, gate] per head: [1, L, H, 2*hd] -> two [1, L, H, hd].
-	qg := b.Reshape(a.QProj.Forward(b, x), 1, L, a.NHeads, 2*a.HeadDim)
+	qg := b.Reshape(qo, 1, L, a.NHeads, 2*a.HeadDim)
 	q = a.QNorm.Forward(b, b.Slice(qg, 3, 0, a.HeadDim))
 	gate = b.Slice(qg, 3, a.HeadDim, 2*a.HeadDim)
-	k = a.KNorm.Forward(b, b.Reshape(a.KProj.Forward(b, x), 1, L, a.NKVHeads, a.HeadDim))
-	v = b.Reshape(a.VProj.Forward(b, x), 1, L, a.NKVHeads, a.HeadDim)
+	k = a.KNorm.Forward(b, b.Reshape(ko, 1, L, a.NKVHeads, a.HeadDim))
+	v = b.Reshape(vo, 1, L, a.NKVHeads, a.HeadDim)
 	return q, gate, k, v
 }
 

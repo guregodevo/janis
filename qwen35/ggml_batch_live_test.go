@@ -416,3 +416,52 @@ func TestGreedyRepliesDecodedTogetherAreTheRepliesAloneOnGGML(t *testing.T) {
 		}
 	}
 }
+
+// FUSED PROJECTIONS GIVE THE LOGITS OF THE PARTS, on ggml.
+//
+// With JANIS_FUSE_PROJ=1 a layer's projections of one input are loaded as one
+// layer and read in one matmul; the logits of a prompt and of the next token
+// are the ones the separate projections give.
+func TestFusedProjectionsGiveTheLogitsOfTheParts(t *testing.T) {
+	ids := []int32{785, 6722, 315, 9625, 374, 9707, 11, 1879}
+	logits := func(fused bool) ([]float32, []float32, *Model) {
+		was := qwen.FuseProjections
+		qwen.FuseProjections = fused
+		defer func() { qwen.FuseProjections = was }()
+		b, m := ggmlModel(t)
+		s := m.NewSession()
+		first := s.Prefill(b, ids, nil)
+		next := b.Floats(m.forwardCachedT(b, b.FromInt32([]int32{264}, 1), 1, len(ids), s.Caches))
+		return first, next, m
+	}
+	wantP, wantN, _ := logits(false)
+	gotP, gotN, m := logits(true)
+	fusedLinear, fusedAttn, fusedMLP := false, false, false
+	for _, bl := range m.Blocks {
+		fusedLinear = fusedLinear || (bl.Linear != nil && bl.Linear.InAll != nil)
+		fusedAttn = fusedAttn || (bl.Attn != nil && bl.Attn.QKV != nil)
+		fusedMLP = fusedMLP || bl.FFN.GateUp != nil
+	}
+	if !fusedLinear || !fusedAttn || !fusedMLP {
+		t.Fatalf("fused: linear %v, attention %v, MLP %v; want all", fusedLinear, fusedAttn, fusedMLP)
+	}
+	for _, c := range []struct {
+		name      string
+		got, want []float32
+	}{{"prompt", gotP, wantP}, {"next token", gotN, wantN}} {
+		maxDiff, gotTop, wantTop := 0.0, 0, 0
+		for i := range c.want {
+			maxDiff = max(maxDiff, math.Abs(float64(c.got[i]-c.want[i])))
+			if c.got[i] > c.got[gotTop] {
+				gotTop = i
+			}
+			if c.want[i] > c.want[wantTop] {
+				wantTop = i
+			}
+		}
+		t.Logf("%s: max |diff| %.6f, top %d / %d", c.name, maxDiff, gotTop, wantTop)
+		if gotTop != wantTop || maxDiff > 1e-3 {
+			t.Errorf("%s: fused top %d, parts %d, max |diff| %.6f", c.name, gotTop, wantTop, maxDiff)
+		}
+	}
+}

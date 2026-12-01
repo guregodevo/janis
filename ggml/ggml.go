@@ -168,6 +168,11 @@ type Backend struct {
 	// flash is whether attention is ggml's fused flash attention (SDPA);
 	// else the value cache is kept transposed (AppendValues).
 	flash bool
+	// gdnOnce, gdnInPlaceOK: whether the gated delta net writes its state
+	// in place here (gdnInPlace), found once.
+	gdnOnce      sync.Once
+	gdnChecked   bool
+	gdnInPlaceOK bool
 	// kvQ8 is JANIS_KV=q8_0, read at New: the caches that can be are Q8_0
 	// (cacheType).
 	kvQ8 bool
@@ -1065,6 +1070,23 @@ func (b *Backend) flushLocked() {
 	t1 := time.Now()
 	galloc := C.ggml_gallocr_new(b.buft)
 	if !allocGraph(galloc, g) {
+		// What the device holds for results nobody holds any more is
+		// freed by finalizers after a collection, and freed survivors'
+		// buffers wait in the pool to be taken again: both are given
+		// back before the layout is tried once more. 20 conversations of
+		// the 27B on an RTX 5090 failed a batch of 62 results while rows
+		// moved, at 31 of 32 GB (2026-11-30).
+		// The second try takes a new allocator: one whose buffer failed
+		// lays the graph out again over no buffer (a SIGSEGV on an RTX
+		// 5090, 2026-12-01).
+		before := b.devFree()
+		C.ggml_gallocr_free(galloc)
+		b.reclaim()
+		galloc = C.ggml_gallocr_new(b.buft)
+		fmt.Fprintf(os.Stderr, "ggml: no room for a batch of %d results: %.1f MiB free after a reclaim, %.1f before\n",
+			len(pending), float64(b.devFree())/(1<<20), float64(before)/(1<<20))
+	}
+	if !allocGraph(galloc, g) {
 		// Out of device memory. Computing the graph over unallocated
 		// tensors was a SIGSEGV that took the server down; the server
 		// recovers the panic and answers the next request.
@@ -1220,6 +1242,28 @@ func allocGraph(galloc C.ggml_gallocr_t, g *C.struct_ggml_cgraph) bool {
 		return false
 	}
 	return bool(C.ggml_gallocr_alloc_graph(galloc, g))
+}
+
+// reclaim gives the device back what nothing holds: a collection, the
+// finalizers it queued run (a freed result can free what it held, so three
+// rounds), and the pool of freed survivors' buffers emptied. Called with
+// b.mu held, never memMu (the finalizers take it).
+func (b *Backend) reclaim() {
+	for range 3 {
+		runtime.GC()
+		done := make(chan struct{})
+		mark := new([16]byte)
+		runtime.SetFinalizer(mark, func(*[16]byte) { close(done) })
+		mark = nil
+		runtime.GC()
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+		}
+	}
+	memMu.Lock()
+	drainOwned(b.buft)
+	memMu.Unlock()
 }
 
 // failAllocs is how many graph layouts fail as on a full device: for tests.
@@ -1638,6 +1682,17 @@ func (b *Backend) SiLU(x engine.Tensor) engine.Tensor {
 		return C.ggml_silu(c, t)
 	})
 }
+
+// SwiGLU is ggml_swiglu: silu of the first half of x's last axis times the
+// second half (engine.GatedSwiGLU).
+func (b *Backend) SwiGLU(x engine.Tensor) engine.Tensor {
+	tx := as(x)
+	shape := append([]int(nil), tx.shape...)
+	shape[len(shape)-1] /= 2
+	return b.op(engine.F32, shape, []*tensor{tx}, func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor {
+		return C.ggml_swiglu(ctx, contig(ctx, f32(ctx, tx)))
+	})
+}
 func (b *Backend) Gelu(x engine.Tensor) engine.Tensor {
 	return b.unary(x, func(c *C.struct_ggml_context, t *C.struct_ggml_tensor) *C.struct_ggml_tensor {
 		return C.ggml_gelu(c, t)
@@ -2012,6 +2067,11 @@ func (b *Backend) AppendValues(cache, x engine.Tensor) engine.Tensor {
 // the values Q8_0 too: the cache a token is about half of f16's, where the
 // transposed value cache keeps the values f16.
 func flashOnGPU() bool { return os.Getenv("JANIS_GGML_FLASH") == "1" }
+
+// fewerCopies (JANIS_GGML_FEWER_COPIES=1) gives the gated delta scan q, k
+// and v as views of the conv's output instead of copies: the kernel reads
+// them by their strides. Copies were 11% of the 27B's prefill on an RTX 5090.
+var fewerCopies = os.Getenv("JANIS_GGML_FEWER_COPIES") == "1"
 
 // flashOnCPU is whether the CPU backend uses flash attention:
 // JANIS_GGML_FLASH=1 or 0, else on x86 (prefill 14.9 → 19.1 tok/s on four
@@ -2501,11 +2561,26 @@ func (b *Backend) SDPA(q, k, v engine.Tensor, scale float32, causal bool) engine
 		if tv.dt != engine.F32 && tv.dt != engine.F16 {
 			vv = f32(ctx, tv)
 		}
-		kq := C.ggml_mul_mat(ctx, kk, qq) // ne (Lk, Lq, H, B)
 		var mask *C.struct_ggml_tensor
 		if tmask != nil {
 			mask = tmask.t
 		}
+		if Hk := tk.shape[1]; gqaRows && Lq == 1 && Hk > 0 && H%Hk == 0 && H > Hk {
+			// One query row: the heads that share a key head are the rows
+			// of one matmul against it, as a pool's attention reads them
+			// (JANIS_GGML_GQA_ROWS=1), so a conversation decoded alone and
+			// in a batch take the same kernels.
+			rep := H / Hk
+			qq = C.ggml_reshape_4d(ctx, contig(ctx, qq), C.int64_t(tq.shape[3]), C.int64_t(rep), C.int64_t(Hk), C.int64_t(B))
+			kq := C.ggml_mul_mat(ctx, kk, qq) // ne (Lk, rep, Hk, B)
+			if mask != nil {
+				mask = C.ggml_repeat_4d(ctx, mask, mask.ne[0], C.int64_t(rep), mask.ne[2], mask.ne[3])
+			}
+			p := C.ggml_soft_max_ext(ctx, kq, mask, C.float(scale), 0)
+			out := C.ggml_mul_mat(ctx, valuesT(ctx, vv, tv.kv8()), p) // ne (Dv, rep, Hk, B)
+			return C.ggml_reshape_4d(ctx, out, C.int64_t(Dv), 1, C.int64_t(H), C.int64_t(B))
+		}
+		kq := C.ggml_mul_mat(ctx, kk, qq) // ne (Lk, Lq, H, B)
 		p := C.ggml_soft_max_ext(ctx, kq, mask, C.float(scale), 0)
 		// A value cache kept transposed (AppendValues) is read as it is;
 		// any other V is copied transposed.
@@ -3347,6 +3422,7 @@ func (b *Backend) GatedDeltaScan(q, k, v, g, beta, state engine.Tensor) (engine.
 	}
 	rep := Hv / Hk
 	rows := T*B + Dv*B
+	inPlace := b.gdnInPlaceFor(ts)
 	res := b.op(engine.F32, []int{rows, Hv * Dv}, []*tensor{tq, tk, tv, tg, tb, ts}, func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor {
 		heads := func(t *tensor) *C.struct_ggml_tensor {
 			x := C.ggml_reshape_4d(ctx, contig(ctx, f32(ctx, t)), C.int64_t(Dk), 1, C.int64_t(Hk), C.int64_t(T*B))
@@ -3361,9 +3437,16 @@ func (b *Backend) GatedDeltaScan(q, k, v, g, beta, state engine.Tensor) (engine.
 		gh := C.ggml_reshape_4d(ctx, C.ggml_log(ctx, contig(ctx, f32(ctx, tg))), 1, C.int64_t(Hv), C.int64_t(T), C.int64_t(B))
 		bh := C.ggml_reshape_4d(ctx, contig(ctx, f32(ctx, tb)), 1, C.int64_t(Hv), C.int64_t(T), C.int64_t(B))
 		sh := C.ggml_reshape_4d(ctx, contig(ctx, f32(ctx, ts)), C.int64_t(Dk), C.int64_t(Dv), C.int64_t(Hv), C.int64_t(B))
-		return C.ggml_gated_delta_net(ctx, qh, kh, vh, gh, bh, sh)
+		r := C.ggml_gated_delta_net(ctx, qh, kh, vh, gh, bh, sh)
+		if inPlace {
+			r.op_params[0] = 1 // the new state into ts (gdnInPlace)
+		}
+		return r
 	})
 	y := b.Reshape(b.Slice(res, 0, 0, T*B), B, T, Hv, Dv)
+	if inPlace {
+		return y, state
+	}
 	st := b.Reshape(b.Slice(res, 0, T*B, rows), B, Hv, Dv, Dk)
 	return y, st
 }
@@ -3384,6 +3467,7 @@ func (b *Backend) GatedDeltaConvScan(conv, logG, beta, state engine.Tensor, Hk, 
 	rep := Hv / Hk
 	n := C.int64_t(T * B)
 	rows := T*B + D*B
+	inPlace := b.gdnInPlaceFor(ts)
 	res := b.op(engine.F32, []int{rows, Hv * D}, []*tensor{tc, tg, tb, ts}, func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor {
 		x := C.ggml_reshape_2d(ctx, contig(ctx, f32(ctx, tc)), C.int64_t(Cn), n)
 		qk := contig(ctx, C.ggml_view_2d(ctx, x, C.int64_t(keys), n, x.nb[1], 0))
@@ -3394,17 +3478,34 @@ func (b *Backend) GatedDeltaConvScan(conv, logG, beta, state engine.Tensor, Hk, 
 		}
 		qk = C.ggml_reshape_3d(ctx, qk, C.int64_t(D), C.int64_t(2*Hv), n)
 		half := func(off int) *C.struct_ggml_tensor {
+			if fewerCopies { // the kernel reads q, k and v by their strides, rows contiguous
+				return C.ggml_view_4d(ctx, qk, C.int64_t(D), C.int64_t(Hv), C.int64_t(T), C.int64_t(B),
+					qk.nb[1], qk.nb[2], qk.nb[2]*C.size_t(T), C.size_t(off)*C.size_t(qk.nb[1]))
+			}
 			h := contig(ctx, C.ggml_view_3d(ctx, qk, C.int64_t(D), C.int64_t(Hv), n, qk.nb[1], qk.nb[2], C.size_t(off)*C.size_t(qk.nb[1])))
 			return C.ggml_reshape_4d(ctx, h, C.int64_t(D), C.int64_t(Hv), C.int64_t(T), C.int64_t(B))
 		}
-		v := contig(ctx, C.ggml_view_2d(ctx, x, C.int64_t(Hv*D), n, x.nb[1], C.size_t(keys)*C.size_t(x.nb[0])))
-		vh := C.ggml_reshape_4d(ctx, v, C.int64_t(D), C.int64_t(Hv), C.int64_t(T), C.int64_t(B))
+		var vh *C.struct_ggml_tensor
+		if fewerCopies {
+			vh = C.ggml_view_4d(ctx, x, C.int64_t(D), C.int64_t(Hv), C.int64_t(T), C.int64_t(B),
+				C.size_t(D)*x.nb[0], x.nb[1], x.nb[1]*C.size_t(T), C.size_t(keys)*C.size_t(x.nb[0]))
+		} else {
+			v := contig(ctx, C.ggml_view_2d(ctx, x, C.int64_t(Hv*D), n, x.nb[1], C.size_t(keys)*C.size_t(x.nb[0])))
+			vh = C.ggml_reshape_4d(ctx, v, C.int64_t(D), C.int64_t(Hv), C.int64_t(T), C.int64_t(B))
+		}
 		gh := C.ggml_reshape_4d(ctx, contig(ctx, f32(ctx, tg)), 1, C.int64_t(Hv), C.int64_t(T), C.int64_t(B))
 		bh := C.ggml_reshape_4d(ctx, contig(ctx, f32(ctx, tb)), 1, C.int64_t(Hv), C.int64_t(T), C.int64_t(B))
 		sh := C.ggml_reshape_4d(ctx, contig(ctx, f32(ctx, ts)), C.int64_t(D), C.int64_t(D), C.int64_t(Hv), C.int64_t(B))
-		return C.ggml_gated_delta_net(ctx, half(0), half(Hv), vh, gh, bh, sh)
+		r := C.ggml_gated_delta_net(ctx, half(0), half(Hv), vh, gh, bh, sh)
+		if inPlace {
+			r.op_params[0] = 1 // the new state into ts (gdnInPlace)
+		}
+		return r
 	})
 	y := b.Reshape(b.Slice(res, 0, 0, T*B), B, T, Hv, D)
+	if inPlace {
+		return y, state
+	}
 	st := b.Reshape(b.Slice(res, 0, T*B, rows), B, Hv, D, D)
 	return y, st
 }

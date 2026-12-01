@@ -8,6 +8,7 @@ package qwen35
 
 import (
 	"math"
+	"os"
 
 	"github.com/guregodevo/janis/engine"
 	"github.com/guregodevo/janis/qwen"
@@ -51,8 +52,26 @@ func (c *LinearCache) own() {
 
 // linearMark is the state at one earlier length. The forward pass makes new
 // tensors each step and never writes into these, so they stay as they were.
+// hconv, hstate are the same in host memory instead (hostMarks).
 type linearMark struct {
-	conv, state engine.Tensor
+	conv, state   engine.Tensor
+	hconv, hstate engine.HostCopy
+}
+
+// hostMarks (JANIS_HOST_MARKS=1) keeps a recurrent layer's state at a mark
+// in host memory: the second copy of the state each conversation holds on
+// the device, 150 MiB for the 27B, read back only when a turn returns to
+// the mark.
+var hostMarks = os.Getenv("JANIS_HOST_MARKS") == "1"
+
+// at is the mark's conv tail and state on the device, made again from host
+// memory when it was kept there.
+func (m linearMark) at(b engine.Backend) (engine.Tensor, engine.Tensor) {
+	if m.hstate != nil {
+		hk := b.(engine.HostKeeper)
+		return hk.FromHost(m.hconv), hk.FromHost(m.hstate)
+	}
+	return m.conv, m.state
 }
 
 func (c *LinearCache) Len() int { return c.steps }
@@ -67,13 +86,14 @@ func (c *LinearCache) CanTruncate(n int) bool {
 
 // Truncate returns to the mark at n, or resets when n is 0. The marks past
 // n go: the prefix they were made on changes from n.
-func (c *LinearCache) Truncate(_ engine.Backend, n int) {
+func (c *LinearCache) Truncate(b engine.Backend, n int) {
 	if n >= c.steps {
 		return
 	}
 	c.own()
 	if m, ok := c.marks[n]; ok {
-		c.Conv, c.State, c.steps = m.conv, m.state, n
+		c.Conv, c.State = m.at(b)
+		c.steps = n
 	} else {
 		c.Conv, c.State, c.steps = nil, nil, 0
 	}
@@ -96,6 +116,22 @@ func (c *LinearCache) Mark() {
 }
 
 func (c *LinearCache) Forget(n int) { delete(c.marks, n) }
+
+// MarkToHost moves the mark at the current length to host memory, with
+// JANIS_HOST_MARKS=1 (qwen.HostMarker). Its device tensors are the live
+// state's, so they are only let go of, not freed.
+func (c *LinearCache) MarkToHost(b engine.Backend) {
+	m, ok := c.marks[c.steps]
+	hk, isKeeper := b.(engine.HostKeeper)
+	if !hostMarks || !ok || !isKeeper || m.state == nil || m.conv == nil {
+		return
+	}
+	hconv, hstate := hk.ToHost(m.conv), hk.ToHost(m.state)
+	if hconv == nil || hstate == nil {
+		return
+	}
+	c.marks[c.steps] = linearMark{hconv: hconv, hstate: hstate}
+}
 
 // Carry is the conv tail and the state a decode step replaces.
 func (c *LinearCache) Carry() []engine.Tensor {
@@ -127,7 +163,9 @@ func (c *LinearCache) Tensors() []engine.Tensor {
 		ts = append(ts, c.State)
 	}
 	for _, m := range c.marks {
-		ts = append(ts, m.conv, m.state)
+		if m.state != nil {
+			ts = append(ts, m.conv, m.state)
+		}
 	}
 	return ts
 }
@@ -137,12 +175,16 @@ func (c *LinearCache) Tensors() []engine.Tensor {
 // [heads, Dv, Dk] state, and a z-gated RMSNorm before the output projection.
 type GatedDeltaNet struct {
 	InQKV, InZ, InA, InB *qwen.QuantLinear
-	OutProj              *qwen.QuantLinear
-	ConvW                engine.Tensor // [convDim, K, 1]
-	DtBias               engine.Tensor // [Hv]
-	NegA                 engine.Tensor // -exp(A_log), [Hv], f32 (precomputed)
-	NormW                engine.Tensor // gated-RMSNorm weight [Dv]
-	QKOnes               engine.Tensor // ones [Dk] — weightless q/k RMSNorm
+	// InAll is the four input projections as one layer (qwen.FuseProjections),
+	// the four nil; inRows their output widths in order.
+	InAll   *qwen.QuantLinear
+	inRows  []int
+	OutProj *qwen.QuantLinear
+	ConvW   engine.Tensor // [convDim, K, 1]
+	DtBias  engine.Tensor // [Hv]
+	NegA    engine.Tensor // -exp(A_log), [Hv], f32 (precomputed)
+	NormW   engine.Tensor // gated-RMSNorm weight [Dv]
+	QKOnes  engine.Tensor // ones [Dk] — weightless q/k RMSNorm
 
 	KHeads, VHeads, KDim, VDim, ConvK int
 	Eps                               float32
@@ -160,17 +202,36 @@ func LoadGatedDeltaNet(b engine.Backend, st *safetensors.File, prefix string, cf
 		Eps: cfg.RMSEps,
 	}
 	var err error
-	if d.InQKV, err = load("in_proj_qkv"); err != nil {
-		return nil, err
+	if qwen.FuseProjections {
+		names := []string{"in_proj_qkv", "in_proj_z", "in_proj_a", "in_proj_b"}
+		gs, bits := cfg.QuantFor(prefix + "." + names[0])
+		same := true
+		ps := make([]string, len(names))
+		for i, n := range names {
+			ps[i] = prefix + "." + n
+			if g, bt := cfg.QuantFor(ps[i]); g != gs || bt != bits {
+				same = false
+			}
+		}
+		if same {
+			if d.InAll, d.inRows, err = qwen.LoadQuantLinearRows(b, st, ps, gs, bits); err != nil {
+				d.InAll = nil
+			}
+		}
 	}
-	if d.InZ, err = load("in_proj_z"); err != nil {
-		return nil, err
-	}
-	if d.InA, err = load("in_proj_a"); err != nil {
-		return nil, err
-	}
-	if d.InB, err = load("in_proj_b"); err != nil {
-		return nil, err
+	if d.InAll == nil {
+		if d.InQKV, err = load("in_proj_qkv"); err != nil {
+			return nil, err
+		}
+		if d.InZ, err = load("in_proj_z"); err != nil {
+			return nil, err
+		}
+		if d.InA, err = load("in_proj_a"); err != nil {
+			return nil, err
+		}
+		if d.InB, err = load("in_proj_b"); err != nil {
+			return nil, err
+		}
 	}
 	if d.OutProj, err = load("out_proj"); err != nil {
 		return nil, err
@@ -220,6 +281,10 @@ func (d *GatedDeltaNet) ForwardBatch(b engine.Backend, x engine.Tensor, caches [
 
 // project is the layer's input projections for S rows.
 func (d *GatedDeltaNet) project(b engine.Backend, x engine.Tensor, S int) (qkv, z, aProj, bProj engine.Tensor) {
+	if d.InAll != nil {
+		parts := qwen.SplitLast(b, d.InAll.Forward(b, x), d.inRows)
+		return parts[0], b.Reshape(parts[1], 1, S, d.VHeads, d.VDim), parts[2], parts[3]
+	}
 	qkv = d.InQKV.Forward(b, x) // [1, S, convDim]
 	z = b.Reshape(d.InZ.Forward(b, x), 1, S, d.VHeads, d.VDim)
 	aProj = d.InA.Forward(b, x) // [1, S, Hv]

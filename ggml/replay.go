@@ -276,6 +276,7 @@ func (b *Backend) BeginStep(offset int, carry []engine.Tensor) []engine.Tensor {
 		return nil
 	}
 	b.flush()
+	b.gdnInPlace() // before the recording: its check flushes
 	rs := &recording{offset: offset, ok: true, cols: map[[3]int]*tensor{}, masks: map[int]*tensor{}, limit: math.MaxInt}
 	rs.pos = b.replayInput(engine.I32, 1)
 	rs.row = b.replayInput(engine.I32, 1)
@@ -422,6 +423,7 @@ func (b *Backend) BeginBatchStep(offsets []int, carry []engine.Tensor) []engine.
 		return nil
 	}
 	b.flush()
+	b.gdnInPlace() // before the recording: its check flushes
 	B := len(offsets)
 	rs := &recording{offset: -1, ok: true, cols: map[[3]int]*tensor{}, masks: map[int]*tensor{}, limit: math.MaxInt,
 		offs: append([]int(nil), offsets...), colsB: map[[3]int]*tensor{}, masksB: map[[2]int]*tensor{}, limits: make([]int, B),
@@ -757,6 +759,9 @@ func (b *Backend) EndStep(ids, logits engine.Tensor, next []engine.Tensor) (engi
 	}
 	for i, nx := range next {
 		x := as(nx)
+		if x == rs.carry[i] {
+			continue // written in place by the step (gdnInPlace)
+		}
 		src := x.t
 		if x.dt != rs.carry[i].dt {
 			src = C.ggml_cast(ctx, src, ggmlType(rs.carry[i].dt))

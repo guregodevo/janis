@@ -212,6 +212,13 @@ type DeltaConvScanner interface {
 	GatedDeltaConvScan(conv, logG, beta, state Tensor, Hk, Hv, D int) (y, newState Tensor)
 }
 
+// GatedSwiGLU is a backend that computes silu(x[..., :n]) * x[..., n:] on
+// a fused gate and up projection [..., 2n] in one node, reading the halves
+// where they are: splitting them first copied both out (the 27B's prefill).
+type GatedSwiGLU interface {
+	SwiGLU(x Tensor) Tensor
+}
+
 // PrefillChunker is a backend with a prefill window of its own: how many
 // tokens of a prompt of tokens it reads in one forward when nothing else
 // says (0: no preference).
