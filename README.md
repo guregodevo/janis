@@ -38,10 +38,10 @@ kernels). janis with the flags of [Many requests on one GPU](#many-requests-on-o
 
 | | janis | vLLM |
 |---|---:|---:|
-| Qwen3.8-27B, RTX 5090: 20 streams, ~1,100-token prompts, 1,024 tokens out | 588.6 tok/s | 771.9 tok/s |
-| Qwen3.8-27B, RTX 5090: 20 requests, one every 1.5 s, 512 tokens out | 255.6 tok/s | 286.7 tok/s |
-| Qwen3.8-27B, RTX 5090: first token, median, one every 1.5 s | 0.63 s | 0.32 s |
-| Qwen3.8-27B, RTX 5090: a replayed decode step, 20 rows | 24.1 ms | ~19.4 ms |
+| Qwen3.8-27B, RTX 5090: 20 streams, ~1,100-token prompts, 1,024 tokens out | 609.7 tok/s | 771.9 tok/s |
+| Qwen3.8-27B, RTX 5090: 20 requests, one every 1.5 s, 512 tokens out | 257.7 tok/s | 286.7 tok/s |
+| Qwen3.8-27B, RTX 5090: first token, median, one every 1.5 s | 0.62 s | 0.32 s |
+| Qwen3.8-27B, RTX 5090: a replayed decode step, 20 rows | 23.0 ms | ~19.4 ms |
 
 On the Mac, janis runs `mlx-community`'s 4-bit weights (4.3 GB for the 8B)
 and llama.cpp and Ollama the Q4_K_M GGUF (5.2 GB). Decode reads every weight
@@ -74,7 +74,7 @@ llama.cpp's 47.0 tok/s against 43.2), 8-bit weights there (the 27B on
 an A100: 39.6 against 33.3), or the fastest prompt reading of Inkling 2 Mini
 (Ollama's 1,219 tok/s against 1,041). Use vLLM for the most tokens a second
 from many requests at once on NVIDIA: on the 27B at 20 streams on an RTX
-5090 it did 771.9 tok/s, janis 588.6.
+5090 it did 771.9 tok/s, janis 609.7.
 
 ## Install
 
@@ -185,14 +185,15 @@ until the card's memory is full. One RTX 5090, 1,024 tokens out
 
 | Model | Streams | Prompts | Box tok/s | $/M out | Cheapest OpenRouter host |
 |---|---|---|---|---|---|
-| Qwen3.8-27B 4-bit, the flags below, 2026-12-01 | 20 | ~1,100 tokens | 588.6 | 0.32 at $0.68/h | StreamLake, $1.05 |
+| Qwen3.8-27B 4-bit, the flags below, 2026-12-01 | 20 | ~1,100 tokens | 609.7 | 0.31 at $0.68/h | StreamLake, $1.05 |
 | Qwen3.8-27B 4-bit, the defaults, 2026-11-29 | 12 | ~1,135 tokens | 312.8 | 0.435 at $0.49/h | StreamLake, $1.05 |
 | Inkling 2 Mini 4-bit, 2026-11-29 | 40 | ~1,400 tokens | 462.5 | 0.378 at $0.63/h | Darkbloom, $0.105 |
 
-The 27B's 588.6 is the mean of two runs (590.2, 587.0) on one host (r47);
-main without `JANIS_GGML_TOPK` did 582.8 and 575.5 there. vLLM 0.34.0
+The 27B's 609.7 is the mean of two runs (612.0, 607.3) on one host (r48);
+without `JANIS_GGML_CONV_UPDATE` it did 599.7 and 588.8 there, and without
+`JANIS_GGML_TOPK` 582.8 and 575.5 on another (r47). vLLM 0.34.0
 (AWQ INT4, Marlin) did 771.9 tok/s at 20 streams on another RTX 5090 host
-(r13). With requests arriving one every 1.5 s, janis did 255.6 tok/s (r47),
+(r13). With requests arriving one every 1.5 s, janis did 257.7 tok/s (r48),
 vLLM 286.7 on another host (r33). `JANIS_GGML_GDN_TILES=6`, not in the
 measured row, reads a prompt 30–40 ms faster and added 1.2% to a burst
 (r43).
@@ -207,7 +208,7 @@ JANIS_PARALLEL=12 JANIS_GGML_DEVICE=gpu janis serve --model Qwen3.8-27B-4bit
 # Qwen3.8-27B: 20 streams, the measured fast paths (opt-in, docs/flags.md)
 JANIS_PARALLEL=20 JANIS_GGML_DEVICE=gpu JANIS_MOVE_ROWS=1 JANIS_HOST_MARKS=1 \
   JANIS_GGML_GQA_ROWS=1 JANIS_FUSE_PROJ=1 JANIS_PARALLEL_SAMPLE=1 JANIS_GGML_GDN_INPLACE=1 \
-  JANIS_GGML_FEWER_COPIES=1 JANIS_PREFILL_ALL=6 JANIS_GGML_TOPK=84 \
+  JANIS_GGML_FEWER_COPIES=1 JANIS_PREFILL_ALL=6 JANIS_GGML_TOPK=84 JANIS_GGML_CONV_UPDATE=1 \
   janis serve --model Qwen3.8-27B-4bit
 # Inkling 2 Mini: the row above, its settings opt-in
 JANIS_PARALLEL=40 JANIS_GGML_DEVICE=gpu JANIS_INKLING_ROWS=1 JANIS_FIXED_ROWS=1 \

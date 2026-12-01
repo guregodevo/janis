@@ -278,7 +278,7 @@ func (d *GatedDeltaNet) ForwardBatch(b engine.Backend, x engine.Tensor, caches [
 	if whole != nil {
 		qkv, z = d.cut(b, whole, 0), b.Reshape(d.cut(b, whole, 1), 1, B, d.VHeads, d.VDim)
 	}
-	ys := d.scan(b, qkv, aProj, bProj, caches, 1, held, nil)
+	ys := d.scan(b, qkv, aProj, bProj, caches, 1, held, whole)
 	return d.output(b, x, ys, z, B, nil)
 }
 
@@ -317,7 +317,8 @@ func (d *GatedDeltaNet) cut(b engine.Backend, whole engine.Tensor, i int) engine
 // whole, when not nil, is the fused projection qkv was cut from (its first
 // convDim channels): one conversation's prompt of at least the conv's tail
 // is then convolved from it where it lies (engine.CutConvolver), and the cut
-// itself is never computed.
+// itself is never computed; so are stacked rows' decode tokens, their tails
+// shifted in place (engine.ConvUpdater).
 func (d *GatedDeltaNet) scan(b engine.Backend, qkv, aProj, bProj engine.Tensor, caches []*LinearCache, S int, held *rowsOn, whole engine.Tensor) engine.Tensor {
 	B := len(caches)
 	convDim := 2*d.KHeads*d.KDim + d.VHeads*d.VDim
@@ -366,6 +367,19 @@ func (d *GatedDeltaNet) scan(b engine.Backend, qkv, aProj, bProj engine.Tensor, 
 			convOut = b.SiLU(c) // [1, S, convDim]
 			// The last K-1 rows of [tail ++ qkv] are qkv's: S >= K-1.
 			newTails = b.Cast(b.Slice(b.Slice(whole, 1, S-(d.ConvK-1), S), 2, 0, convDim), engine.F32)
+		}
+	}
+	if cu, ok := b.(engine.ConvUpdater); ok && convOut == nil && lent != nil && S == 1 && held == nil && engine.MoveRows {
+		// One decode token a row on stacked rows: the conv reads each row's
+		// input where it lies (in the fused projection when there is one)
+		// and shifts the stacked tails in place, which are then this
+		// step's new tails as they are.
+		src := qkv
+		if whole != nil {
+			src = whole
+		}
+		if c := cu.ConvUpdate(tails, src, 0, convDim, d.ConvW, nil); c != nil {
+			convOut, newTails = b.SiLU(c), tails
 		}
 	}
 	if convOut == nil {

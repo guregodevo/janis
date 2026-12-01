@@ -1,0 +1,144 @@
+#!/usr/bin/env python3
+"""conv-update.py LLAMA_SRC_DIR: ggml-cuda's SSM_CONV gets an update mode for one decode token a row, switched on
+by the node's op_params[0] (JANIS_CONV_UPDATE). src0 is a pool of conv states [C, K-1, slots], src1 the weights
+[K, C], src2 the rows' new inputs [>= C + offset, B] (read by their row stride, op_params[1] elements in), src3,
+when set, an int32 [B]: the slot of each row (row b's slot is b without it). Each row's K-1 stored inputs and its
+new one are convolved, the result written to dst [C, 1, B] (with a following SiLU fused, as SSM_CONV is), and the
+state shifted in place: the oldest input dropped, the new one appended. A decode step of the 27B joined the state
+and the input, transposed them, convolved and cut the new state out again: ~5 kernels a layer, ~1.6 ms a step at
+20 rows on an RTX 5090, where vLLM's causal_conv1d_update took 0.15 ms (2026-11-30). The products are summed in the
+order ssm_conv sums them, oldest first, so the outputs are its bits. janis_conv_update_v1, exported, tells janis
+the patch is in: an unpatched SSM_CONV asserts on such a node. op_params[0] 0, the default, leaves the op as it
+was. Idempotent."""
+import pathlib, sys
+
+root = pathlib.Path(sys.argv[1]) / "ggml/src/ggml-cuda"
+MARK = "// janis: conv-update"
+
+
+def patch(name, edits):
+    p = root / name
+    s = p.read_text()
+    if MARK in s:
+        return
+    for old, new in edits:
+        if s.count(old) != 1:
+            sys.exit(f"conv-update: not found once in {name}: {old[:80]!r}")
+        s = s.replace(old, new)
+    p.write_text(s)
+
+
+patch("ssm-conv.cuh", [(
+    "void ggml_cuda_op_ssm_conv(",
+    MARK + '''
+// op_params[0] of an SSM_CONV node in update mode (scripts/ggml-patches/conv-update.py).
+#define JANIS_CONV_UPDATE 0x4a435550
+
+void ggml_cuda_op_ssm_conv(''')])
+
+KERNEL = MARK + r'''
+// One thread a channel, one block row a decode row: the row's K-1 stored inputs and its new input, convolved in
+// ssm_conv's order, then the state shifted in place. Each thread reads and writes only its own channel of its
+// own slot.
+template <int K>
+static __global__ void janis_conv_update_f32(float * __restrict__ pool, const float * __restrict__ w,
+                                             const char * __restrict__ x, const int32_t * __restrict__ slots,
+                                             float * __restrict__ y, const int C, const int64_t pool_nb1,
+                                             const int64_t pool_nb2, const int64_t w_nb1, const int64_t x_nb1,
+                                             const int64_t x_off, const int64_t y_nb2, const bool apply_silu) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    const int b = blockIdx.y;
+    if (c >= C) {
+        return;
+    }
+    const int64_t s  = slots ? slots[b] : b;
+    char *        st = (char *) pool + s * pool_nb2 + (int64_t) c * sizeof(float);
+    const float * wc = (const float *) ((const char *) w + (int64_t) c * w_nb1);
+
+    float v[K];
+#pragma unroll
+    for (int j = 0; j < K - 1; j++) {
+        v[j] = *(const float *) (st + j * pool_nb1);
+    }
+    v[K - 1] = ((const float *) (x + (int64_t) b * x_nb1))[x_off + c];
+
+    float sumf = 0.0f;
+#pragma unroll
+    for (int j = 0; j < K; j++) {
+        sumf += v[j] * wc[j];
+    }
+    float * yr = (float *) ((char *) y + (int64_t) b * y_nb2);
+    yr[c]      = apply_silu ? ggml_cuda_op_silu_single(sumf) : sumf;
+
+#pragma unroll
+    for (int j = 0; j < K - 1; j++) {
+        *(float *) (st + j * pool_nb1) = v[j + 1];
+    }
+}
+
+static void janis_conv_update(ggml_backend_cuda_context & ctx, ggml_tensor * dst, ggml_tensor * silu_dst) {
+    const ggml_tensor * pool  = dst->src[0];
+    const ggml_tensor * w     = dst->src[1];
+    const ggml_tensor * x     = dst->src[2];
+    const ggml_tensor * slots = dst->src[3];
+    const ggml_tensor * out   = silu_dst ? silu_dst : dst;
+
+    const int     K     = (int) w->ne[0];
+    const int     C     = (int) w->ne[1];
+    const int64_t B     = out->ne[2];
+    const int64_t x_off = ggml_get_op_params_i32(dst, 1);
+
+    GGML_ASSERT(pool->type == GGML_TYPE_F32 && w->type == GGML_TYPE_F32 && x->type == GGML_TYPE_F32);
+    GGML_ASSERT(out->type == GGML_TYPE_F32 && out->ne[0] == C && out->ne[1] == 1);
+    GGML_ASSERT(pool->ne[0] == C && pool->ne[1] == K - 1 && pool->nb[0] == sizeof(float));
+    GGML_ASSERT(w->nb[0] == sizeof(float) && x->nb[0] == sizeof(float) && x->ne[0] >= x_off + C && x->ne[1] == B);
+    GGML_ASSERT(slots == nullptr || (slots->type == GGML_TYPE_I32 && ggml_nelements(slots) == B));
+    GGML_ASSERT(slots != nullptr || pool->ne[2] >= B);
+
+    const int    threads = 128;
+    const dim3   blocks((C + threads - 1) / threads, (unsigned) B, 1);
+    cudaStream_t stream  = ctx.stream();
+    float *      pd      = (float *) pool->data;
+    const float * wd     = (const float *) w->data;
+    const char *  xd     = (const char *) x->data;
+    const int32_t * sd   = slots ? (const int32_t *) slots->data : nullptr;
+    float *       yd     = (float *) out->data;
+    const bool    silu   = silu_dst != nullptr;
+    switch (K) {
+        case 3:
+            janis_conv_update_f32<3><<<blocks, threads, 0, stream>>>(pd, wd, xd, sd, yd, C, pool->nb[1], pool->nb[2],
+                                                                     w->nb[1], x->nb[1], x_off, out->nb[2], silu);
+            break;
+        case 4:
+            janis_conv_update_f32<4><<<blocks, threads, 0, stream>>>(pd, wd, xd, sd, yd, C, pool->nb[1], pool->nb[2],
+                                                                     w->nb[1], x->nb[1], x_off, out->nb[2], silu);
+            break;
+        default:
+            GGML_ABORT("janis conv-update: kernel size %d", K);
+    }
+}
+
+extern "C" __attribute__((visibility("default"))) int janis_conv_update_v1(void) {
+    return 1;
+}
+
+'''
+
+patch("ssm-conv.cu", [
+    ("void ggml_cuda_op_ssm_conv(ggml_backend_cuda_context & ctx, ggml_tensor * dst, ggml_tensor * silu_dst) {\n",
+     KERNEL + "void ggml_cuda_op_ssm_conv(ggml_backend_cuda_context & ctx, ggml_tensor * dst, ggml_tensor * silu_dst) {\n"
+     "    if (ggml_get_op_params_i32(dst, 0) == JANIS_CONV_UPDATE) {\n"
+     "        janis_conv_update(ctx, dst, silu_dst);\n"
+     "        return;\n"
+     "    }\n"),
+])
+
+patch("ggml-cuda.cu", [(
+    '''        case GGML_OP_SSM_CONV: {
+            // assumes d_inner % threads == 0''',
+    '''        case GGML_OP_SSM_CONV: {
+            if (ggml_get_op_params_i32(op, 0) == JANIS_CONV_UPDATE) { ''' + MARK + '''
+                return true;
+            }
+            // assumes d_inner % threads == 0''')])
+print("conv-update: patched", root)

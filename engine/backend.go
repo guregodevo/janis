@@ -37,6 +37,17 @@ type HostKeeper interface {
 // cannot tell (the CPU).
 type DeviceMemory interface{ DeviceFree() int64 }
 
+// ConvUpdater convolves one decode token a row with the row's stored conv
+// inputs and shifts them in place, in one op: pool [N, K-1, width] holds the
+// stored inputs, x's rows the new ones at x[..., off:off+width], w is the
+// conv's [width, K, 1] weight, slots (int32 [B], nil for rows 0..B-1) names
+// each row's slot in pool. The result is [B, 1, width], before the
+// activation; nil when the backend cannot here, and the caller joins,
+// convolves and cuts as before.
+type ConvUpdater interface {
+	ConvUpdate(pool, x Tensor, off, width int, w, slots Tensor) Tensor
+}
+
 // Zeroer makes a tensor of zeros where the backend keeps it (a memset on the
 // device), with no host buffer to fill and copy from (Zeros).
 type Zeroer interface {
