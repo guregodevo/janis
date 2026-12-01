@@ -9,7 +9,7 @@ a head read its q and k from global memory eight times rather than 32. A thread 
 together into registers, the next tile's while this one is computed: loaded one at a time into shared
 memory, a tile still waited on memory once a token (40.9 ms, 2026-12-01). Every column does the same
 arithmetic in the same order as before: the results are the same bits. S_v 128 and no KDA only;
-op_params[1] 0, the default, runs the kernel as it was. Applied after gdn-inplace.py. Idempotent."""
+op_params[1] 1 takes 8 warps of 2 columns a block, 2-5 other layouts (for measuring); 0, the default, runs the kernel as it was. Applied after gdn-inplace.py. Idempotent."""
 import pathlib, sys
 
 p = pathlib.Path(sys.argv[1]) / "ggml/src/ggml-cuda/gated_delta_net.cu"
@@ -198,15 +198,25 @@ static void launch_gated_delta_net(''', KERNEL + '''template <bool KDA>
 static void launch_gated_delta_net(''')
 
 edit('''    if (kda) {
-        launch_gated_delta_net<true>(''', '''    if (!kda && S_v == 128 && ggml_get_op_params_i32(dst, 1) == 1 &&
+        launch_gated_delta_net<true>(''', '''    const int tiles = ggml_get_op_params_i32(dst, 1);
+    if (!kda && S_v == 128 && tiles >= 1 && tiles <= 5 &&
         ggml_cuda_info().devices[ggml_cuda_get_device()].warp_size == 32) {
-        constexpr int NW = 8, CPW = 2, TT = 32;
-        dim3 grid_dims(H, n_seqs, 128 / (NW * CPW));
-        dim3 block_dims(32, NW, 1);
-        gated_delta_net_tiled_cuda<128, NW, CPW, TT><<<grid_dims, block_dims, 0, stream>>>(
-            q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_out, H, n_tokens, n_seqs,
-            sq1, sq2, sq3, sv1, sv2, sv3, sb1, sb2, sb3,
-            init_fastdiv_values(neqk1), init_fastdiv_values(rq3), scale);
+        // Warps a block x columns a warp: 1 is 8 x 2, the default; 2-5 are
+        // other layouts, for measuring.
+        const uint3 m1 = init_fastdiv_values(neqk1);
+        const uint3 m3 = init_fastdiv_values(rq3);
+#define JANIS_GDN_TILED(NW, CPW)                                                                      \\
+        gated_delta_net_tiled_cuda<128, NW, CPW, 32><<<dim3(H, n_seqs, 128 / ((NW) * (CPW))),        \\
+            dim3(32, NW, 1), 0, stream>>>(q_d, k_d, v_d, g_d, b_d, s_d, dst_d, state_out, H, n_tokens, \\
+            n_seqs, sq1, sq2, sq3, sv1, sv2, sv3, sb1, sb2, sb3, m1, m3, scale)
+        switch (tiles) {
+            case 1: JANIS_GDN_TILED(8, 2); break;
+            case 2: JANIS_GDN_TILED(4, 1); break;
+            case 3: JANIS_GDN_TILED(16, 1); break;
+            case 4: JANIS_GDN_TILED(4, 4); break;
+            case 5: JANIS_GDN_TILED(8, 4); break;
+        }
+#undef JANIS_GDN_TILED
         return;
     }
     if (kda) {

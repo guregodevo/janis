@@ -29,7 +29,7 @@ func TestTheTiledGatedDeltaNetGivesWhatTheKernelGave(t *testing.T) {
 		}
 		return lg, bb
 	}
-	scan := func(tiles bool, B, T int) [][]float32 {
+	scan := func(tiles int, B, T int) [][]float32 {
 		was := gdnTiles
 		gdnTiles = tiles
 		defer func() { gdnTiles = was }()
@@ -43,7 +43,7 @@ func TestTheTiledGatedDeltaNetGivesWhatTheKernelGave(t *testing.T) {
 			b.FromFloats(rnd(B*Hv*D*D, 55), B, Hv, D, D))
 		return [][]float32{b.Floats(y), b.Floats(s)}
 	}
-	convScan := func(tiles, fewer bool, B, T int) [][]float32 {
+	convScan := func(tiles int, fewer bool, B, T int) [][]float32 {
 		wasT, wasF := gdnTiles, fewerCopies
 		gdnTiles, fewerCopies = tiles, fewer
 		defer func() { gdnTiles, fewerCopies = wasT, wasF }()
@@ -55,12 +55,15 @@ func TestTheTiledGatedDeltaNetGivesWhatTheKernelGave(t *testing.T) {
 	}
 	for _, bt := range [][2]int{{1, 1}, {1, 5}, {1, 32}, {1, 70}, {2, 33}} {
 		B, T := bt[0], bt[1]
-		on, off := scan(true, B, T), scan(false, B, T)
-		for i, name := range []string{"y", "state"} {
-			diffOK(t, fmt.Sprintf("scan %s B=%d T=%d", name, B, T), 0, on[i], off[i])
+		off := scan(0, B, T)
+		for layout := 1; layout <= 5; layout++ {
+			on := scan(layout, B, T)
+			for i, name := range []string{"y", "state"} {
+				diffOK(t, fmt.Sprintf("scan %s B=%d T=%d layout %d", name, B, T, layout), 0, on[i], off[i])
+			}
 		}
 		for _, fewer := range []bool{false, true} {
-			on, off := convScan(true, fewer, B, T), convScan(false, fewer, B, T)
+			on, off := convScan(1, fewer, B, T), convScan(0, fewer, B, T)
 			for i, name := range []string{"y", "state"} {
 				diffOK(t, fmt.Sprintf("conv scan %s B=%d T=%d fewer copies %v", name, B, T, fewer), 0, on[i], off[i])
 			}
