@@ -14,6 +14,8 @@
 | 4.8 | A kernel picked by batch size can break "alone equals batched". Test it on each backend, and hold such paths to rounding with the reason. | `AGENTS.md` rule 15; finding 22 |
 | 4.9 | A decode step's lookups belong where the step runs. janis reads each token's embedding row from the device, dequantizes it on the host and writes it back: 54 reads a 20-row step, each a wait; vLLM looks it up on the GPU. | finding 60 (the cost counted; the fix not measured yet) |
 | 4.10 | Time a join's flushes, not only its kernels: build, alloc and compute each (`JANIS_GGML_TIMING=1`). A join's half second was 33–48 flushes of host work, their GPU compute 12–33 ms. | finding 67 (r36) |
+| 4.11 | Read a step's candidates, not its logits, and select them on the device without sorting the vocabulary: ggml's TOP_K sorted each row and cost more than the read it saved; a radix select is 8× faster and the step 0.7 ms shorter. | findings 60, 75 (r34b, r47) |
+| 4.12 | Before changing how a step is built at a join, measure the end-to-end time with the change: recording at once removed ~30 ms a join on paper and nothing in tok/s. | finding 76 (r45) |
 
 ## What did not work
 

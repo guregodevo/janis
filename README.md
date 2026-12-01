@@ -166,18 +166,22 @@ the model.
 
 `JANIS_PARALLEL=N` decodes up to N requests together on a GPU. A step reads
 the weights once for all of them, so the box's tokens a second grow with N
-until the card's memory is full. One RTX 5090, ~1,400-token prompts, 1,024
-tokens out, 2026-11-29 ([docs/performance.md](docs/performance.md)):
+until the card's memory is full. One RTX 5090, 1,024 tokens out
+([docs/performance.md](docs/performance.md)):
 
-| Model | Streams | Box tok/s | $/M out | Cheapest OpenRouter host |
-|---|---|---|---|---|
-| Qwen3.8-27B 4-bit | 12 | 312.8 | 0.435 at $0.49/h | StreamLake, $1.05 |
-| Qwen3.8-27B 4-bit, `JANIS_MOVE_ROWS=1` | 20 | 346.4 | 0.505 at $0.63/h | StreamLake, $1.05 |
-| Inkling 2 Mini 4-bit | 40 | 462.5 | 0.378 at $0.63/h | Darkbloom, $0.105 |
+| Model | Streams | Prompts | Box tok/s | $/M out | Cheapest OpenRouter host |
+|---|---|---|---|---|---|
+| Qwen3.8-27B 4-bit, the flags below, 2026-12-01 | 20 | ~1,100 tokens | 588.6 | 0.32 at $0.68/h | StreamLake, $1.05 |
+| Qwen3.8-27B 4-bit, the defaults, 2026-11-29 | 12 | ~1,135 tokens | 312.8 | 0.435 at $0.49/h | StreamLake, $1.05 |
+| Inkling 2 Mini 4-bit, 2026-11-29 | 40 | ~1,400 tokens | 462.5 | 0.378 at $0.63/h | Darkbloom, $0.105 |
 
-The 27B's prompts were 1,135 tokens. On the box of the `JANIS_MOVE_ROWS=1`
-row, 12 streams without it gave 309.9 tok/s ($0.565/M); without it 16
-streams run out of memory (#95).
+The 27B's 588.6 is the mean of two runs (590.2, 587.0) on one host (r47);
+main without `JANIS_GGML_TOPK` did 582.8 and 575.5 there. vLLM 0.34.0
+(AWQ INT4, Marlin) did 771.9 tok/s at 20 streams on another RTX 5090 host
+(r13). With requests arriving one every 1.5 s, janis did 255.6 tok/s (r47),
+vLLM 286.7 on another host (r33). `JANIS_GGML_GDN_TILES=6`, not in the
+measured row, reads a prompt 30–40 ms faster and added 1.2% to a burst
+(r43).
 
 $/M is $/h ÷ (3,600 · box tok/s) · 10⁶. Setup and idle time are not in it.
 The first request after a start takes ~26 s: the weights are repacked on
@@ -186,8 +190,11 @@ first use.
 ```bash
 # Qwen3.8-27B: the defaults
 JANIS_PARALLEL=12 JANIS_GGML_DEVICE=gpu janis serve --model Qwen3.8-27B-4bit
-# Qwen3.8-27B: 20 streams, opt-in
-JANIS_PARALLEL=20 JANIS_GGML_DEVICE=gpu JANIS_MOVE_ROWS=1 janis serve --model Qwen3.8-27B-4bit
+# Qwen3.8-27B: 20 streams, the measured fast paths (opt-in, docs/flags.md)
+JANIS_PARALLEL=20 JANIS_GGML_DEVICE=gpu JANIS_MOVE_ROWS=1 JANIS_HOST_MARKS=1 \
+  JANIS_GGML_GQA_ROWS=1 JANIS_FUSE_PROJ=1 JANIS_PARALLEL_SAMPLE=1 JANIS_GGML_GDN_INPLACE=1 \
+  JANIS_GGML_FEWER_COPIES=1 JANIS_PREFILL_ALL=6 JANIS_GGML_TOPK=84 \
+  janis serve --model Qwen3.8-27B-4bit
 # Inkling 2 Mini: the row above, its settings opt-in
 JANIS_PARALLEL=40 JANIS_GGML_DEVICE=gpu JANIS_INKLING_ROWS=1 JANIS_FIXED_ROWS=1 \
   JANIS_INKLING_HOST_MARKS=1 JANIS_GGML_FLATCONV=1 JANIS_PARALLEL_SAMPLE=1 \
