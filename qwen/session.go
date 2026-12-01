@@ -170,9 +170,12 @@ func (s *Session) returned(n int) {
 
 // mark keeps every cache's state at its current length, n, forgetting the
 // least recently used mark when there are too many.
-func (s *Session) mark(n int) {
+func (s *Session) mark(b engine.Backend, n int) {
 	for _, c := range s.Caches {
 		c.Mark()
+		if h, ok := c.(HostMarker); ok {
+			h.MarkToHost(b)
+		}
 	}
 	s.uses++
 	for i := range s.marks {
@@ -380,11 +383,11 @@ func (s *Session) prefill(b engine.Backend, newIDs []int32, cancel func() bool, 
 		clk.lap(fmt.Sprintf("graph %d", len(chunk)))
 		offset += len(chunk)
 		if want > 0 && offset == want {
-			s.mark(want)
+			s.mark(b, want)
 			clk.lap("mark")
 		}
 		if last > 0 && offset == last && last != want && !canTruncate(s.Caches, 1) {
-			s.mark(last)
+			s.mark(b, last)
 			clk.lap("mark")
 		}
 		if sw != nil {

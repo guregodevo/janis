@@ -27,6 +27,11 @@ type LayerCache interface {
 	Tensors() []engine.Tensor
 }
 
+// HostMarker is a cache that can keep the mark at its current length in
+// host memory (engine.HostKeeper) instead of on the device; the session
+// asks right after Mark. One that keeps its marks on the device ignores it.
+type HostMarker interface{ MarkToHost(b engine.Backend) }
+
 // KVCache holds the accumulated key/value tensors for one attention layer,
 // shaped [B, n_kv_heads, T, head_dim] and growing along axis 2 (time).
 type KVCache struct {

@@ -8,6 +8,7 @@ package qwen35
 
 import (
 	"math"
+	"os"
 
 	"github.com/guregodevo/janis/engine"
 	"github.com/guregodevo/janis/qwen"
@@ -51,8 +52,26 @@ func (c *LinearCache) own() {
 
 // linearMark is the state at one earlier length. The forward pass makes new
 // tensors each step and never writes into these, so they stay as they were.
+// hconv, hstate are the same in host memory instead (hostMarks).
 type linearMark struct {
-	conv, state engine.Tensor
+	conv, state   engine.Tensor
+	hconv, hstate engine.HostCopy
+}
+
+// hostMarks (JANIS_HOST_MARKS=1) keeps a recurrent layer's state at a mark
+// in host memory: the second copy of the state each conversation holds on
+// the device, 150 MiB for the 27B, read back only when a turn returns to
+// the mark.
+var hostMarks = os.Getenv("JANIS_HOST_MARKS") == "1"
+
+// at is the mark's conv tail and state on the device, made again from host
+// memory when it was kept there.
+func (m linearMark) at(b engine.Backend) (engine.Tensor, engine.Tensor) {
+	if m.hstate != nil {
+		hk := b.(engine.HostKeeper)
+		return hk.FromHost(m.hconv), hk.FromHost(m.hstate)
+	}
+	return m.conv, m.state
 }
 
 func (c *LinearCache) Len() int { return c.steps }
@@ -67,13 +86,14 @@ func (c *LinearCache) CanTruncate(n int) bool {
 
 // Truncate returns to the mark at n, or resets when n is 0. The marks past
 // n go: the prefix they were made on changes from n.
-func (c *LinearCache) Truncate(_ engine.Backend, n int) {
+func (c *LinearCache) Truncate(b engine.Backend, n int) {
 	if n >= c.steps {
 		return
 	}
 	c.own()
 	if m, ok := c.marks[n]; ok {
-		c.Conv, c.State, c.steps = m.conv, m.state, n
+		c.Conv, c.State = m.at(b)
+		c.steps = n
 	} else {
 		c.Conv, c.State, c.steps = nil, nil, 0
 	}
@@ -96,6 +116,22 @@ func (c *LinearCache) Mark() {
 }
 
 func (c *LinearCache) Forget(n int) { delete(c.marks, n) }
+
+// MarkToHost moves the mark at the current length to host memory, with
+// JANIS_HOST_MARKS=1 (qwen.HostMarker). Its device tensors are the live
+// state's, so they are only let go of, not freed.
+func (c *LinearCache) MarkToHost(b engine.Backend) {
+	m, ok := c.marks[c.steps]
+	hk, isKeeper := b.(engine.HostKeeper)
+	if !hostMarks || !ok || !isKeeper || m.state == nil || m.conv == nil {
+		return
+	}
+	hconv, hstate := hk.ToHost(m.conv), hk.ToHost(m.state)
+	if hconv == nil || hstate == nil {
+		return
+	}
+	c.marks[c.steps] = linearMark{hconv: hconv, hstate: hstate}
+}
 
 // Carry is the conv tail and the state a decode step replaces.
 func (c *LinearCache) Carry() []engine.Tensor {
@@ -127,7 +163,9 @@ func (c *LinearCache) Tensors() []engine.Tensor {
 		ts = append(ts, c.State)
 	}
 	for _, m := range c.marks {
-		ts = append(ts, m.conv, m.state)
+		if m.state != nil {
+			ts = append(ts, m.conv, m.state)
+		}
 	}
 	return ts
 }
