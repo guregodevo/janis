@@ -9,6 +9,7 @@ import "C"
 
 import (
 	"os"
+	"strconv"
 
 	"github.com/guregodevo/janis/engine"
 )
@@ -19,6 +20,35 @@ import (
 // beside its outputs and copied back: 3.0 GB of copies a step of the 27B at
 // 20 rows, 4 ms of 41 (RTX 5090, 2026-11-30).
 var gdnInPlaceWanted = os.Getenv("JANIS_GGML_GDN_INPLACE") == "1"
+
+// gdnTiles is JANIS_GGML_GDN_TILES=N: a gated delta net over a prompt
+// reads its tokens' q, k, v, g and beta from shared memory, a tile at a
+// time, where the backend's ggml does it (scripts/ggml-patches/gdn-tiles.py):
+// the same results. 1 is the layout used; 2-5 other block layouts, for
+// measuring; 6 and 7 a column's rows held in 4 or 8 lanes, summed in
+// another order (results within rounding of the kernel's). ggml without
+// the patch, the CPU's among them, ignores it.
+var gdnTiles = func() int {
+	n, _ := strconv.Atoi(os.Getenv("JANIS_GGML_GDN_TILES"))
+	return n
+}()
+
+// SetGDNTiles sets JANIS_GGML_GDN_TILES for the graphs built from now on
+// and returns the value it replaces: for tests and measurements.
+func SetGDNTiles(n int) int {
+	old := gdnTiles
+	gdnTiles = n
+	return old
+}
+
+// gdnTiled asks r, a gated delta net over T tokens, for the tiled kernel,
+// with JANIS_GGML_GDN_TILES set and more than one token: a decode step's
+// single token gains nothing from a tile.
+func gdnTiled(r *C.struct_ggml_tensor, T int) {
+	if gdnTiles > 0 && T > 1 {
+		r.op_params[1] = C.int32_t(gdnTiles)
+	}
+}
 
 // gdnInPlace reports whether this backend's gated delta net writes its
 // state in place when asked: a node of 16 values a head, run once with the
