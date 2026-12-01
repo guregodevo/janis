@@ -14,7 +14,8 @@ import (
 // output with and without JANIS_GGML_FEWER_COPIES, over prompts shorter and
 // longer than a tile of 32 tokens, one conversation and two. The outputs and
 // the new states are the same bits for layouts 1-5, within 1e-4 of the
-// largest value for 6 and 7, which sum in another order. Where ggml has no patch (the CPU) both
+// largest value for 6 and 7, which sum in another order. q and k are unit
+// rows, as the model's are. Where ggml has no patch (the CPU) both
 // runs take the same kernel and this holds trivially.
 //
 //	JANIS_GGML_DEVICE=gpu go test -tags ggml ./ggml -run Tiled -v
@@ -30,6 +31,21 @@ func TestTheTiledGatedDeltaNetGivesWhatTheKernelGave(t *testing.T) {
 		}
 		return lg, bb
 	}
+	// unit rows, as the model's q and k are: unnormalized keys make the
+	// recurrence grow without bound and the comparison meaningless.
+	unit := func(n int, seed int64) []float32 {
+		x := rnd(n, seed)
+		for r := 0; r < n; r += D {
+			var ss float64
+			for _, v := range x[r : r+D] {
+				ss += float64(v) * float64(v)
+			}
+			for i := r; i < r+D; i++ {
+				x[i] = float32(float64(x[i]) / math.Sqrt(ss))
+			}
+		}
+		return x
+	}
 	scan := func(tiles int, B, T int) [][]float32 {
 		was := gdnTiles
 		gdnTiles = tiles
@@ -39,7 +55,7 @@ func TestTheTiledGatedDeltaNetGivesWhatTheKernelGave(t *testing.T) {
 		for i := range lg {
 			g[i] = float32(math.Exp(float64(lg[i])))
 		}
-		y, s := b.GatedDeltaScan(b.FromFloats(rnd(B*T*Hk*D, 52), B, T, Hk, D), b.FromFloats(rnd(B*T*Hk*D, 53), B, T, Hk, D),
+		y, s := b.GatedDeltaScan(b.FromFloats(unit(B*T*Hk*D, 52), B, T, Hk, D), b.FromFloats(unit(B*T*Hk*D, 53), B, T, Hk, D),
 			b.FromFloats(rnd(B*T*Hv*D, 54), B, T, Hv, D), b.FromFloats(g, B, T, Hv), b.FromFloats(bb, B, T, Hv),
 			b.FromFloats(rnd(B*Hv*D*D, 55), B, Hv, D, D))
 		return [][]float32{b.Floats(y), b.Floats(s)}
@@ -68,9 +84,17 @@ func TestTheTiledGatedDeltaNetGivesWhatTheKernelGave(t *testing.T) {
 			}
 		}
 		for _, fewer := range []bool{false, true} {
-			on, off := convScan(1, fewer, B, T), convScan(0, fewer, B, T)
-			for i, name := range []string{"y", "state"} {
-				diffOK(t, fmt.Sprintf("conv scan %s B=%d T=%d fewer copies %v", name, B, T, fewer), 0, on[i], off[i])
+			off := convScan(0, fewer, B, T)
+			for _, layout := range []int{1, 6, 7} {
+				on := convScan(layout, fewer, B, T)
+				for i, name := range []string{"y", "state"} {
+					what := fmt.Sprintf("conv scan %s B=%d T=%d fewer copies %v layout %d", name, B, T, fewer, layout)
+					if layout == 1 {
+						diffOK(t, what, 0, on[i], off[i])
+					} else {
+						relOK(t, what, 1e-4, on[i], off[i])
+					}
+				}
 			}
 		}
 	}
