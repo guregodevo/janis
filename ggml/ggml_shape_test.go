@@ -680,4 +680,22 @@ func TestASweepsBatchHoldsOnlyThePinnedResults(t *testing.T) {
 		}
 	}
 	runtime.KeepAlive(ys)
+// ZEROS ARE ZEROS, MADE WHERE THEY LIVE: the state a conversation's first
+// prompt begins from, [1, 48, 128, 128] as the 27B's, read back and used.
+func TestZerosAreZerosMadeWhereTheyLive(t *testing.T) {
+	g := New()
+	defer g.Close()
+	for i := 0; i < 3; i++ {
+		_ = g.Floats(g.FromFloats(rnd(48*128*128, int64(50+i)), 1, 48, 128, 128)) // memory that held values
+		g.Sweep()
+		z := g.Zeros(engine.F32, 1, 48, 128, 128)
+		if s := z.Shape(); len(s) != 4 || s[1] != 48 || s[3] != 128 {
+			t.Fatalf("shape %v", s)
+		}
+		for j, v := range g.Floats(g.Add(z, z)) {
+			if v != 0 {
+				t.Fatalf("round %d: value %d is %v", i, j, v)
+			}
+		}
+	}
 }
