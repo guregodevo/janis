@@ -69,7 +69,11 @@ jobs:
         id: ggml
         with:
           path: ggml/third_party
-          key: ggml-cuda-12.9.1-${{ env.GGML_CUDA_ARCH }}-${{ hashFiles('scripts/fetch-ggml.sh') }}
+          # The patches are in the build (fetch-ggml.sh tags it with their
+          # checksum): with a key without them, a new patch restores the old
+          # build, the script builds again (about 50 minutes) and the new
+          # build is not saved, since the key was a hit.
+          key: ggml-cuda-12.9.1-${{ env.GGML_CUDA_ARCH }}-${{ hashFiles('scripts/fetch-ggml.sh', 'scripts/ggml-patches/*.py') }}
       - name: ggml's CUDA kernels (about 50 minutes when not cached)
         run: bash scripts/fetch-ggml.sh --cuda
       - uses: actions/cache/save@v4
