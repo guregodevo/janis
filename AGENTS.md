@@ -2,7 +2,7 @@
 
 ## Decoding any model
 
-Every model family janis serves (`qwen`, `qwen35`, `gemma`, `inkling2`, and the next) follows these rules. The method behind them: `.agents/skills/model-decoding.md`. What is known, every measurement and what is open: `docs/performance.md` — add to it with each measured change.
+Every model family janis serves (`qwen`, `qwen35`, `gemma`, `inkling2`, and the next) follows these rules. The method behind them: `.agents/skills/model-decoding.md`. What is known, every measurement and what is open: `docs/performance.md` — add to it with each measured change. What the measurements taught, as principles each citing its finding: `docs/playbook/` — change a principle when a measurement changes it.
 
 | # | Rule |
 |---|---|
@@ -38,6 +38,11 @@ Every model family janis serves (`qwen`, `qwen35`, `gemma`, `inkling2`, and the 
 | Flash attention refuses a mask per head (`mask->ne[2] != 1`) | `fattn.cu` | Inkling's relative bias is per head: no single flash attention call. |
 | NVFP4 experts run `mul_mat_q` (type 40) | `mmq.cu` | In decode at 32 rows they read ~24 GB a step at ~70% of the bandwidth: near their ceiling. |
 | A 4-bit matmul quantizes its input to 8 bits | | A 1e-7 difference can flip one input's rounding and grow to 1% of the logits. |
+| `gated_delta_net_cuda` gives each state column a warp, its 128 rows over 32 lanes, and reduces twice a token | `gated_delta_net.cu` | The 27B's prompt scan, 1,124 tokens × 48 heads: 1.25–1.44 ms. Tiles in shared memory and other block shapes: the same (performance.md finding 53). 4 lanes a column: 0.91–0.94 ms, other bits (finding 54). |
+| The CPU's `GATED_DELTA_NET` and `ggml_gated_delta_net` read no `op_params` | `ops.cpp`, `ggml.c` | A patch can switch the CUDA kernel by `op_params` (`gdn-inplace.py` uses [0], `gdn-tiles.py` [1]); an unpatched build ignores them. |
+| A `ggml_gallocr` whose reserve failed lays a graph out over no buffer if tried again | `ggml-alloc.c` | SIGSEGV; a retry takes a new allocator (finding 49). |
+| ggml-cuda's pool of temporaries keeps what it grew to | `ggml-cuda.cu` (pool) | 1.1 GB idle, 4.1 GB after 20 streams of the 27B, outside janis's buffers (finding 47). |
+| Prefill attention without flash attention: `soft_max`, a QK gemm, f16↔f32 converts | `ggml.go` `SDPA` | 13.9 ms of the 27B's prefill against vLLM's 2.4 (finding 51). `JANIS_GGML_FLASH=1` is backend-wide and changes the value cache's layout. |
 
 ## Inkling 2 Mini on an RTX 5090 (2026-11-29)
 

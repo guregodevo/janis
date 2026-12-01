@@ -230,6 +230,29 @@ Engine time by phase, the same runs (`JANIS_BATCH_STATS=1`, the windows after th
 | on | 16 | 0 ms | 250 ms | 65 ms | 35 ms |
 | on | 20 | 0 ms | 275 ms | 75 ms | 40 ms |
 
+## Against vLLM on the same host (Qwen3.8-27B 4-bit, RTX 5090, 2026-11-30 to 2026-12-01)
+
+The same sweep on both servers, on the same box: N requests at once, 1,100-word prompts (~1,120 tokens), 1,024 tokens out, temperature 1.0. vLLM 0.34.0 serves `cyankiwi/Qwen3.8-27B-AWQ-INT4` (Marlin W4A16), `--max-model-len 4096 --gpu-memory-utilization 0.92`. Host 61150352 (California) unless noted; runs r9–r26b (kits in the PR of each change).
+
+| janis | Streams | janis tok/s | vLLM tok/s | janis / vLLM |
+|---|---|---|---|---|
+| main with `JANIS_MOVE_ROWS=1`, box 63319744 (Indiana) | 20 | 343.4 | 844.2 | 41% |
+| + `GDN_INPLACE`, `FUSE_PROJ`, `GQA_ROWS`, `PARALLEL_SAMPLE` (r9) | 20 | 456.8 | 774.9 | 59% |
+| + `PREFILL_ALL=6`, `FEWER_COPIES` (r13) | 20 | 557.0 | 771.9 | 72% |
+| the same (r13) | 12 | 450.5 | 601.3 | 75% |
+| + `HOST_MARKS` (r20) | 24 | 582.2 | (772 at 20) | |
+| + layout 6 of the delta net, branch `chunked-gdn` (r26b) | 24 | 595.1 | (772 at 20) | |
+
+| Measure | janis | vLLM |
+|---|---|---|
+| Prefill kernels, by kernel name | 365.8 ms (finding 51) | 265.4 ms |
+| Steady decode, 20 rows | 25.5 ms a step | about 20 ms (derived from its run) |
+| One prefill after a warm-up | 410 ms, 1,118 tokens (r21) | 324 ms, 1,170 tokens (r13) |
+| Slowest first token, 20 streams | 10.1 s | 6.4 s |
+| Memory, 20 streams | 27.5 GB peak with `HOST_MARKS` | `--gpu-memory-utilization 0.92` |
+
+What each flag did is in #113 and findings 42–54.
+
 ## Findings
 
 | # | Finding | Evidence | Where |
@@ -275,6 +298,22 @@ Engine time by phase, the same runs (`JANIS_BATCH_STATS=1`, the windows after th
 | 39 | On the 27B, `JANIS_KV=q8_0` makes the keys alone Q8_0 and copies them to f32 each step | `CPY<VIEW q8_0>f32 256x1143x4` in the step; 12 streams 312.8 → 276.6 tok/s; 16k prompts: 4 streams fit instead of 2 | finding 7 on another model |
 | 40 | Taking a batch's rows back held each row three times | 14 rows of the 27B: one flush of 1,792 results, all held (3,094.7 MiB), beside the stacks and the buffers each row was then copied to | `JANIS_MOVE_ROWS=1`: a row is copied straight into its own buffer at the flush; the batch holds none |
 | 41 | Stacking the rows again held each twice, beside the step's new states | the plain step at 15 rows needed 2,395 MiB of graph, 1,561 MiB of pools and 48 × 45 MiB of new states while the rows' own copies were held | `JANIS_MOVE_ROWS=1`: rows stay stacked across a change; the new states are written over the stacks |
+| 42 | vLLM 0.34.0 on the same box ran the 27B 2.1–2.5× janis | box 63319744: 12 streams 637.5 against 300.0 tok/s, 20 streams 844.2 against 343.4 (cyankiwi AWQ-INT4, Marlin W4A16) | the section "Against vLLM on the same host" |
+| 43 | janis's steady decode was already vLLM's rate; the ramp was the gap | 20 rows replayed: 25.5 ms a step, 784 tok/s, against vLLM's whole run 775 (r9) | prefill and joins (findings 44, 45, 51) |
+| 44 | Starting up to 6 waiting requests a round raised 20 streams 17% | 447.5 → 522.5 tok/s, last first token 14.1 → 11.0 s (r11); all 20 at once ran out of memory: the 20th prefill beside 19 replies needed 4.2 GB (r10) | `JANIS_PREFILL_ALL=N` (#113) |
+| 45 | Starting every waiting request at once is worth little | 571.9 against 556 tok/s, first token 9.7 against 10.1 s (r16); the slowest first token is at least N × one prefill: 20 × 0.41 s = 8.2 s; vLLM's 6.4 s is its 0.32 s prefill | prefill speed is the lever, not the order |
+| 46 | A 27B conversation holds its recurrent state twice on the device | each prompt added 299.2 MiB of survivors at 4, 12 and 20 streams: 2 × 149.6 MiB (48 layers × 48 heads × 128 × 128 f32, conv 5.6 MiB); the second copy is the prompt's mark (`qwen/session.go` `mark`) (r17) | `JANIS_HOST_MARKS=1` (#113): 20-stream peak 31.7 → 27.5 GB, 24 streams fit (582.2 tok/s), −2.6% tok/s at 20 (r20) |
+| 47 | ggml-cuda's pool of temporaries grows under load and is not given back | memory outside janis's buffers 1.1 GB idle, 2.5–4.1 GB at 20 streams (r17) | open |
+| 48 | At 31 of 32 GB, a reclaim before failing a flush finds little | 0–1 GB after a collection, the finalizers and the freed-buffer pool (8823a2b, r16): the memory was live | the retry stays; it cut the failed-flush lines a 20-stream run from 6–23 to 1–2 |
+| 49 | A graph allocator whose reserve failed cannot lay a graph out again | SIGSEGV in `ggml_gallocr_alloc_graph` on the retry (r19) | ffba416 (#113): a new allocator; the engine's panic is recovered and janis keeps running (r21) |
+| 50 | A long first request without a warm-up runs the 27B out of memory | the weights' repack (finding 38) and a 2,048-token prefill together: 15.7 → 32 GB (r18, r19); a short first request avoided it in every sweep | #103 |
+| 51 | Prefill: the 4-bit matmul is within 4% of vLLM's; the rest is not | nsys, one ~1,150-token prompt, by kernel name: 4-bit matmul 254.6 ms (`mul_mat_q`, `mul_mat_vec_q`, input quantize, stream-k fix-ups) against 244.2 (Marlin); gated delta net 48.9 against 7.8 (FlashInfer's chunked kernels); copies 21.5 against 0; attention 13.9 (softmax 6.1, QK gemm 2.5, f16/f32 converts 5.3) against 2.4 (flash attention, cache write); the rest 26.9 against 11.1; all kernels 365.8 against 265.4; GPU busy 89% against 94% (r21, r18). #113's table counted vLLM's delta net and attention as matmul (their kernel names contain `cutlass`) | open: findings 52–54 |
+| 52 | The copies left in a 27B prefill are ~10 a delta-net layer | 480 `cpy_scalar` f32, 17.3 ms (r21); on the 0.8B (CPU profile): `qwen.SplitLast`'s slices of a fused projection (a cut along the last axis of more than one token is not contiguous, so `Slice` copies it), the conv's concat, two reshapes | open: views instead of copies |
+| 53 | ggml's gated delta net kernel is bound by its instruction count | a warp a state column, 128 rows over 32 lanes: two 5-step shuffle reductions a token; 1.25–1.4 ms a scan of 1,124 tokens × 48 heads. Shared-memory tiles, loads issued together and prefetched, 5 block shapes: the same bits, 1.09–1.45 ms (r22, r23, r25) | finding 54 |
+| 54 | 4 lanes a column halves the 27B's delta net in prefill | 0.91–0.94 ms a scan; the delta net kernel in a prefill 47.5 → 25.8 ms, a prefill 424 → 404 ms; 24 streams 595.1 tok/s (branch `chunked-gdn` 1f9bccc, r26b). Other bits: 3 of 4 greedy replies part from the kernel's, after 4, 21 and 63 words | open: the next-token KL is being measured; opt-in until then |
+| 55 | ncu cannot read the GPU's counters on a vast host | `ERR_NVGPUCTRPERM` (r25) | nsys (no counters needed) and timed variants |
+| 56 | hyperscalr resolves a branch through the GitHub API | seconds after a push it gave the previous head: r26 built 335aa57, not 1f9bccc | pin the commit (`--janis-ref <sha>`); read the manifest's janis line before the results |
+| 57 | A host can fail janis's setup for reasons of its own | one RTX 5090 host reached neither go.dev nor proxy.golang.org; an RTX 3060 host's Pentium G5420 has no AVX and janis stops with SIGILL as ggml loads | replace the host; hyperscalr #25 installs a release without Go |
 
 ## Against OpenRouter (ceilings, 16k context)
 
@@ -314,6 +353,8 @@ Measured on 1× RTX 5090, ~1,400-token prompts (2026-11-29):
 | 5 | Experts split across GPUs | bandwidth and memory add up |
 | 6 | Qwen3.8-27B: more streams on a 32 GB card (finding 37, #95) | done opt-in (`JANIS_MOVE_ROWS=1`): 20 streams 346.4 tok/s against 309.9 at 12 off, the same box; on by default once a second host agrees; 24 streams |
 | 7 | Repack the weights at load (finding 38) | no ~26 s first request, no ~30 GB peak |
+| 8 | Prefill to vLLM's: the delta net (finding 54, then a chunked kernel), copies as views (52), flash attention for prompt chunks (51) | 324 ms a 1,170-token prompt |
+| 9 | ggml-cuda's pool of temporaries (finding 47) | give it back after a burst, or bound it |
 
 ## Operating notes
 
@@ -325,4 +366,7 @@ Measured on 1× RTX 5090, ~1,400-token prompts (2026-11-29):
 | `pkill -f "janis serve"` over ssh | kills the ssh shell running it (its command line matches): stop janis by `pgrep -x janis` in a script on the box |
 | Cost of these measurements | ~$0.20–0.40 a sweep on a $0.62/h RTX 5090, box destroyed after |
 | GPU counters | ncu on a vast host: `ERR_NVGPUCTRPERM`. nsys needs none: `apt-get install cuda-nsight-systems-12-9` on the box, `nsys profile --capture-range=cudaProfilerApi --cuda-graph-trace=node` with `JANIS_MEASURE_NCU=1` |
+| Pin what the host builds | `--janis-ref <commit sha>`, not a branch, right after a push (finding 56); the manifest's janis line names what ran |
+| Warm up before timing | one short request after each start: the first forward repacks the weights (findings 38, 50) |
+| nsys on a vast host | not in the image: `apt-get install -y cuda-nsight-systems-12-9`; `nsys launch --cuda-graph-trace=node` then `nsys start`/`stop` around the requests; `nsys stats --report cuda_gpu_kern_sum` |
 | Stopping a measuring loop | `kill -9` the loop's bash first: a SIGTERM'd bash waits for its child, and the loop runs on |
