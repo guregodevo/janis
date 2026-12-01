@@ -204,7 +204,7 @@ type Backend struct {
 	// conversations of the 27B in memory, and 33 to 48 flushes moved the
 	// rows of each conversation that joined a batch (RTX 5090, 2026-12-01).
 	sweeping bool
-	flushes int
+	flushes  int
 	// lastBatch is what the last flush's batch took on the device, and how
 	// many of its results were held: what a test of the reuse reads.
 	lastBatch struct {
@@ -747,6 +747,14 @@ func (b *Backend) newFrom(dt engine.DType, shape []int, raw unsafe.Pointer, size
 	}
 	b.mu.Unlock()
 	return out
+}
+
+// Zeros is a tensor of zeros made on the device: a memset, no host copy
+// (engine.Zeroer).
+func (b *Backend) Zeros(dt engine.DType, shape ...int) engine.Tensor {
+	t := b.newFrom(dt, shape, nil, 0)
+	C.ggml_backend_tensor_memset(t.t, 0, 0, C.ggml_nbytes(t.t))
+	return t
 }
 
 // newWeight is a pinned weight of a ggml type (a repacked quantized one),

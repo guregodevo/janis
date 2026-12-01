@@ -37,6 +37,27 @@ type HostKeeper interface {
 // cannot tell (the CPU).
 type DeviceMemory interface{ DeviceFree() int64 }
 
+// Zeroer makes a tensor of zeros where the backend keeps it (a memset on the
+// device), with no host buffer to fill and copy from (Zeros).
+type Zeroer interface {
+	Zeros(dt DType, shape ...int) Tensor
+}
+
+// Zeros is an f32 tensor of zeros: b's own when it is a Zeroer, else copied
+// from host memory. A 27B conversation's first prompt began from 48 zero
+// states of 3 MiB, each made in Go and copied to the GPU, ~0.9 ms each
+// (RTX 5090, 2026-12-01).
+func Zeros(b Backend, shape ...int) Tensor {
+	if z, ok := b.(Zeroer); ok {
+		return z.Zeros(F32, shape...)
+	}
+	n := 1
+	for _, d := range shape {
+		n *= d
+	}
+	return b.FromFloats(make([]float32, n), shape...)
+}
+
 // HostCopy is a tensor's bytes in host memory (HostKeeper).
 type HostCopy interface{ Size() int }
 

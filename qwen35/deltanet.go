@@ -449,7 +449,7 @@ func (d *GatedDeltaNet) scan(b engine.Backend, qkv, aProj, bProj engine.Tensor, 
 func (d *GatedDeltaNet) stackTails(b engine.Backend, caches []*LinearCache) engine.Tensor {
 	convDim := 2*d.KHeads*d.KDim + d.VHeads*d.VDim
 	return stackRows(b, caches, func(c *LinearCache) engine.Tensor { return c.Conv }, func() engine.Tensor {
-		return b.FromFloats(make([]float32, (d.ConvK-1)*convDim), 1, d.ConvK-1, convDim)
+		return engine.Zeros(b, 1, d.ConvK-1, convDim)
 	})
 }
 
@@ -457,7 +457,7 @@ func (d *GatedDeltaNet) stackTails(b engine.Backend, caches []*LinearCache) engi
 // [B, Hv, Dv, Dk]: zeros for a conversation with none.
 func (d *GatedDeltaNet) stackStates(b engine.Backend, caches []*LinearCache) engine.Tensor {
 	return stackRows(b, caches, func(c *LinearCache) engine.Tensor { return c.State }, func() engine.Tensor {
-		return b.FromFloats(make([]float32, d.VHeads*d.VDim*d.KDim), 1, d.VHeads, d.VDim, d.KDim)
+		return engine.Zeros(b, 1, d.VHeads, d.VDim, d.KDim)
 	})
 }
 
