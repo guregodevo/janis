@@ -737,7 +737,7 @@ func (b *Backend) newFrom(dt engine.DType, shape []int, raw unsafe.Pointer, size
 	b.noteBuf(buf, heldLeaves)
 	logAlloc("leaf", C.ggml_nbytes(t), shape)
 	if size > 0 {
-		C.ggml_backend_tensor_set(t, raw, 0, C.size_t(size))
+		tensorSet(t, raw, 0, C.size_t(size))
 	}
 	out := &tensor{t: t, ctx: ctx, buf: buf, shape: append([]int(nil), shape...), dt: dt}
 	b.track(out)
@@ -762,7 +762,7 @@ func (b *Backend) newWeight(typ C.enum_ggml_type, shape []int, raw []byte, what 
 	}
 	b.noteBuf(buf, heldWeights)
 	logAlloc(what, C.ggml_nbytes(t), shape)
-	C.ggml_backend_tensor_set(t, unsafe.Pointer(&raw[0]), 0, C.size_t(len(raw)))
+	tensorSet(t, unsafe.Pointer(&raw[0]), 0, C.size_t(len(raw)))
 	return &tensor{t: t, ctx: ctx, buf: buf, shape: shape, dt: engine.F16, pin: true}
 }
 
@@ -839,7 +839,7 @@ func leafRow(src *tensor, r int) []float32 {
 	switch src.dt {
 	case engine.I32, engine.U32:
 		v := make([]int32, cols)
-		C.ggml_backend_tensor_get(src.t, unsafe.Pointer(&v[0]), C.size_t(r)*C.size_t(src.t.nb[1]), C.size_t(4*cols))
+		tensorGet(src.t, unsafe.Pointer(&v[0]), C.size_t(r)*C.size_t(src.t.nb[1]), C.size_t(4*cols))
 		out := make([]float32, cols)
 		for i, x := range v {
 			out[i] = math.Float32frombits(uint32(x)) // the words, bit for bit
@@ -847,7 +847,7 @@ func leafRow(src *tensor, r int) []float32 {
 		return out
 	case engine.F16, engine.BF16:
 		v := make([]uint16, cols)
-		C.ggml_backend_tensor_get(src.t, unsafe.Pointer(&v[0]), C.size_t(r)*C.size_t(src.t.nb[1]), C.size_t(2*cols))
+		tensorGet(src.t, unsafe.Pointer(&v[0]), C.size_t(r)*C.size_t(src.t.nb[1]), C.size_t(2*cols))
 		out := make([]float32, cols)
 		for i, h := range v {
 			if src.dt == engine.BF16 {
@@ -859,7 +859,7 @@ func leafRow(src *tensor, r int) []float32 {
 		return out
 	}
 	out := make([]float32, cols)
-	C.ggml_backend_tensor_get(src.t, unsafe.Pointer(&out[0]), C.size_t(r)*C.size_t(src.t.nb[1]), C.size_t(4*cols))
+	tensorGet(src.t, unsafe.Pointer(&out[0]), C.size_t(r)*C.size_t(src.t.nb[1]), C.size_t(4*cols))
 	return out
 }
 
@@ -1111,9 +1111,9 @@ func (b *Backend) flushLocked() {
 		logAlloc(fmt.Sprintf("batch of %d results, %d held, %.1f MiB without reuse", len(pending), len(live), float64(total)/(1<<20)), b.lastBatch.bytes, nil)
 	}
 	t2 := time.Now()
-	st := C.ggml_backend_graph_compute(b.be, g)
+	st := graphCompute(b.be, g)
 	if prof && len(pending) == 1 {
-		C.ggml_backend_synchronize(b.be)
+		backendSync(b.be)
 		e := profAcc[pending[0].site]
 		e.n, e.dur, e.bytes = e.n+1, e.dur+time.Since(t2), e.bytes+int64(pending[0].bytes)
 		profAcc[pending[0].site] = e
@@ -1128,7 +1128,7 @@ func (b *Backend) flushLocked() {
 			n := numel(p.shape)
 			vals := make([]float32, n)
 			if n > 0 {
-				C.ggml_backend_tensor_get(p.t, unsafe.Pointer(&vals[0]), 0, C.size_t(n*4))
+				tensorGet(p.t, unsafe.Pointer(&vals[0]), 0, C.size_t(n*4))
 			}
 			bad := 0
 			for _, v := range vals {
@@ -1149,7 +1149,7 @@ func (b *Backend) flushLocked() {
 					if d != nil && d.dt == engine.F32 && d.t != nil && d.t.data != nil {
 						dv := make([]float32, numel(d.shape))
 						if len(dv) > 0 {
-							C.ggml_backend_tensor_get(d.t, unsafe.Pointer(&dv[0]), 0, C.size_t(len(dv)*4))
+							tensorGet(d.t, unsafe.Pointer(&dv[0]), 0, C.size_t(len(dv)*4))
 						}
 						maxAbs, dbad := 0.0, 0
 						for _, v := range dv {
@@ -1561,7 +1561,7 @@ func (b *Backend) Floats(t engine.Tensor) []float32 {
 	}
 	switch x.dt {
 	case engine.F32:
-		C.ggml_backend_tensor_get(x.t, unsafe.Pointer(&out[0]), 0, C.size_t(n*4))
+		tensorGet(x.t, unsafe.Pointer(&out[0]), 0, C.size_t(n*4))
 	case engine.I32, engine.U32:
 		for i, v := range b.Ints(t) {
 			out[i] = float32(v)
@@ -1569,7 +1569,7 @@ func (b *Backend) Floats(t engine.Tensor) []float32 {
 	default:
 		c := b.op(engine.F32, x.shape, []*tensor{x}, func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor { return f32(ctx, x) })
 		b.flush()
-		C.ggml_backend_tensor_get(c.t, unsafe.Pointer(&out[0]), 0, C.size_t(n*4))
+		tensorGet(c.t, unsafe.Pointer(&out[0]), 0, C.size_t(n*4))
 		runtime.KeepAlive(c)
 	}
 	// The Go tensor is dead once its C pointer is read; without this its
@@ -1587,7 +1587,7 @@ func (b *Backend) Ints(t engine.Tensor) []int32 {
 		return out
 	}
 	if x.dt == engine.I32 || x.dt == engine.U32 {
-		C.ggml_backend_tensor_get(x.t, unsafe.Pointer(&out[0]), 0, C.size_t(n*4))
+		tensorGet(x.t, unsafe.Pointer(&out[0]), 0, C.size_t(n*4))
 		runtime.KeepAlive(x)
 		return out
 	}
@@ -1615,7 +1615,7 @@ func (b *Backend) Bytes(t engine.Tensor) []byte {
 	n := int(C.ggml_nbytes(x.t))
 	out := make([]byte, n)
 	if n > 0 {
-		C.ggml_backend_tensor_get(x.t, unsafe.Pointer(&out[0]), 0, C.size_t(n))
+		tensorGet(x.t, unsafe.Pointer(&out[0]), 0, C.size_t(n))
 	}
 	runtime.KeepAlive(x)
 	return out
@@ -2369,7 +2369,7 @@ func (b *Backend) f32Weight(w *tensor) {
 	}
 	n := numel(w.shape)
 	raw := make([]uint16, n)
-	C.ggml_backend_tensor_get(w.t, unsafe.Pointer(&raw[0]), 0, C.size_t(n*2))
+	tensorGet(w.t, unsafe.Pointer(&raw[0]), 0, C.size_t(n*2))
 	vals := make([]float32, n)
 	for i, h := range raw {
 		vals[i] = math.Float32frombits(uint32(h) << 16)
@@ -2887,7 +2887,7 @@ func (b *Backend) q8_0(tw, ts, tb *tensor, groupSize, bits int) *tensor {
 	buf := C.ggml_backend_alloc_ctx_tensors(ctx, b.be)
 	b.noteBuf(buf, heldWeights)
 	logAlloc("Q8_0 weight", C.ggml_nbytes(t), shape)
-	C.ggml_backend_tensor_set(t, unsafe.Pointer(&raw[0]), 0, C.size_t(len(raw)))
+	tensorSet(t, unsafe.Pointer(&raw[0]), 0, C.size_t(len(raw)))
 	q := &tensor{t: t, ctx: ctx, buf: buf, shape: shape, dt: engine.F16, pin: true}
 	tw.q4 = q
 	b.dropPacked(tw, ts, tb)
@@ -2988,7 +2988,7 @@ func (b *Backend) q4_1(tw, ts, tb *tensor, groupSize, bits int) *tensor {
 	buf := C.ggml_backend_alloc_ctx_tensors(ctx, b.be)
 	b.noteBuf(buf, heldWeights)
 	logAlloc("Q4_1 weight", C.ggml_nbytes(t), shape)
-	C.ggml_backend_tensor_set(t, unsafe.Pointer(&raw[0]), 0, C.size_t(len(raw)))
+	tensorSet(t, unsafe.Pointer(&raw[0]), 0, C.size_t(len(raw)))
 	q := &tensor{t: t, ctx: ctx, buf: buf, shape: shape, dt: engine.F16, pin: true}
 	tw.q4 = q
 	if !check {
@@ -3058,7 +3058,7 @@ func (b *Backend) q4K(tw, ts, tb *tensor, groupSize, bits int) *tensor {
 	}
 	b.noteBuf(buf, heldWeights)
 	logAlloc("Q4_K weight", C.ggml_nbytes(t), shape)
-	C.ggml_backend_tensor_set(t, unsafe.Pointer(&raw[0]), 0, C.size_t(len(raw)))
+	tensorSet(t, unsafe.Pointer(&raw[0]), 0, C.size_t(len(raw)))
 	q := &tensor{t: t, ctx: ctx, buf: buf, shape: shape, dt: engine.F16, pin: true}
 	tw.q4 = q
 	b.dropPacked(tw, ts, tb)
@@ -3247,7 +3247,7 @@ func (b *Backend) affine8(tw, ts, tb *tensor, groupSize int) *tensor {
 	}
 	b.noteBuf(buf, heldWeights)
 	logAlloc("Q8_0 weight (affine8)", C.ggml_nbytes(t), shape)
-	C.ggml_backend_tensor_set(t, unsafe.Pointer(&raw[0]), 0, C.size_t(len(raw)))
+	tensorSet(t, unsafe.Pointer(&raw[0]), 0, C.size_t(len(raw)))
 	q := &tensor{t: t, ctx: ctx, buf: buf, shape: shape, dt: engine.F16, pin: true, offCols: extra}
 	tw.q4 = q
 	b.dropPacked(tw, ts, tb)

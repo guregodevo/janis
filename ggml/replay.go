@@ -263,11 +263,11 @@ func (b *Backend) replayInput(dt engine.DType, shape ...int) *tensor {
 }
 
 func setInt32(t *tensor, v []int32) {
-	C.ggml_backend_tensor_set(t.t, unsafe.Pointer(&v[0]), 0, C.size_t(4*len(v)))
+	tensorSet(t.t, unsafe.Pointer(&v[0]), 0, C.size_t(4*len(v)))
 }
 
 func setFloat32(t *tensor, v []float32) {
-	C.ggml_backend_tensor_set(t.t, unsafe.Pointer(&v[0]), 0, C.size_t(4*len(v)))
+	tensorSet(t.t, unsafe.Pointer(&v[0]), 0, C.size_t(4*len(v)))
 }
 
 // BeginStep starts recording a decode step at offset (engine.StepReplayer).
@@ -792,13 +792,13 @@ func (s *step) compute() []float32 { return s.computeInto(make([]float32, s.voca
 func (s *step) computeInto(out []float32) []float32 {
 	t0 := time.Now()
 	replayT.t0 = t0
-	if st := C.ggml_backend_graph_compute(s.b.be, s.g); st != C.GGML_STATUS_SUCCESS {
+	if st := graphCompute(s.b.be, s.g); st != C.GGML_STATUS_SUCCESS {
 		panic("ggml: a recorded decode step failed")
 	}
 	t1 := time.Now()
 	s.b.stats.addGraph(int(C.ggml_graph_n_nodes(s.g)), 0, 0, int64(C.ggml_gallocr_get_buffer_size(s.galloc, 0)), 0, t1.Sub(t0))
 	ageOwned()
-	C.ggml_backend_tensor_get(s.logits.t, unsafe.Pointer(&out[0]), 0, C.size_t(4*s.vocab))
+	tensorGet(s.logits.t, unsafe.Pointer(&out[0]), 0, C.size_t(4*s.vocab))
 	if timing {
 		// JANIS_GGML_TIMING: a replayed step's graph call and its read of
 		// the logits, averaged over a hundred steps, with the time between
