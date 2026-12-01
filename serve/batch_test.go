@@ -221,56 +221,36 @@ func TestARequestWhoseClientLeftWhileItWaitedIsNeverBegun(t *testing.T) {
 	}
 }
 
-// gatedBatcher is a fakeBatcher whose first BeginChat waits until want
-// requests in all are waiting or begun: they arrived together.
-type gatedBatcher struct {
-	*fakeBatcher
-	s    *Server
-	want int
-	once sync.Once
-}
-
-func (g *gatedBatcher) BeginChat(msgs []llm.Message, opts llm.Options, onDelta func(string)) (llm.Reply, error) {
-	g.once.Do(func() {
-		for {
-			g.s.batch.mu.Lock()
-			n := len(g.s.batch.waiting)
-			g.s.batch.mu.Unlock()
-			if n >= g.want-1 {
-				return
-			}
-			time.Sleep(time.Millisecond)
-		}
-	})
-	return g.fakeBatcher.BeginChat(msgs, opts, onDelta)
-}
-
 // REQUESTS WAITING TOGETHER BEGIN BEFORE THE NEXT STEP, up to
 // JANIS_PREFILL_ALL=N of them.
 //
-// Four requests that arrive while the loop begins the first: the first step
-// decodes all four with N=8, three with N=3, and one a round began only the
-// first.
+// Four requests wait when the loop starts: the first step decodes all four
+// with N=8, three with N=3, and one a round began only the first. The
+// requests are queued here, not posted: a fake engine that held its first
+// BeginChat until the others were queued held the engine thread their
+// requests are prepared on, and the test hung when they came late.
 func TestRequestsWaitingTogetherBeginBeforeTheNextStep(t *testing.T) {
 	for _, all := range []int{1, 3, 8} {
 		was := prefillAll
 		prefillAll = all
-		eng := &gatedBatcher{fakeBatcher: &fakeBatcher{slots: 4}, want: 4}
-		installFake(t, "Qwen3-8B-4bit", 40960)
-		s := NewWithLoader(func(dir string) (Generator, error) { return eng, nil })
-		s.logf = t.Logf
-		eng.s = s
-		srv := httptest.NewServer(s.Handler())
-		var wg sync.WaitGroup
+		eng := &fakeBatcher{slots: 4}
+		s, _ := newBatchServer(t, eng)
+		var pcs []*pendingChat
 		for i := 0; i < 4; i++ {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				post(t, srv.URL+"/v1/chat/completions", `{"model":"Qwen3-8B-4bit","messages":[{"role":"user","content":"`+question(i)+`"}]}`)
-			}()
+			pcs = append(pcs, &pendingChat{ctx: context.Background(), msgs: []llm.Message{{Role: "user", Content: question(i)}},
+				onDelta: func(string) {}, done: make(chan struct{})})
 		}
-		wg.Wait()
-		srv.Close()
+		s.batch.mu.Lock()
+		s.batch.waiting = append(s.batch.waiting, pcs...)
+		s.batch.running = true
+		s.batch.mu.Unlock()
+		s.onEngine(func() { s.runBatch(eng) })
+		for _, pc := range pcs {
+			<-pc.done
+			if pc.err != nil {
+				t.Fatalf("JANIS_PREFILL_ALL=%d: %v", all, pc.err)
+			}
+		}
 		prefillAll = was
 		if want := min(all, 4); eng.first != want {
 			t.Errorf("JANIS_PREFILL_ALL=%d: the first step decoded %d replies, want %d", all, eng.first, want)
