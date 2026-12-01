@@ -162,6 +162,11 @@ prompt opens the `<think>` block, as the model's own chat template does, so a
 turn that is asked to think does. `JANIS_OPEN_THINK=0` leaves the choice to
 the model.
 
+`JANIS_THINK_BUDGET=N` ends a reply's thinking after N tokens: the `<think>`
+block is closed and the model answers. Off by default, so a reply may spend
+all of `max_tokens` thinking and return no answer. It applies where the
+prompt opens the block (Qwen3.5).
+
 ### Many requests on one GPU
 
 `JANIS_PARALLEL=N` decodes up to N requests together on a GPU. A step reads
