@@ -13,7 +13,8 @@ import (
 // Heads of 128, as the 27B's: the scan from q, k and v, and from the conv's
 // output with and without JANIS_GGML_FEWER_COPIES, over prompts shorter and
 // longer than a tile of 32 tokens, one conversation and two. The outputs and
-// the new states are the same bits. Where ggml has no patch (the CPU) both
+// the new states are the same bits for layouts 1-5, within 1e-4 of the
+// largest value for 6 and 7, which sum in another order. Where ggml has no patch (the CPU) both
 // runs take the same kernel and this holds trivially.
 //
 //	JANIS_GGML_DEVICE=gpu go test -tags ggml ./ggml -run Tiled -v
@@ -56,10 +57,14 @@ func TestTheTiledGatedDeltaNetGivesWhatTheKernelGave(t *testing.T) {
 	for _, bt := range [][2]int{{1, 1}, {1, 5}, {1, 32}, {1, 70}, {2, 33}} {
 		B, T := bt[0], bt[1]
 		off := scan(0, B, T)
-		for layout := 1; layout <= 5; layout++ {
+		for layout := 1; layout <= 7; layout++ {
 			on := scan(layout, B, T)
 			for i, name := range []string{"y", "state"} {
-				diffOK(t, fmt.Sprintf("scan %s B=%d T=%d layout %d", name, B, T, layout), 0, on[i], off[i])
+				if layout <= 5 {
+					diffOK(t, fmt.Sprintf("scan %s B=%d T=%d layout %d", name, B, T, layout), 0, on[i], off[i])
+				} else {
+					relOK(t, fmt.Sprintf("scan %s B=%d T=%d layout %d", name, B, T, layout), 1e-4, on[i], off[i])
+				}
 			}
 		}
 		for _, fewer := range []bool{false, true} {
