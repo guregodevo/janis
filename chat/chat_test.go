@@ -220,3 +220,60 @@ func TestQwen35OpensTheThinkBlock(t *testing.T) {
 		}
 	}
 }
+
+// Qwen3.5's chat_template.jinja opens every assistant turn after the last
+// user query with a think block when the turn thinks: the reasoning the
+// request carries, or nothing between the tags. Turns before that query get
+// none.
+func TestQwen35PastTurnsOfAToolLoopOpenWithTheThinkBlock(t *testing.T) {
+	t.Setenv("MLX_ENABLE_THINKING", "")
+	t.Setenv("JANIS_PAST_THINK", "")
+	msgs := []Message{
+		{Role: "user", Content: "first question"},
+		{Role: "assistant", Content: "first answer"},
+		{Role: "user", Content: "second question"},
+		{Role: "assistant", Content: "<tool_call>\n<function=ls>\n</function>\n</tool_call>"},
+		{Role: "user", Content: "<tool_response>\na.txt\n</tool_response>"},
+		{Role: "assistant", Content: "<tool_call>\n<function=cat>\n</function>\n</tool_call>", Reasoning: "  read the file \n"},
+		{Role: "user", Content: "<tool_response>\nhello\n</tool_response>"},
+	}
+	want := "<|im_start|>user\nfirst question<|im_end|>\n" +
+		"<|im_start|>assistant\nfirst answer<|im_end|>\n" +
+		"<|im_start|>user\nsecond question<|im_end|>\n" +
+		"<|im_start|>assistant\n<think>\n\n</think>\n\n<tool_call>\n<function=ls>\n</function>\n</tool_call><|im_end|>\n" +
+		"<|im_start|>user\n<tool_response>\na.txt\n</tool_response><|im_end|>\n" +
+		"<|im_start|>assistant\n<think>\nread the file\n</think>\n\n<tool_call>\n<function=cat>\n</function>\n</tool_call><|im_end|>\n" +
+		"<|im_start|>user\n<tool_response>\nhello\n</tool_response><|im_end|>\n" +
+		"<|im_start|>assistant\n"
+	if got := ApplyTemplateEffort("qwen3_5", msgs, "high"); got != want {
+		t.Fatalf("a turn that thinks:\n got %q\nwant %q", got, want)
+	}
+
+	plain := strings.ReplaceAll(strings.ReplaceAll(want, "<think>\nread the file\n</think>\n\n", ""), "<think>\n\n</think>\n\n", "")
+	t.Setenv("JANIS_PAST_THINK", "0")
+	if got := ApplyTemplateEffort("qwen3_5", msgs, "high"); got != plain {
+		t.Fatalf("JANIS_PAST_THINK=0:\n got %q\nwant %q", got, plain)
+	}
+	t.Setenv("JANIS_PAST_THINK", "")
+	if got := ApplyTemplateEffort("qwen3", msgs, "high"); got != plain {
+		t.Fatalf("only Qwen3.5 is changed, Qwen3:\n got %q\nwant %q", got, plain)
+	}
+}
+
+// A turn that does not think keeps the prompt it had: the empty block on
+// every assistant turn, which the prompt cache extends.
+func TestQwen35PastTurnsAreUnchangedWhenTheTurnDoesNotThink(t *testing.T) {
+	t.Setenv("MLX_ENABLE_THINKING", "")
+	msgs := []Message{
+		{Role: "user", Content: "q"},
+		{Role: "assistant", Content: "a", Reasoning: "kept by the client"},
+		{Role: "user", Content: "<tool_response>\nr\n</tool_response>"},
+	}
+	want := "<|im_start|>user\nq<|im_end|>\n" +
+		"<|im_start|>assistant\n<think>\n\n</think>\n\na<|im_end|>\n" +
+		"<|im_start|>user\n<tool_response>\nr\n</tool_response><|im_end|>\n" +
+		"<|im_start|>assistant\n<think>\n\n</think>\n\n"
+	if got := ApplyTemplateEffort("qwen3_5", msgs, "none"); got != want {
+		t.Fatalf("got %q\nwant %q", got, want)
+	}
+}

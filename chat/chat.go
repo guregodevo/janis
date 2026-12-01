@@ -39,6 +39,19 @@ func OpensThinking(modelType, effort string) bool {
 	return modelType == "qwen3_5" && qwenThinks(effort) && os.Getenv("JANIS_OPEN_THINK") != "0"
 }
 
+// PastTurnsThink reports whether the assistant turns after the last user
+// query open with a think block, as Qwen3.5's chat_template.jinja writes
+// them in a turn that thinks: the turn's reasoning when the request carries
+// it, an empty block when it does not. Without the block the model sees its
+// own earlier turns of a tool loop go straight to a call, then a prompt that
+// opens a think block. Qwen3.8-27B-4bit on an RTX 5090, one agent request of
+// 16 messages sent with 6 seeds, max_tokens 5000 (2026-12-01): 1 of 6
+// replies ended in a tool call without the blocks and 3 of 6 with them; the
+// other replies were all thinking. JANIS_PAST_THINK=0 leaves them out.
+func PastTurnsThink(modelType, effort string) bool {
+	return modelType == "qwen3_5" && qwenThinks(effort) && os.Getenv("JANIS_PAST_THINK") != "0"
+}
+
 // SplitOpenedThinking is SplitThinking for a reply to a prompt that ended
 // with ThinkOpen: the reply starts inside the block.
 func SplitOpenedThinking(modelType, reply string) (text, reasoning string) {
@@ -82,6 +95,10 @@ type Message struct {
 	// Images are the message's pictures, as the files' bytes (PNG, JPEG or
 	// GIF), for a family that sees (Inkling 2). They come before the text.
 	Images [][]byte `json:"-"`
+	// Reasoning is an assistant turn's thinking, when the client sends it
+	// back (reasoning_content). Qwen3.5's template writes it in the turn's
+	// think block.
+	Reasoning string `json:"-"`
 }
 
 // ApplyTemplate renders messages into the prompt for the given model_type, with
@@ -102,9 +119,9 @@ func ApplyTemplate(modelType string, msgs []Message) string {
 		// unless thinking is explicitly enabled. Without this, a 30B-A3B agent
 		// turn spent its entire decode budget inside <think>, the provider
 		// stripped it, and the agent went silent ("empty final text").
-		return chatml(msgs, !qwenThinks(""))
+		return chatml(msgs, !qwenThinks(""), PastTurnsThink(modelType, ""))
 	default: // qwen2 -> ChatML (no reasoning)
-		return chatml(msgs, false)
+		return chatml(msgs, false, false)
 	}
 }
 
@@ -144,12 +161,33 @@ func StopMarker(modelType string) string {
 	}
 }
 
-func chatml(msgs []Message, noThink bool) string {
+// lastQuery is the index of the last user message that is not a tool's
+// result, -1 for none: the turns after it are one tool loop.
+func lastQuery(msgs []Message) int {
+	last := -1
+	for i, m := range msgs {
+		if m.Role == "user" && !strings.HasPrefix(strings.TrimSpace(m.Content), "<tool_response>") {
+			last = i
+		}
+	}
+	return last
+}
+
+func chatml(msgs []Message, noThink, pastThink bool) string {
 	var b strings.Builder
-	for _, m := range msgs {
+	query := len(msgs)
+	if pastThink {
+		query = lastQuery(msgs)
+	}
+	for i, m := range msgs {
 		b.WriteString("<|im_start|>")
 		b.WriteString(m.Role)
 		b.WriteByte('\n')
+		if pastThink && query >= 0 && i > query && m.Role == "assistant" && !strings.Contains(m.Content, "<think>") {
+			b.WriteString("<think>\n")
+			b.WriteString(strings.TrimSpace(m.Reasoning))
+			b.WriteString("\n</think>\n\n")
+		}
 		if noThink && m.Role == "assistant" && !strings.Contains(m.Content, "<think>") {
 			// HISTORY assistant turns carry the same empty think block the live
 			// turn was primed with, so a follow-up prompt EXTENDS the cached

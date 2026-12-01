@@ -50,7 +50,7 @@ func ApplyTemplateEffort(modelType string, msgs []Message, effort string) string
 	case modelType == "inkling2_loop":
 		return inkling(msgs, effort)
 	case thinksInline(modelType):
-		return chatml(msgs, !qwenThinks(effort))
+		return chatml(msgs, !qwenThinks(effort), PastTurnsThink(modelType, effort))
 	}
 	return ApplyTemplate(modelType, msgs)
 }

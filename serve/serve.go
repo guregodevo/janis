@@ -320,11 +320,14 @@ type streamOptions struct {
 }
 
 type chatMessage struct {
-	Role       string          `json:"role"`
-	Content    json.RawMessage `json:"content"` // a string, or parts [{type:text,text}]
-	ToolCalls  []toolCall      `json:"tool_calls,omitempty"`
-	ToolCallID string          `json:"tool_call_id,omitempty"`
-	Name       string          `json:"name,omitempty"`
+	Role    string          `json:"role"`
+	Content json.RawMessage `json:"content"` // a string, or parts [{type:text,text}]
+	// ReasoningContent is an assistant turn's thinking, sent back by a client
+	// that keeps it.
+	ReasoningContent string     `json:"reasoning_content,omitempty"`
+	ToolCalls        []toolCall `json:"tool_calls,omitempty"`
+	ToolCallID       string     `json:"tool_call_id,omitempty"`
+	Name             string     `json:"name,omitempty"`
 }
 
 type chatTool struct {
@@ -795,7 +798,7 @@ func renderChatFor(req chatRequest, xml bool) []llm.Message {
 				b, _ := json.Marshal(map[string]any{"name": c.Function.Name, "arguments": args})
 				text += "\n" + openTag + "\n" + string(b) + "\n" + closeTag
 			}
-			out = append(out, llm.Message{Role: "assistant", Content: strings.TrimSpace(text)})
+			out = append(out, llm.Message{Role: "assistant", Content: strings.TrimSpace(text), Reasoning: m.ReasoningContent})
 		case "tool":
 			result := contentText(m.Content)
 			if xml {
