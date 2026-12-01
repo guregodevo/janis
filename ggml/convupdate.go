@@ -4,6 +4,9 @@ package ggml
 
 /*
 #cgo linux LDFLAGS: -ldl
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE // RTLD_DEFAULT on glibc
+#endif
 #include <dlfcn.h>
 #include <stddef.h>
 #include "ggml.h"
