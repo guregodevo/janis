@@ -33,6 +33,14 @@ var gdnTiles = func() int {
 	return n
 }()
 
+// SetGDNTiles sets JANIS_GGML_GDN_TILES for the graphs built from now on
+// and returns the value it replaces: for tests and measurements.
+func SetGDNTiles(n int) int {
+	old := gdnTiles
+	gdnTiles = n
+	return old
+}
+
 // gdnTiled asks r, a gated delta net over T tokens, for the tiled kernel,
 // with JANIS_GGML_GDN_TILES set and more than one token: a decode step's
 // single token gains nothing from a tile.
