@@ -14,3 +14,4 @@ A faster path is worth nothing if it changes the answers unnoticed. Every change
 | 7.6 | A change that alters bits ships opt-in, with a quality figure, until measured. | `AGENTS.md` rule 9; #104 |
 | 7.7 | A reclaimed failure must leave the server serving: the engine recovers the panic, and the process stays up. | finding 49 |
 | 7.8 | An op within rounding of the old one can still move a deep model's logits: the delta net's layout 6 is within 3.6e-7 of ggml's kernel, yet the 27B's next-token KL is 0.003–0.03 nats. Measure the model's noise floor (two other orders against each other) before reading a KL as a bug or as harmless. | finding 54 |
+| 7.9 | A default is resolved from the host (backend, patches present, free memory against streams) and proven twice: a run with no flags set matches the run with them set, and the backends nothing was measured on are unchanged. | `docs/flags.md` |
