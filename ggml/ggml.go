@@ -170,8 +170,12 @@ type Backend struct {
 	flash bool
 	// gdnOnce, gdnInPlaceOK: whether the gated delta net writes its state
 	// in place here (gdnInPlace), found once.
-	gdnOnce      sync.Once
-	gdnChecked   bool
+	gdnOnce    sync.Once
+	gdnChecked bool
+	// convOnce, convPatched: whether ggml-cuda has the conv update mode
+	// (convUpdatePatched).
+	convOnce     sync.Once
+	convPatched  bool
 	gdnInPlaceOK bool
 	// kvQ8 is JANIS_KV=q8_0, read at New: the caches that can be are Q8_0
 	// (cacheType).

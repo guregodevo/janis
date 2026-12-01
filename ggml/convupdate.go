@@ -1,0 +1,117 @@
+//go:build ggml
+
+package ggml
+
+/*
+#cgo linux LDFLAGS: -ldl
+#include <dlfcn.h>
+#include <stddef.h>
+#include "ggml.h"
+
+// janis_conv_update_patched reports whether the ggml-cuda this process
+// loaded has scripts/ggml-patches/conv-update.py: its exported marker.
+static int janis_conv_update_patched(void) {
+	const char *names[] = {"libggml-cuda.so", "libggml-cuda.so.0", NULL};
+	for (int i = 0; names[i] != NULL; i++) {
+		void *h = dlopen(names[i], RTLD_NOW | RTLD_NOLOAD);
+		if (h == NULL) continue;
+		int (*f)(void) = (int (*)(void)) dlsym(h, "janis_conv_update_v1");
+		dlclose(h);
+		if (f != NULL) return f();
+	}
+	int (*g)(void) = (int (*)(void)) dlsym(RTLD_DEFAULT, "janis_conv_update_v1");
+	return g != NULL ? g() : 0;
+}
+*/
+import "C"
+
+import (
+	"os"
+
+	"github.com/guregodevo/janis/engine"
+)
+
+// convUpdateOp is op_params[0] of an SSM_CONV node in update mode
+// (JANIS_CONV_UPDATE in scripts/ggml-patches/conv-update.py).
+const convUpdateOp = 0x4a435550
+
+// convUpdateWanted is JANIS_GGML_CONV_UPDATE=1: a decode step's
+// convolution is one kernel a layer that reads each row's new input where it
+// lies and shifts the row's stored inputs in place, where the backend's ggml
+// has the patch (engine.ConvUpdater).
+var convUpdateWanted = os.Getenv("JANIS_GGML_CONV_UPDATE") == "1"
+
+// SetConvUpdate sets JANIS_GGML_CONV_UPDATE for the graphs built from now on
+// and returns the value it replaces: for tests and measurements.
+func SetConvUpdate(on bool) bool {
+	old := convUpdateWanted
+	convUpdateWanted = on
+	return old
+}
+
+// convUpdatePatched reports whether this backend's ggml runs the update
+// mode: a CUDA backend whose library exports the patch's marker. An
+// unpatched SSM_CONV asserts on the node, so it is never built without it.
+func (b *Backend) convUpdatePatched() bool {
+	b.convOnce.Do(func() {
+		b.convPatched = !b.cpu && C.janis_conv_update_patched() == 1
+	})
+	return b.convPatched
+}
+
+// ConvUpdates reports whether this backend runs ConvUpdate's op (its ggml
+// has the patch), whatever JANIS_GGML_CONV_UPDATE says: for tests.
+func (b *Backend) ConvUpdates() bool { return b.convUpdatePatched() }
+
+// ConvUpdate is one decode token a row convolved with the row's stored
+// inputs, the stored inputs then shifted in place (engine.ConvUpdater): pool
+// [N, K-1, width] holds them, x's rows hold the new inputs at
+// x[..., off:off+width], one row a decode row ([B, 1, ·] or [1, B, ·]), w is
+// the conv's [width, K, 1] weight, and slots, nil for rows 0..B-1, names each
+// row's slot in pool (int32 [B]). The result is [B, 1, width], before the
+// activation. nil when JANIS_GGML_CONV_UPDATE is off, the backend has no
+// patch, or pool is not a buffer of its own to write into.
+func (b *Backend) ConvUpdate(pool, x engine.Tensor, off, width int, w, slots engine.Tensor) engine.Tensor {
+	if !convUpdateWanted || !b.convUpdatePatched() {
+		return nil
+	}
+	tp, tx, tw := as(pool), as(x), as(w)
+	if tp.dt != engine.F32 || !ownsBuffer(tp) || len(tp.shape) != 3 || tp.shape[2] != width {
+		return nil
+	}
+	K := tw.shape[1]
+	if tp.shape[1] != K-1 || (K != 3 && K != 4) {
+		return nil
+	}
+	xs := tx.shape
+	inner := xs[len(xs)-1]
+	B := numel(xs) / inner
+	if off+width > inner || (slots == nil && B > tp.shape[0]) {
+		return nil
+	}
+	inputs := []*tensor{tp, tx, tw}
+	var ts *tensor
+	if slots != nil {
+		ts = as(slots)
+		if ts.dt != engine.I32 || numel(ts.shape) != B {
+			return nil
+		}
+		inputs = append(inputs, ts)
+	}
+	return b.op(engine.F32, []int{B, 1, width}, inputs, func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor {
+		xx := contig(ctx, f32(ctx, tx))
+		x2 := C.ggml_reshape_2d(ctx, xx, C.int64_t(inner), C.int64_t(B))
+		c := C.ggml_reshape_2d(ctx, contig(ctx, f32(ctx, tw)), C.int64_t(K), C.int64_t(width))
+		r := C.ggml_new_tensor_3d(ctx, C.GGML_TYPE_F32, C.int64_t(width), 1, C.int64_t(B))
+		r.op = C.GGML_OP_SSM_CONV
+		r.src[0] = tp.t
+		r.src[1] = c
+		r.src[2] = x2
+		if ts != nil {
+			r.src[3] = ts.t
+		}
+		r.op_params[0] = C.int32_t(convUpdateOp)
+		r.op_params[1] = C.int32_t(off)
+		return r
+	})
+}
