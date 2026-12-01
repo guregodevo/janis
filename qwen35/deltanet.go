@@ -64,6 +64,10 @@ type linearMark struct {
 // the mark.
 var hostMarks = os.Getenv("JANIS_HOST_MARKS") == "1"
 
+// SetHostMarks sets JANIS_HOST_MARKS for the marks made from now on: the
+// default janis resolves at start (janis.Open).
+func SetHostMarks(on bool) { hostMarks = on }
+
 // at is the mark's conv tail and state on the device, made again from host
 // memory when it was kept there.
 func (m linearMark) at(b engine.Backend) (engine.Tensor, engine.Tensor) {
