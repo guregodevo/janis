@@ -623,7 +623,9 @@ func TestALayersKeysAndValuesGetTheSameRoom(t *testing.T) {
 	defer b.Close()
 	b.ReserveCache(100000)
 	b.reservedFree = 256 * 4096 * 2 * 8 * 64 // a 256th holds 4,096 tokens of 8 heads of 64
-	f16 := func(n int) engine.Tensor { return b.Cast(b.FromFloats(make([]float32, 8*n*64), 1, 8, n, 64), engine.F16) }
+	f16 := func(n int) engine.Tensor {
+		return b.Cast(b.FromFloats(make([]float32, 8*n*64), 1, 8, n, 64), engine.F16)
+	}
 	k := b.Concat(f16(10), f16(1), 2)
 	v := b.AppendValues(f16(10), f16(1))
 	kc, vc := as(k).grp, as(v).grp
