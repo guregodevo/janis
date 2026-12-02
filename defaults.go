@@ -20,11 +20,12 @@ var ggmlFastPath func(name string, on bool, n int)
 // var is not set, for a model of modelType on a backend (cuda: ggml on an
 // NVIDIA GPU) decoding up to parallel replies together (docs/flags.md). Each
 // is on only where a GPU run measured it better: the Qwen3.5 family on CUDA
-// (Qwen3.8-27B 4-bit on RTX 5090 hosts, 2026-11-29 to 2026-12-01). Rows kept
-// stacked across joins and prompt marks in host memory lost 2.4% and 2.6%
-// at 12 and 20 streams, and are what let 16 and more fit on a 32 GB card:
-// on from 16. Elsewhere (Metal, the CPU, other families) nothing was
-// measured and nothing changes.
+// (Qwen3.8-27B 4-bit on RTX 5090 hosts, 2026-11-29 to 2026-12-02). Rows kept
+// stacked across joins, which the conv update needs, did 1.0 to 3.6% more
+// at 2, 6 and 12 streams (r58): on whenever replies decode together. Prompt
+// marks in host memory are what let 16 and more fit on a 32 GB card, and
+// add 25-30 ms to a prompt below that: on from 16. Elsewhere (Metal, the
+// CPU, other families) nothing was measured and nothing changes.
 func defaultFastPaths(cuda bool, modelType string, parallel int) map[string]string {
 	d := map[string]string{}
 	if !cuda || modelType != "qwen3_5" {
@@ -39,8 +40,10 @@ func defaultFastPaths(cuda bool, modelType string, parallel int) map[string]stri
 	if parallel >= 6 {
 		d["JANIS_PREFILL_ALL"] = "6"
 	}
-	if parallel >= 16 {
+	if parallel >= 2 {
 		d["JANIS_MOVE_ROWS"] = "1"
+	}
+	if parallel >= 16 {
 		d["JANIS_HOST_MARKS"] = "1"
 	}
 	return d
