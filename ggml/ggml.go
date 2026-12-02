@@ -180,6 +180,7 @@ type Backend struct {
 	// ops (scripts/ggml-patches/gdn-decode.py).
 	gdnFuseOnce    sync.Once
 	gdnFusePatched bool
+	gdnFuseHolds   bool // the patch takes the rows on and held (janis_gdn_decode_v2)
 	rowsHeld       int  // WriteRowsTogether: row writes wait for one flush
 	convSkips      bool // the patch skips rows (janis_conv_update_v2)
 	gdnInPlaceOK   bool

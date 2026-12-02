@@ -3,12 +3,14 @@ package llm
 import (
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"slices"
 	"time"
 
 	"github.com/guregodevo/janis/engine"
 	"github.com/guregodevo/janis/qwen"
+	"github.com/guregodevo/janis/qwen35"
 )
 
 // parallel is how many replies a server decodes together (JANIS_PARALLEL).
@@ -175,11 +177,38 @@ func (e *Engine) settleStep(slot int) {
 // that could not join, or a pool with no room left). The next step's pool
 // is made while the rows' copies are held; the old pool held too ran a
 // 6-slot 27B out of a 48 GB card.
-func (e *Engine) restackSlots() {
+func (e *Engine) restackSlots(why string) {
+	if e.slotStats != nil {
+		// With JANIS_BATCH_STATS=1: why, at once. A restack of many rows can
+		// run out of memory before the stats' next line.
+		busy := 0
+		for _, b := range e.slotBusy {
+			if b {
+				busy++
+			}
+		}
+		log.Printf("fixed rows: every row taken back and stacked again: %s (%d of %d slots busy)", why, busy, len(e.slots))
+	}
 	e.settleSlots()
 	if sw, ok := e.bk.(engine.Sweeper); ok {
 		sw.Sweep()
 	}
+}
+
+// growPools gives the batch's pools of keys and values room for what
+// every slot's reply reaches (qwen.GrowPools), the recorded step ended
+// first: the rows stay in the stacks. A pool was sized for the replies
+// known when it was made, and a later, longer one filled it mid-reply:
+// every row was then taken back and stacked again, which 20 rows of the
+// 27B had no memory for (r64). On a backend whose pools do not grow the
+// rows are stacked again, as before.
+func (e *Engine) growPools() {
+	e.slotDecoder.Settle()
+	if e.q35 != nil && qwen.GrowPools(e.slots, qwen35.PoolSpare()) {
+		e.poolGrows++
+		return
+	}
+	e.restackSlots(qwen.PoolFullAt(e.slots))
 }
 
 // pickSlot is the free slot whose tokens share the longest prefix with ids,
@@ -275,9 +304,15 @@ func (e *Engine) beginSlot(slot int, ids []int32, maxTok int, p qwen.SampleParam
 		memLog.LogResident(fmt.Sprintf("slot %d prefill of %d tokens", slot, len(ids)))
 	}
 	if e.fixedRowsOn() {
+		if qwen.PoolsShort(e.slots) {
+			// The reply reaches past the pools' room: more room before it joins.
+			t = time.Now()
+			e.growPools()
+			e.slotStats.add("grow", time.Since(t))
+		}
 		t = time.Now()
 		if !qwen.Relend(e.bk, e.slots, slot) {
-			e.restackSlots()
+			e.restackSlots(fmt.Sprintf("slot %d could not join its row", slot))
 			e.slotStats.add("relend failed", time.Since(t))
 		} else {
 			e.slotStats.add("relend", time.Since(t))
@@ -328,9 +363,9 @@ func (e *Engine) StepChats(rs []Reply) {
 			}
 		}
 		e.slotStep = set
-		if qwen.PoolsFull(e.slots) {
-			e.restackSlots() // the next step makes a new pool
-			e.slotStats.add("restack", time.Since(t0))
+		if qwen.PoolsShort(e.slots) {
+			e.growPools()
+			e.slotStats.add("grow", time.Since(t0))
 		}
 		if engine.RowPrefix > 0 && e.q35 != nil {
 			e.packSlots(rs)
@@ -408,7 +443,7 @@ func (e *Engine) packSlots(rs []Reply) {
 		}
 		sw.SwapRows(free, last)
 		if !joined {
-			e.restackSlots()
+			e.restackSlots(fmt.Sprintf("the conversation moved from slot %d could not join slot %d", free, last))
 			e.slotStats.add("pack failed", time.Since(t))
 			return
 		}

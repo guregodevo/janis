@@ -23,8 +23,11 @@ type BatchDecoder struct {
 	// first are the recorded steps over the batch's first rows, by how
 	// many (engine.RowPrefix): they read and write the stacks and pools
 	// of step, and end with it. noFirst: one could not be recorded.
-	first   map[int]engine.BatchStep
-	noFirst bool
+	first map[int]engine.BatchStep
+	// firstUsed are the row counts of first, least recently used first.
+	firstUsed []int
+	everyRows int // steps over every row since the last over fewer
+	noFirst   bool
 	// Last is how the last Step ran: "replay" (the recorded step run
 	// again), "record" (recorded, then run) or "plain" (computed as usual).
 	Last string
@@ -100,8 +103,10 @@ func (d *BatchDecoder) StepFirst(b engine.Backend, toks []int32, offsets []int, 
 	p := firstRows(on, n)
 	_, writes := b.(engine.PrefixWriter)
 	if p >= n || !writes || d.noFirst || d.step == nil || !d.same(caches) {
+		d.everyRow()
 		return d.StepOn(b, toks, offsets, caches, on), n
 	}
+	d.usedFirst(p)
 	if st := d.first[p]; st != nil {
 		if hs, holds := st.(engine.HeldStep); holds && st.FitsRows(offsets[:p]) {
 			floats := hs.RunRowsOn(toks[:p], offsets[:p], on[:p])
@@ -147,12 +152,47 @@ func (d *BatchDecoder) SwapRows(i, j int) {
 	d.lens[i], d.lens[j] = d.lens[j], d.lens[i]
 }
 
+// firstStepsKept is the most recorded steps over first rows kept beside
+// the batch's own: each holds its graph's buffer on the device, and a
+// burst that fills the slots six at a time left one for 6, 12 and 18 rows
+// behind (~3 GB of a 32 GB card with the 27B, r65).
+const firstStepsKept = 3
+
+// usedFirst notes that the step over the first p rows is the one in use
+// and ends the least recently used ones past firstStepsKept.
+// everyRow notes a step over every row: after 64 in a row the steps kept
+// for fewer rows are ended, their buffers freed (a burst's steady state).
+func (d *BatchDecoder) everyRow() {
+	if d.everyRows++; d.everyRows == 64 && len(d.first) > 0 {
+		d.closeFirst()
+	}
+}
+
+func (d *BatchDecoder) usedFirst(p int) {
+	d.everyRows = 0
+	for i, q := range d.firstUsed {
+		if q == p {
+			d.firstUsed = append(d.firstUsed[:i], d.firstUsed[i+1:]...)
+			break
+		}
+	}
+	d.firstUsed = append(d.firstUsed, p)
+	for len(d.firstUsed) > firstStepsKept {
+		old := d.firstUsed[0]
+		d.firstUsed = d.firstUsed[1:]
+		if st := d.first[old]; st != nil {
+			st.Close()
+			delete(d.first, old)
+		}
+	}
+}
+
 // closeFirst ends the recorded steps over the batch's first rows.
 func (d *BatchDecoder) closeFirst() {
 	for _, st := range d.first {
 		st.Close()
 	}
-	d.first = nil
+	d.first, d.firstUsed = nil, nil
 }
 
 // replayed advances the caches over a replayed step: a held row (on[j]
@@ -195,6 +235,42 @@ func (d *BatchDecoder) StepCandidates(b engine.Backend, toks []int32, offsets []
 	}
 	d.replayed(caches, offsets, nil)
 	return ids, vals, n, true
+}
+
+// StepRowsCandidates is StepCandidates with rows held
+// (qwen.RowCandidateStepper): the step over every row, or with
+// engine.RowPrefix the one kept for the first rows up to the last one on,
+// when it is recorded, fits the rows and reads at least k candidates a
+// row. It returns the candidates of the rows it computed, the first rows,
+// and how many they are. ok false, nothing run, otherwise: the caller
+// steps as usual, which records what is missing.
+func (d *BatchDecoder) StepRowsCandidates(b engine.Backend, toks []int32, offsets []int, caches [][]qwen.LayerCache, on []bool, k int) (ids []int32, vals []float32, n, rows int, ok bool) {
+	if d.step == nil || !d.same(caches) {
+		return nil, nil, 0, 0, false
+	}
+	st, p := d.step, len(caches)
+	if _, writes := b.(engine.PrefixWriter); writes && !d.noFirst {
+		if f := firstRows(on, p); f < p {
+			if st = d.first[f]; st == nil {
+				return nil, nil, 0, 0, false
+			}
+			p = f
+		}
+	}
+	if p == len(caches) {
+		d.everyRow()
+	} else {
+		d.usedFirst(p)
+	}
+	cs, can := st.(engine.HeldCandidateStep)
+	if !can || cs.Candidates() < k || !st.FitsRows(offsets[:p]) {
+		return nil, nil, 0, 0, false
+	}
+	if ids, vals, n, ok = cs.RunRowsCandidatesOn(toks[:p], offsets[:p], on[:p]); !ok {
+		return nil, nil, 0, 0, false
+	}
+	d.replayed(caches[:p], offsets[:p], on[:p])
+	return ids, vals, n, p, true
 }
 
 // rowsOnFor is the rows on and off: the backend's (a recorded step's
