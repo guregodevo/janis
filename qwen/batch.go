@@ -1,6 +1,7 @@
 package qwen
 
 import (
+	"fmt"
 	"math"
 	"math/rand"
 	"os"
@@ -279,6 +280,14 @@ type FirstRowsStepper interface {
 	StepFirst(b engine.Backend, toks []int32, offsets []int, caches [][]LayerCache, on []bool) ([]float32, int)
 }
 
+// RowCandidateStepper is a RowStepper whose replayed steps can read each
+// row's candidates instead of every logit, with rows held
+// (qwen35.BatchDecoder.StepRowsCandidates): ids and vals hold n a row for
+// the first rows computed.
+type RowCandidateStepper interface {
+	StepRowsCandidates(b engine.Backend, toks []int32, offsets []int, caches [][]LayerCache, on []bool, k int) (ids []int32, vals []float32, n, rows int, ok bool)
+}
+
 // LengthHinter is a layer cache told the most tokens its conversation
 // holds by the end of the reply being begun: the prompt and its token
 // budget. A pool of rows that must not be made again sizes itself by it.
@@ -335,6 +344,38 @@ func StepRows(b engine.Backend, st RowStepper, sessions []*Session, gens []*Gen)
 	}
 	var all []float32
 	computed := n
+	if cs, ok := st.(RowCandidateStepper); ok {
+		// Each row's candidates, not every logit, when every reply's
+		// sampling can do with them (StepBatch does the same).
+		var live []*Gen
+		for i, g := range gens {
+			if on[i] {
+				live = append(live, g)
+			}
+		}
+		if k := candidatesFor(live); k > 0 {
+			if cands, vals, m, _, ok := cs.StepRowsCandidates(b, ids, offsets, caches, on, k); ok {
+				if sw, ok := b.(engine.Sweeper); ok {
+					var kept []engine.Tensor
+					for _, s := range sessions {
+						pinCaches(sw, s.Caches)
+						kept = append(kept, cacheTensors(s.Caches)...)
+					}
+					unpinGone(sw, prev, kept)
+					sw.Sweep()
+				}
+				for i, g := range gens {
+					if !on[i] {
+						continue
+					}
+					g.valid++ // seen: no logits hook (candidatesFor)
+					g.tok = sampleCandidates(cands[i*m:(i+1)*m], vals[i*m:(i+1)*m], g.p, g.rng, g.gen)
+					g.commit()
+				}
+				return
+			}
+		}
+	}
 	if fs, ok := st.(FirstRowsStepper); ok && engine.RowPrefix > 0 {
 		all, computed = fs.StepFirst(b, ids, offsets, caches, on)
 	} else {
@@ -538,6 +579,51 @@ func SwapRows(b engine.Backend, sessions []*Session, i, j int) (swapped, joined 
 	return true, joined
 }
 
+// LaterMarker is a layer cache whose marks may wait on the device for a
+// move to host memory (qwen35.LinearCache with JANIS_HOST_MARKS_LATER=1).
+type LaterMarker interface {
+	MarksLater() int
+	MarkToHostNow(b engine.Backend) bool
+}
+
+// MarksToHost moves waiting marks of the sessions' caches to host memory:
+// a twelfth of those waiting, at least two, so a prompt's 48 marks of the
+// 27B are gone in a dozen steps and many prompts' do not pile up on the
+// device. It moves the pins: a tensor only such a mark held is then free.
+// Called between steps; it returns how many moved. all moves every one:
+// before another prompt is read, so that one prompt's marks wait at most
+// (a burst's prompts read back to back left 20 prompts' on the device,
+// 5.7 GB more at the peak of a burst of the 27B, r66).
+func MarksToHost(b engine.Backend, sessions []*Session, all bool) int {
+	waiting := 0
+	for _, s := range sessions {
+		for _, c := range s.Caches {
+			if lm, ok := c.(LaterMarker); ok {
+				waiting += lm.MarksLater()
+			}
+		}
+	}
+	if waiting == 0 {
+		return 0
+	}
+	budget, moved := max(2, (waiting+11)/12), 0
+	if all {
+		budget = waiting
+	}
+	restack(b, sessions, func() {
+		for _, s := range sessions {
+			for _, c := range s.Caches {
+				lm, ok := c.(LaterMarker)
+				for ok && moved < budget && lm.MarksLater() > 0 {
+					lm.MarkToHostNow(b)
+					moved++
+				}
+			}
+		}
+	})
+	return moved
+}
+
 // PoolsFull reports whether a session's keys and values fill the pool
 // they are lent to: the next step makes a new pool, every row copied.
 func PoolsFull(sessions []*Session) bool {
@@ -551,6 +637,92 @@ func PoolsFull(sessions []*Session) bool {
 		}
 	}
 	return false
+}
+
+// GrowPools gives the pools the sessions are lent to room for what each
+// session reaches (LengthHinter) and spare tokens more, where a pool has
+// less: the keys and values are copied, the sessions stay lent, and the
+// batch's stacks stay as they are. The caller has ended the batch's
+// recorded step. False when a pool cannot grow (engine.PoolGrower): the
+// rows are then taken back and stacked again.
+func GrowPools(sessions []*Session, spare int) bool {
+	need := map[engine.Pool]int{}
+	for _, s := range sessions {
+		for _, c := range s.Caches {
+			kv, ok := c.(*KVCache)
+			if !ok || kv.pool == nil {
+				continue
+			}
+			need[kv.pool] = max(need[kv.pool], kv.Len()+1+spare, kv.upTo+1+spare)
+		}
+	}
+	// A session not lent yet joins a row of its layer's pool: its reach
+	// counts for the pool the others of its layer are lent to.
+	for _, s := range sessions {
+		for l, c := range s.Caches {
+			kv, ok := c.(*KVCache)
+			if !ok || kv.pool != nil {
+				continue
+			}
+			for _, o := range sessions {
+				if l < len(o.Caches) {
+					if ok2, isKV := o.Caches[l].(*KVCache); isKV && ok2.pool != nil {
+						need[ok2.pool] = max(need[ok2.pool], kv.Len()+1+spare, kv.upTo+1+spare)
+						break
+					}
+				}
+			}
+		}
+	}
+	for p, n := range need {
+		if n <= p.Room() {
+			continue
+		}
+		g, ok := p.(engine.PoolGrower)
+		if !ok {
+			return false
+		}
+		g.Grow(n)
+	}
+	return true
+}
+
+// PoolsShort reports whether a session reaches past the pool it is lent
+// to, or is to join (GrowPools's condition, with no spare).
+func PoolsShort(sessions []*Session) bool {
+	room := map[int]int{} // by layer: the room of the pool its sessions are lent to
+	for _, s := range sessions {
+		for l, c := range s.Caches {
+			if kv, ok := c.(*KVCache); ok && kv.pool != nil {
+				room[l] = kv.pool.Room()
+			}
+		}
+	}
+	for _, s := range sessions {
+		for l, c := range s.Caches {
+			if kv, ok := c.(*KVCache); ok {
+				if r, pooled := room[l]; pooled && (kv.Len() >= r || kv.upTo >= r) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+// PoolFullAt says which session's keys and values fill their pool, for a
+// log line: "session 3: 2176 tokens in a pool of 2176".
+func PoolFullAt(sessions []*Session) string {
+	for i, s := range sessions {
+		for _, c := range s.Caches {
+			if kv, ok := c.(*KVCache); ok {
+				if p, _ := kv.Lent(); p != nil && kv.Len() >= p.Room() {
+					return fmt.Sprintf("session %d: %d tokens in a pool of %d (told %d)", i, kv.Len(), p.Room(), kv.upTo)
+				}
+			}
+		}
+	}
+	return "a pool is full"
 }
 
 // lentAll reports whether every cache is lent to a batch's stack.

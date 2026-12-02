@@ -23,8 +23,10 @@ var ggmlFastPath func(name string, on bool, n int)
 // (Qwen3.8-27B 4-bit on RTX 5090 hosts, 2026-11-29 to 2026-12-02). Rows kept
 // stacked across joins, which the conv update needs, did 1.0 to 3.6% more
 // at 2, 6 and 12 streams (r58): on whenever replies decode together. Prompt
-// marks in host memory are what let 16 and more fit on a 32 GB card, and
-// add 25-30 ms to a prompt below that: on from 16. Elsewhere (Metal, the
+// marks in host memory are what let 16 and more short conversations fit on
+// a 32 GB card, and four of ~19k tokens (up to four marks a conversation,
+// 150 MiB each on the 27B, #141); they add 25-30 ms to a prompt and take
+// no tok/s (r58): on whenever replies decode together. Elsewhere (Metal, the
 // CPU, other families) nothing was measured and nothing changes.
 func defaultFastPaths(cuda bool, modelType string, parallel int) map[string]string {
 	d := map[string]string{}
@@ -42,8 +44,6 @@ func defaultFastPaths(cuda bool, modelType string, parallel int) map[string]stri
 	}
 	if parallel >= 2 {
 		d["JANIS_MOVE_ROWS"] = "1"
-	}
-	if parallel >= 16 {
 		d["JANIS_HOST_MARKS"] = "1"
 	}
 	return d

@@ -56,6 +56,9 @@ func (c *LinearCache) own() {
 type linearMark struct {
 	conv, state   engine.Tensor
 	hconv, hstate engine.HostCopy
+	// later: the mark is to move to host memory and has not yet
+	// (hostMarksLater): it is conv and state until MarkToHostNow.
+	later bool
 }
 
 // hostMarks (JANIS_HOST_MARKS=1) keeps a recurrent layer's state at a mark
@@ -130,11 +133,66 @@ func (c *LinearCache) MarkToHost(b engine.Backend) {
 	if !hostMarks || !ok || !isKeeper || m.state == nil || m.conv == nil {
 		return
 	}
+	if hostMarksLater {
+		m.later = true
+		c.marks[c.steps] = m
+		return
+	}
 	hconv, hstate := hk.ToHost(m.conv), hk.ToHost(m.state)
 	if hconv == nil || hstate == nil {
 		return
 	}
 	c.marks[c.steps] = linearMark{hconv: hconv, hstate: hstate}
+}
+
+// hostMarksLater (JANIS_HOST_MARKS_LATER=1, with JANIS_HOST_MARKS=1) leaves
+// a prompt's marks on the device at the prompt's end and moves them to
+// host memory between the decode steps that follow, a few layers a step
+// (qwen.MarksToHost): the copy, ~20-45 ms of a 27B prompt at 20 streams on
+// an RTX 5090 (r59), is then not before the reply's first token.
+var hostMarksLater = os.Getenv("JANIS_HOST_MARKS_LATER") == "1"
+
+// SetHostMarksLater sets JANIS_HOST_MARKS_LATER for the marks made from now
+// on and returns the value it replaces.
+func SetHostMarksLater(on bool) bool {
+	old := hostMarksLater
+	hostMarksLater = on
+	return old
+}
+
+// MarksLater is how many of the cache's marks wait to move to host memory
+// (qwen.LaterMarker).
+func (c *LinearCache) MarksLater() int {
+	n := 0
+	for _, m := range c.marks {
+		if m.later {
+			n++
+		}
+	}
+	return n
+}
+
+// MarkToHostNow moves one waiting mark to host memory (qwen.LaterMarker),
+// false when none waits or it cannot move: it then stays on the device.
+func (c *LinearCache) MarkToHostNow(b engine.Backend) bool {
+	hk, ok := b.(engine.HostKeeper)
+	for at, m := range c.marks {
+		if !m.later {
+			continue
+		}
+		m.later = false
+		c.marks[at] = m
+		if !ok {
+			return false
+		}
+		hconv, hstate := hk.ToHost(m.conv), hk.ToHost(m.state)
+		if hconv == nil || hstate == nil {
+			return false
+		}
+		c.marks[at] = linearMark{hconv: hconv, hstate: hstate}
+		return true
+	}
+	return false
 }
 
 // Carry is the conv tail and the state a decode step replaces.
@@ -423,69 +481,65 @@ func (d *GatedDeltaNet) scan(b engine.Backend, qkv, aProj, bProj engine.Tensor, 
 		convOut = b.SiLU(d.Conv(b, convIn)) // [B, S, convDim]
 	}
 
+	var state, oldState, ys engine.Tensor
 	// One decode token a row whose conv was the update: the gates, the q
-	// and k norm and the scan's inputs in one op (engine.GatedDeltaDecoder).
-	if gd, ok := b.(engine.GatedDeltaDecoder); ok && convOut != nil && whole != nil && lent != nil && newTails == tails && S == 1 && held == nil && d.KDim == d.VDim {
+	// and k norm and the scan's inputs in one op (engine.GatedDeltaDecoder),
+	// a held row left by its gates there too.
+	fused := false
+	if gd, ok := b.(engine.GatedDeltaDecoder); ok && convOut != nil && whole != nil && lent != nil && newTails == tails && S == 1 && (held == nil || gateHeld) && d.KDim == d.VDim {
 		offA := d.inRows[0] + d.inRows[1]
-		if ys, st, ok := gd.GatedDeltaDecode(convOut, whole, offA, offA+d.inRows[2], d.dtBias32, d.NegA, lent.state, d.KHeads, d.VHeads, d.KDim); ok {
-			state := st
-			if ow, ok := b.(engine.OverWriter); ok && engine.MoveRows {
-				if ow.WriteOver(lent.state, state) {
-					state = lent.state
-				}
-			}
-			for j, c := range caches {
-				c.Conv, c.State, c.steps = nil, nil, c.steps+S
-				c.lent = &lentRow{b: b, conv: newTails, state: state, row: j}
-			}
-			return b.Reshape(ys, 1, B*S, d.VHeads, d.VDim)
+		var on engine.Tensor
+		if gateHeld {
+			on = held.on
+		}
+		if y, st, ok := gd.GatedDeltaDecode(convOut, whole, offA, offA+d.inRows[2], d.dtBias32, d.NegA, lent.state, on, d.KHeads, d.VHeads, d.KDim); ok {
+			ys, state, fused = y, st, true
 		}
 	}
+	if !fused {
+		// Gates, computed in f32 like the reference: beta = sigmoid(b),
+		// g = exp(-exp(A_log) * softplus(a + dt_bias)).
+		beta := b.Sigmoid(b.Cast(bProj, engine.F32))                                  // [B, S, Hv]
+		logG := b.Mul(b.Softplus(b.Cast(b.Add(aProj, d.DtBias), engine.F32)), d.NegA) // [B, S, Hv]
 
-	// Gates, computed in f32 like the reference: beta = sigmoid(b),
-	// g = exp(-exp(A_log) * softplus(a + dt_bias)).
-	beta := b.Sigmoid(b.Cast(bProj, engine.F32))                                  // [B, S, Hv]
-	logG := b.Mul(b.Softplus(b.Cast(b.Add(aProj, d.DtBias), engine.F32)), d.NegA) // [B, S, Hv]
+		// A held row kept by its gates: decay 1 (its log 0) and write 0 leave
+		// its state as the scan read it.
+		if gateHeld {
+			on3 := b.Reshape(held.on, B, 1, 1)
+			beta, logG = b.Mul(beta, on3), b.Mul(logG, on3)
+		}
 
-	// A held row kept by its gates: decay 1 (its log 0) and write 0 leave
-	// its state as the scan read it.
-	if gateHeld {
-		on3 := b.Reshape(held.on, B, 1, 1)
-		beta, logG = b.Mul(beta, on3), b.Mul(logG, on3)
-	}
+		if lent != nil {
+			state = lent.state
+		} else {
+			state = d.stackStates(b, caches)
+		}
 
-	var state, oldState engine.Tensor
-	if lent != nil {
-		state = lent.state
-	} else {
-		state = d.stackStates(b, caches)
-	}
+		// The whole recurrence is one fused op (a metal kernel on MLX, a plain
+		// loop on CPU); k-head → v-head mapping happens inside it.
+		_, firstScan := b.(engine.PrefixWriter) // its scan takes the stack and reads its first rows
+		firstScan = firstScan && first
+		if first && !(firstScan && gateHeld && d.KDim == d.VDim) {
+			state = b.Slice(state, 0, 0, B)
+		}
+		oldState = state
+		if cs, ok := b.(engine.DeltaConvScanner); ok && d.KDim == d.VDim {
+			// The backend takes q, k and v as they lie in the conv's output.
+			ys, state = cs.GatedDeltaConvScan(convOut, logG, beta, state, d.KHeads, d.VHeads, d.KDim)
+		} else {
+			q := b.Reshape(b.Slice(convOut, 2, 0, keyDim), B, S, d.KHeads, d.KDim)
+			k := b.Reshape(b.Slice(convOut, 2, keyDim, 2*keyDim), B, S, d.KHeads, d.KDim)
+			v := b.Reshape(b.Slice(convOut, 2, 2*keyDim, convDim), B, S, d.VHeads, d.VDim)
 
-	// The whole recurrence is one fused op (a metal kernel on MLX, a plain
-	// loop on CPU); k-head → v-head mapping happens inside it.
-	_, firstScan := b.(engine.PrefixWriter) // its scan takes the stack and reads its first rows
-	firstScan = firstScan && first
-	if first && !(firstScan && gateHeld && d.KDim == d.VDim) {
-		state = b.Slice(state, 0, 0, B)
-	}
-	oldState = state
-	var ys engine.Tensor
-	if cs, ok := b.(engine.DeltaConvScanner); ok && d.KDim == d.VDim {
-		// The backend takes q, k and v as they lie in the conv's output.
-		ys, state = cs.GatedDeltaConvScan(convOut, logG, beta, state, d.KHeads, d.VHeads, d.KDim)
-	} else {
-		q := b.Reshape(b.Slice(convOut, 2, 0, keyDim), B, S, d.KHeads, d.KDim)
-		k := b.Reshape(b.Slice(convOut, 2, keyDim, 2*keyDim), B, S, d.KHeads, d.KDim)
-		v := b.Reshape(b.Slice(convOut, 2, 2*keyDim, convDim), B, S, d.VHeads, d.VDim)
-
-		// Weightless per-head RMSNorm, then the reference's scale split: q
-		// carries inv_scale^2, k carries inv_scale (inv_scale = Dk^-1/2).
-		invScale := float32(1.0) / sqrtf(float32(d.KDim))
-		q = b.ScalarMul(b.RMSNorm(q, d.QKOnes, 1e-6), invScale*invScale)
-		k = b.ScalarMul(b.RMSNorm(k, d.QKOnes, 1e-6), invScale)
-		ys, state = b.GatedDeltaScan(
-			b.Cast(q, engine.F32), b.Cast(k, engine.F32), b.Cast(v, engine.F32),
-			b.Exp(logG), beta, state) // ys [B, S, Hv, Dv]
+			// Weightless per-head RMSNorm, then the reference's scale split: q
+			// carries inv_scale^2, k carries inv_scale (inv_scale = Dk^-1/2).
+			invScale := float32(1.0) / sqrtf(float32(d.KDim))
+			q = b.ScalarMul(b.RMSNorm(q, d.QKOnes, 1e-6), invScale*invScale)
+			k = b.ScalarMul(b.RMSNorm(k, d.QKOnes, 1e-6), invScale)
+			ys, state = b.GatedDeltaScan(
+				b.Cast(q, engine.F32), b.Cast(k, engine.F32), b.Cast(v, engine.F32),
+				b.Exp(logG), beta, state) // ys [B, S, Hv, Dv]
+		}
 	}
 	if held != nil && B > 1 {
 		// A held row's tail and state are the ones it came with.
