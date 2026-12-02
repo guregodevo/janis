@@ -602,6 +602,20 @@ func sqrtf(v float32) float32 { return float32(math.Sqrt(float64(v))) }
 // Lent reports whether the state is a row of a batch's stack.
 func (c *LinearCache) Lent() bool { return c.lent != nil }
 
+// MoveRow copies the tail and the state to row to of the stack they are
+// lent to and lends them there (qwen.RowMover).
+func (c *LinearCache) MoveRow(b engine.Backend, to int) bool {
+	l := c.lent
+	w, ok := b.(engine.RowWriter)
+	if l == nil || !ok {
+		return false
+	}
+	w.WriteRow(l.conv, to, b.Slice(l.conv, 0, l.row, l.row+1))
+	w.WriteRow(l.state, to, b.Slice(l.state, 0, l.row, l.row+1))
+	c.lent = &lentRow{b: l.b, conv: l.conv, state: l.state, row: to}
+	return true
+}
+
 // CanJoin: sib is a row of a stack of rows rows, and the backend writes
 // rows in place (qwen.RowJoiner).
 func (c *LinearCache) CanJoin(b engine.Backend, sib qwen.LayerCache, _, rows int) bool {

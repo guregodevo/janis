@@ -136,6 +136,17 @@ func firstRows(on []bool, n int) int {
 	return min(n, max(2, (last+m-1)/m*m))
 }
 
+// SwapRows exchanges rows i and j of the batch the recorded steps run on
+// (qwen.SwapRows moved the conversations): the steps stay.
+func (d *BatchDecoder) SwapRows(i, j int) {
+	if d.step == nil || i >= len(d.members) || j >= len(d.members) {
+		return
+	}
+	d.members[i], d.members[j] = d.members[j], d.members[i]
+	d.all[i], d.all[j] = d.all[j], d.all[i]
+	d.lens[i], d.lens[j] = d.lens[j], d.lens[i]
+}
+
 // closeFirst ends the recorded steps over the batch's first rows.
 func (d *BatchDecoder) closeFirst() {
 	for _, st := range d.first {
