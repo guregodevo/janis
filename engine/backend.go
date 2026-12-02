@@ -231,6 +231,23 @@ type RowWriter interface {
 	WriteRow(dst Tensor, j int, src Tensor)
 }
 
+// RowBatcher runs f with the row writes it makes (RowWriter.WriteRow,
+// PoolRowWriter.SetRow) computed together after it, in f's order, instead
+// of one at a time.
+type RowBatcher interface {
+	WriteRowsTogether(f func())
+}
+
+// RowsTogether is f's row writes computed together where the backend can
+// (RowBatcher), else as they are made.
+func RowsTogether(b Backend, f func()) {
+	if rb, ok := b.(RowBatcher); ok {
+		rb.WriteRowsTogether(f)
+		return
+	}
+	f()
+}
+
 // PoolRowWriter is a Pool whose row can be written again: a conversation
 // joining the pool at its row.
 type PoolRowWriter interface {

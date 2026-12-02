@@ -469,10 +469,12 @@ func Relend(b engine.Backend, sessions []*Session, j int) bool {
 			return false
 		}
 	}
-	restack(b, sessions, func() {
-		for l, c := range s.Caches {
-			c.(RowJoiner).Join(b, sessions[sib].Caches[l], j)
-		}
+	engine.RowsTogether(b, func() {
+		restack(b, sessions, func() {
+			for l, c := range s.Caches {
+				c.(RowJoiner).Join(b, sessions[sib].Caches[l], j)
+			}
+		})
 	})
 	return true
 }
@@ -521,15 +523,19 @@ func SwapRows(b engine.Backend, sessions []*Session, i, j int) (swapped, joined 
 	}
 	Reclaim(b, sessions, i)
 	b.(ownFlusher).FlushOwned() // row i is read before it is written
-	restack(b, sessions, func() {
-		for _, c := range sj.Caches {
-			if !c.(RowMover).MoveRow(b, i) {
-				panic("qwen: a row lent to a stack could not move in it")
+	// Row j is copied to row i, then written: one flush, in that order.
+	engine.RowsTogether(b, func() {
+		restack(b, sessions, func() {
+			for _, c := range sj.Caches {
+				if !c.(RowMover).MoveRow(b, i) {
+					panic("qwen: a row lent to a stack could not move in it")
+				}
 			}
-		}
+		})
+		sessions[i], sessions[j] = sj, si
+		joined = Relend(b, sessions, j)
 	})
-	sessions[i], sessions[j] = sj, si
-	return true, Relend(b, sessions, j)
+	return true, joined
 }
 
 // PoolsFull reports whether a session's keys and values fill the pool

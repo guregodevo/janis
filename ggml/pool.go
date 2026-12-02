@@ -296,7 +296,9 @@ func (p *kvPool) SetRow(j int, k, v engine.Tensor) {
 	}
 	b.writeCacheRow(p.k.grp, as(k), j)
 	b.writeCacheRow(p.v.grp, as(v), j)
-	b.flushLocked()
+	if b.rowsHeld == 0 {
+		b.flushLocked()
+	}
 }
 
 // WriteRow copies src [1, ...] into row j of dst [B, ...], now
@@ -315,5 +317,26 @@ func (b *Backend) WriteRow(dst engine.Tensor, j int, src engine.Tensor) {
 	C.ggml_backend_view_init(row)
 	b.extra = append(b.extra, C.ggml_cpy(b.rec, s.t, row))
 	b.extraDeps = append(b.extraDeps, s, d)
-	b.flushLocked()
+	if b.rowsHeld == 0 {
+		b.flushLocked()
+	}
+}
+
+// WriteRowsTogether runs f with the row writes it makes (WriteRow, a
+// pool's SetRow) left to one flush after it, in the order f made them
+// (engine.RowBatcher): a conversation joining a batch wrote ~110 rows, a
+// flush each.
+func (b *Backend) WriteRowsTogether(f func()) {
+	b.mu.Lock()
+	b.rowsHeld++
+	b.mu.Unlock()
+	defer func() {
+		b.mu.Lock()
+		b.rowsHeld--
+		if b.rowsHeld == 0 {
+			b.flushLocked()
+		}
+		b.mu.Unlock()
+	}()
+	f()
 }
