@@ -9,7 +9,9 @@ JANIS_GDN_PREP: src0 the conv's output after its SiLU [C, 1, B] (q, k then v), s
 dt_bias [Hv], src3 -exp(A_log) [Hv]. dst, B*(2*Hv*D + 2*Hv) f32: q then k of each row, RMS-normalized over D
 (op_params[0], eps), scaled (op_params[7], a float) and repeated to the Hv value heads; then every row's log decay
 softplus(a + dt_bias) * -exp(A_log); then every row's write sigmoid(b). It replaces the cuts, the cast, add,
-softplus, mul and sigmoid, the norm, the scale and the repeat.
+softplus, mul and sigmoid, the norm, the scale and the repeat. src4, when set, is an f32 [B] of the rows on (1) and
+held (0): a held row's log decay and write are 0, which leave its state as the scan read it
+(janis_gdn_decode_v2 tells janis the patch takes it).
 
 JANIS_GDN_POST: src0 the scan's output [D, Hv, 1, B], src1 the fused projection's rows with the gate z at
 op_params[2], src2 the norm's weight [D]. dst [D, Hv, B] = silu(z) * (rms_norm(y) * weight). It replaces the norm,
@@ -36,8 +38,9 @@ KERNELS = MARK + r'''
 // block of a row also writes the row's gates.
 static __global__ void janis_gdn_prep_f32(const float * conv, const int64_t conv_row, const char * x, const int64_t x_nb1,
                                           const int64_t off_a, const int64_t off_b, const float * dt_bias,
-                                          const float * neg_a, float * dst, const int B, const int Hk, const int Hv,
-                                          const int D, const float eps, const float qk_scale) {
+                                          const float * neg_a, const float * on, float * dst, const int B,
+                                          const int Hk, const int Hv, const int D, const float eps,
+                                          const float qk_scale) {
     const int head = blockIdx.x; // 0..Hk-1 a head of q, Hk..2Hk-1 a head of k
     const int row  = blockIdx.y;
     const int tid  = threadIdx.x;
@@ -72,8 +75,9 @@ static __global__ void janis_gdn_prep_f32(const float * conv, const int64_t conv
         float *       be = g + (int64_t) B * Hv;
         const float   a  = xr[off_a + tid] + dt_bias[tid];
         const float   sp = (a > 20.0f) ? a : logf(1.0f + expf(a));
-        g[tid]           = sp * neg_a[tid];
-        be[tid]          = 1.0f / (1.0f + expf(-xr[off_b + tid]));
+        const bool    held = on != nullptr && on[row] == 0.0f;
+        g[tid]             = held ? 0.0f : sp * neg_a[tid];
+        be[tid]            = held ? 0.0f : 1.0f / (1.0f + expf(-xr[off_b + tid]));
     }
 }
 
@@ -132,10 +136,12 @@ static void janis_gdn_decode(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
         GGML_ASSERT(ggml_nelements(bias) == Hv && ggml_nelements(nega) == Hv && Hv <= 256 && Hv % Hk == 0 && D <= 256);
         GGML_ASSERT(x->ne[0] >= off_a + Hv && x->ne[0] >= off_b + Hv);
         GGML_ASSERT(ggml_nelements(dst) == B * (2 * (int64_t) Hv * D + 2 * Hv) && ggml_is_contiguous(dst));
+        const ggml_tensor * on = dst->src[4];
+        GGML_ASSERT(on == nullptr || (on->type == GGML_TYPE_F32 && ggml_nelements(on) == B && ggml_is_contiguous(on)));
         const dim3 blocks(2 * Hk, (unsigned) B, 1);
         janis_gdn_prep_f32<<<blocks, threads, shared, stream>>>((const float *) conv->data, conv->ne[0],
             (const char *) x->data, x->nb[1], off_a, off_b, (const float *) bias->data, (const float *) nega->data,
-            (float *) dst->data, (int) B, Hk, Hv, D, eps, qk_scale);
+            on ? (const float *) on->data : nullptr, (float *) dst->data, (int) B, Hk, Hv, D, eps, qk_scale);
         return;
     }
     const ggml_tensor * y = dst->src[0];
@@ -155,6 +161,10 @@ static void janis_gdn_decode(ggml_backend_cuda_context & ctx, ggml_tensor * dst,
 }
 
 extern "C" __attribute__((visibility("default"))) int janis_gdn_decode_v1(void) {
+    return 1;
+}
+
+extern "C" __attribute__((visibility("default"))) int janis_gdn_decode_v2(void) {
     return 1;
 }
 

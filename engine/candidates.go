@@ -9,3 +9,10 @@ type CandidateStep interface {
 	Candidates() int
 	RunRowsCandidates(toks []int32, offs []int) (ids []int32, vals []float32, n int, ok bool)
 }
+
+// HeldCandidateStep is a CandidateStep that runs with rows held: on[j]
+// false keeps row j as it was, and its candidates are not to be read.
+type HeldCandidateStep interface {
+	CandidateStep
+	RunRowsCandidatesOn(toks []int32, offs []int, on []bool) (ids []int32, vals []float32, n int, ok bool)
+}

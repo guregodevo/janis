@@ -49,7 +49,17 @@ type KVCache struct {
 	pool engine.Pool
 	row  int
 	n    int
+	// upTo is the most tokens the conversation holds by the end of the
+	// reply being begun (LengthHinter), 0 when not told: a pool made for
+	// it has room for the reply, and is not made again when the row fills.
+	upTo int
 }
+
+// WillReach keeps the length the conversation reaches (LengthHinter).
+func (c *KVCache) WillReach(tokens int) { c.upTo = tokens }
+
+// UpTo is the length WillReach was told, 0 for none.
+func (c *KVCache) UpTo() int { return c.upTo }
 
 // Lend hands the cache's tokens to row of a pool that already holds them;
 // the cache is n tokens long.

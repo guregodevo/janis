@@ -144,6 +144,7 @@ type Engine struct {
 	slotUsed    []int
 	slotClock   int
 	slotPacks   int // replies moved to a free slot before them (packSlots)
+	poolGrows   int // times the pools were given more room (growPools)
 	slotDecoder slotDecoder
 	slotStep    []int       // the slots of the last StepChats, in its order
 	slotStats   *batchStats // JANIS_BATCH_STATS=1, else nil
