@@ -31,7 +31,7 @@ func TestThePromptOpIsTheConvSiLUGatesAndScanOfTheSeparateOps(t *testing.T) {
 	C := (2*Hk + Hv) * D
 	offA := C + 64
 	offB := offA + Hv
-	inner := offB + Hv + 2
+	inner := offB + Hv + 4 // a multiple of 4: the kernel reads 4 floats at a time
 	whole := b.FromFloats(rnd(S*inner, 81), 1, S, inner)
 	tailV := rnd(3*C, 82)
 	tail := b.FromFloats(tailV, 1, 3, C)
