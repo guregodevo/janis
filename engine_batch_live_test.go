@@ -320,6 +320,32 @@ func TestOnFixedRowsAReplyMovedToAFreeSlotBeforeItIsTheReplyAlone(t *testing.T) 
 	}
 }
 
+// ON FIXED ROWS, A PROMPT READ IN SLICES WITH STEPS BETWEEN THEM GIVES THE
+// REPLIES DECODED ALONE.
+//
+// JANIS_PREFILL_SLICE=4 on fixed rows, held rows by their gates: a's reply
+// decodes while b's prompt is read four tokens at a time, a step of a's
+// reply between two slices; then a's follow-up is read the same way while
+// b decodes. Each text equals the one Chat gives alone, and a's reply
+// advanced while b's prompt was read.
+func TestOnFixedRowsAPromptReadInSlicesWithStepsBetweenGivesTheRepliesAlone(t *testing.T) {
+	gate, slice := engine.HoldByGate, prefillSlice
+	engine.HoldByGate, prefillSlice = true, 4
+	t.Cleanup(func() { engine.HoldByGate, prefillSlice = gate, slice })
+	kinds := joinAndLeave(t, 24, true)
+	t.Logf("steps %v", kinds)
+}
+
+// The same with JANIS_ROW_PREFIX=1: the steps between two slices compute
+// the slots in use.
+func TestOnFixedRowsAPromptReadInSlicesOverTheSlotsInUseGivesTheRepliesAlone(t *testing.T) {
+	gate, slice, first := engine.HoldByGate, prefillSlice, engine.RowPrefix
+	engine.HoldByGate, prefillSlice, engine.RowPrefix = true, 4, 1
+	t.Cleanup(func() { engine.HoldByGate, prefillSlice, engine.RowPrefix = gate, slice, first })
+	kinds := joinAndLeave(t, 24, true)
+	t.Logf("steps %v", kinds)
+}
+
 // ON FIXED ROWS, STEPS OVER THE FIRST ROWS OUTLAST A POOL MADE AGAIN.
 //
 // The scenario above with replies 600 tokens long in pools with 256 tokens
@@ -405,6 +431,10 @@ func joinAndLeave(t *testing.T, maxTokens int, fixed bool) map[string]int {
 			e.slotDecoder.Settle()
 		}
 		e.session, e.slots = e.q35.NewSession(), nil
+		// A prompt read in slices is compared with the same slices read
+		// alone: on a GPU the slices' sums round otherwise than the whole
+		// prompt's, and a near tie flips (RTX 5090, 2026-12-02).
+		e.session.PrefillChunk = prefillSlice
 	}
 	followUp := func(reply string) []Message {
 		return append(append([]Message{}, a...), Message{Role: "assistant", Content: reply}, Message{Role: "user", Content: "Now name three more."})
