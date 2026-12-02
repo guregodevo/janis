@@ -66,6 +66,14 @@ type GatedDeltaDecoder interface {
 	GatedDeltaOutput(y, whole Tensor, offZ int, w Tensor, eps float32, Hv, D int) Tensor
 }
 
+// FreshAttender runs causal attention of a prompt chunk over its own keys
+// and values, no cached token before them, in one fused kernel: q [B, H,
+// L, D], k, v [B, Hk, L, D] -> [B, H, L, Dv]; nil when the backend cannot
+// here.
+type FreshAttender interface {
+	SDPAFresh(q, k, v Tensor, scale float32) Tensor
+}
+
 // Zeroer makes a tensor of zeros where the backend keeps it (a memset on the
 // device), with no host buffer to fill and copy from (Zeros).
 type Zeroer interface {
