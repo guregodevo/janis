@@ -88,6 +88,10 @@ type Session struct {
 	// whose forward costs memory by a count of its own (0: the backend's or
 	// the global one). MLX_PREFILL_CHUNK and PrefillChunk come before it.
 	ChunkFor func(tokens int) int
+	// BetweenChunks, when set, is called after each chunk of a prefill but
+	// the last, the caches holding the prompt so far: an engine decodes a
+	// step of the other replies there (JANIS_PREFILL_SLICE).
+	BetweenChunks func()
 
 	// NewCache builds layer i's cache. Nil means plain KV attention on every
 	// layer; hybrid architectures (qwen3_5) supply their own per-layer mix.
@@ -412,6 +416,9 @@ func (s *Session) prefill(b engine.Backend, newIDs []int32, cancel func() bool, 
 			// prefix-reuse consistent instead of claiming the full prompt is cached.
 			s.IDs = append([]int32(nil), newIDs[:offset]...)
 			return nil, false
+		}
+		if s.BetweenChunks != nil && i < len(suffix) {
+			s.BetweenChunks()
 		}
 	}
 	floats := b.Floats(logits) // last-position logits

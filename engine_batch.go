@@ -24,6 +24,32 @@ var parallel = envInt("JANIS_PARALLEL", 1)
 // Qwen3.5, and Inkling 2 on pooled rows (fixedRowsOn).
 var fixedRows = os.Getenv("JANIS_FIXED_ROWS") == "1"
 
+// prefillSlice (JANIS_PREFILL_SLICE=N, on fixed rows) reads a prompt N
+// tokens at a time and decodes a step of the running replies between the
+// slices: a prompt of the 27B stopped every stream for its ~400 ms on an
+// RTX 5090, 0.54 s at an arrival against vLLM's 0.17, which reads prompt
+// chunks in the forwards that decode (r61). Fixed rows keep the batch's
+// stacks and its recorded step while a slot is prefilled, which is what a
+// step between slices needs. 0, unset: the prompt in one piece.
+var prefillSlice = envInt("JANIS_PREFILL_SLICE", 0)
+
+// stepBetween decodes one token of the replies of the last StepChats that
+// are not done, between two slices of a prompt (prefillSlice).
+func (e *Engine) stepBetween() {
+	var live []Reply
+	for _, r := range e.stepReplies {
+		if !r.Done() {
+			live = append(live, r)
+		}
+	}
+	if len(live) == 0 {
+		return
+	}
+	t := time.Now()
+	e.stepChats(live)
+	e.stepsBetween += time.Since(t)
+}
+
 // residentLogger is a backend that prints what its buffers hold
 // (ggml with JANIS_GGML_MEMLOG=1).
 type residentLogger interface{ LogResident(after string) }
@@ -254,11 +280,19 @@ func (e *Engine) beginSlot(slot int, ids []int32, maxTok int, p qwen.SampleParam
 	t = time.Now()
 	var g *qwen.Gen
 	if e.fixedRowsOn() {
-		g = e.slots[slot].BeginLate(e.bk, ids, maxTok, p) // the last token in the next step
+		s := e.slots[slot]
+		if prefillSlice > 0 && e.q35 != nil {
+			chunk, between := s.PrefillChunk, s.BetweenChunks
+			s.PrefillChunk, s.BetweenChunks = prefillSlice, e.stepBetween
+			e.stepsBetween = 0
+			defer func() { s.PrefillChunk, s.BetweenChunks = chunk, between }()
+		}
+		g = s.BeginLate(e.bk, ids, maxTok, p) // the last token in the next step
 	} else {
 		g = e.slots[slot].Begin(e.bk, ids, maxTok, p)
 	}
-	e.slotStats.add("prefill", time.Since(t))
+	e.slotStats.add("prefill", time.Since(t)-e.stepsBetween)
+	e.stepsBetween = 0
 	memLog, _ := e.bk.(residentLogger)
 	if memLog != nil {
 		memLog.LogResident(fmt.Sprintf("slot %d prefill of %d tokens", slot, len(ids)))
@@ -288,6 +322,15 @@ func (e *Engine) beginSlot(slot int, ids []int32, maxTok int, p qwen.SampleParam
 // the replies' order from step to step: the model keeps the batch's stacked
 // state while the rows stay the same.
 func (e *Engine) StepChats(rs []Reply) {
+	mlxComputeMu.Lock()
+	defer mlxComputeMu.Unlock()
+	e.stepChats(rs)
+}
+
+// stepChats is StepChats with the engine's lock held: a prefill in slices
+// calls it between two slices (stepBetween).
+func (e *Engine) stepChats(rs []Reply) {
+	e.stepReplies = rs
 	gens := make([]*qwen.Gen, 0, len(rs))
 	set := make([]int, 0, len(rs))
 	for _, r := range rs {
@@ -295,8 +338,6 @@ func (e *Engine) StepChats(rs []Reply) {
 		gens = append(gens, c.g)
 		set = append(set, c.slot)
 	}
-	mlxComputeMu.Lock()
-	defer mlxComputeMu.Unlock()
 	if e.fixedRowsOn() {
 		t0 := time.Now()
 		if !slices.Equal(set, e.slotStep) && e.slotStats != nil {

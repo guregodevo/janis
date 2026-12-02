@@ -145,8 +145,12 @@ type Engine struct {
 	slotClock   int
 	slotPacks   int // replies moved to a free slot before them (packSlots)
 	slotDecoder slotDecoder
-	slotStep    []int       // the slots of the last StepChats, in its order
-	slotStats   *batchStats // JANIS_BATCH_STATS=1, else nil
+	slotStep    []int // the slots of the last StepChats, in its order
+	// stepReplies are the replies of the last StepChats; stepsBetween the
+	// time a prefill in slices gave to their steps (prefillSlice).
+	stepReplies  []Reply
+	stepsBetween time.Duration
+	slotStats    *batchStats // JANIS_BATCH_STATS=1, else nil
 	// ink2 is the loaded Inkling 2 text stack (nil for other families).
 	ink2 *inkling2.Model
 	// vision is set for a model with a vision tower (nil otherwise).
