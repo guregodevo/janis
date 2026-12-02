@@ -178,12 +178,13 @@ type Backend struct {
 	convPatched bool
 	// gdnFuseOnce, gdnFusePatched: whether ggml-cuda has the fused decode
 	// ops (scripts/ggml-patches/gdn-decode.py).
-	gdnFuseOnce    sync.Once
-	gdnFusePatched bool
-	gdnFuseHolds   bool // the patch takes the rows on and held (janis_gdn_decode_v2)
-	rowsHeld       int  // WriteRowsTogether: row writes wait for one flush
-	convSkips      bool // the patch skips rows (janis_conv_update_v2)
-	gdnInPlaceOK   bool
+	gdnFuseOnce      sync.Once
+	gdnFusePatched   bool
+	gdnFuseHolds     bool // the patch takes the rows on and held (janis_gdn_decode_v2)
+	gdnPromptPatched bool // scripts/ggml-patches/gdn-prompt.py is in
+	rowsHeld         int  // WriteRowsTogether: row writes wait for one flush
+	convSkips        bool // the patch skips rows (janis_conv_update_v2)
+	gdnInPlaceOK     bool
 	// kvQ8 is JANIS_KV=q8_0, read at New: the caches that can be are Q8_0
 	// (cacheType).
 	kvQ8 bool

@@ -331,7 +331,24 @@ func (d *GatedDeltaNet) Forward(b engine.Backend, x engine.Tensor, cache *Linear
 	S := x.Shape()[1]
 	qkv, z, aProj, bProj, whole := d.project(b, x, S)
 	ys := d.scan(b, qkv, aProj, bProj, []*LinearCache{cache}, S, nil, whole)
+	if gd, ok := b.(engine.GatedDeltaDecoder); ok && whole != nil && S > 1 && d.KDim == d.VDim && promptOutputFused(b) {
+		// silu(z) * norm(y) in one op, z read where it lies, as vLLM's
+		// fused gated RMS norm.
+		if out := gd.GatedDeltaOutput(ys, whole, d.inRows[0], d.normW32, d.Eps, d.VHeads, d.VDim); out != nil {
+			if rr, ok := b.(engine.RawReader); ok {
+				out = b.Cast(out, rr.DTypeOf(x))
+			}
+			return d.OutProj.Forward(b, b.Reshape(out, 1, S, d.VHeads*d.VDim))
+		}
+	}
 	return d.output(b, x, ys, z, S, whole)
+}
+
+// promptOutputFused reports whether a prompt's layer output takes the fused
+// op: with the prompt op (JANIS_GGML_GDN_PROMPT), on a backend that says so.
+func promptOutputFused(b engine.Backend) bool {
+	p, ok := b.(interface{ GDNPromptOn() bool })
+	return ok && p.GDNPromptOn()
 }
 
 // ForwardBatch runs B conversations' next tokens, x [1, B, hidden], one row
@@ -440,6 +457,17 @@ func (d *GatedDeltaNet) scan(b engine.Backend, qkv, aProj, bProj engine.Tensor, 
 		tails = d.stackTails(b, caches)
 	}
 	var newTails, convOut engine.Tensor
+	// A prompt's conv, SiLU, q and k norm, gates and scan in one kernel and
+	// the scan, as vLLM's gdn_prefill_conv runs them (engine.GatedDeltaPrompter).
+	if gp, ok := b.(engine.GatedDeltaPrompter); ok && whole != nil && B == 1 && S > 1 && lent == nil && d.ConvK == 4 && d.KDim == d.VDim {
+		nt := engine.Zeros(b, 1, d.ConvK-1, convDim)
+		offA := d.inRows[0] + d.inRows[1]
+		if y, st, ok := gp.GatedDeltaPrompt(whole, tails, nt, d.ConvW, offA, offA+d.inRows[2], d.dtBias32, d.NegA, d.stackStates(b, caches), d.KHeads, d.VHeads, d.KDim); ok {
+			unstack(nt, func(c *LinearCache, t engine.Tensor) { c.Conv = t })
+			unstack(st, func(c *LinearCache, t engine.Tensor) { c.State, c.steps = t, c.steps+S })
+			return y
+		}
+	}
 	if cc, ok := b.(engine.CutConvolver); ok && whole != nil && B == 1 && S >= d.ConvK-1 {
 		if c := cc.Conv1dDepthwiseOver(tails, whole, 0, convDim, d.ConvW); c != nil {
 			convOut = b.SiLU(c) // [1, S, convDim]
