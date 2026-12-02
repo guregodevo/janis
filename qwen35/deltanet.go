@@ -359,6 +359,9 @@ func (d *GatedDeltaNet) scan(b engine.Backend, qkv, aProj, bProj engine.Tensor, 
 	// Causal depthwise conv over [conv tail ++ qkv]; keep the new tail. The
 	// zero pad is f32 and Concat promotes — cheaper than guessing the
 	// activation dtype, and the recurrence casts to f32 anyway.
+	// first: the caches are the first B rows of a stack of more
+	// (engine.RowPrefix); the step reads and writes those rows of it.
+	first := lent != nil && lent.conv.Shape()[0] > B
 	var tails engine.Tensor
 	if lent != nil {
 		tails = lent.conv
@@ -398,6 +401,9 @@ func (d *GatedDeltaNet) scan(b engine.Backend, qkv, aProj, bProj engine.Tensor, 
 		if qkv == nil {
 			qkv = d.cut(b, whole, 0)
 		}
+		if first {
+			tails = b.Slice(tails, 0, 0, B)
+		}
 		convIn := b.Concat(tails, qkv, 1)
 		total := convIn.Shape()[1]
 		newTails = b.Slice(convIn, 1, total-(d.ConvK-1), total)
@@ -425,6 +431,11 @@ func (d *GatedDeltaNet) scan(b engine.Backend, qkv, aProj, bProj engine.Tensor, 
 
 	// The whole recurrence is one fused op (a metal kernel on MLX, a plain
 	// loop on CPU); k-head → v-head mapping happens inside it.
+	_, firstScan := b.(engine.PrefixWriter) // its scan takes the stack and reads its first rows
+	firstScan = firstScan && first
+	if first && !(firstScan && gateHeld && d.KDim == d.VDim) {
+		state = b.Slice(state, 0, 0, B)
+	}
 	oldState = state
 	var ys engine.Tensor
 	if cs, ok := b.(engine.DeltaConvScanner); ok && d.KDim == d.VDim {
@@ -453,6 +464,20 @@ func (d *GatedDeltaNet) scan(b engine.Backend, qkv, aProj, bProj engine.Tensor, 
 		if !gateHeld {
 			state = b.Add(b.Mul(oldState, held.off), b.Mul(state, held.on))
 		}
+	}
+	if first {
+		// The first rows' new tails and states into the stack, unless the
+		// step wrote them there itself; the caches stay lent to it.
+		pw, _ := b.(engine.PrefixWriter)
+		for _, w := range [][2]engine.Tensor{{lent.conv, newTails}, {lent.state, state}} {
+			if w[1] != w[0] && (pw == nil || !pw.WritePrefix(w[0], w[1])) {
+				panic("qwen35: a step over a stack's first rows on a backend that cannot write them")
+			}
+		}
+		for _, c := range caches {
+			c.steps += S
+		}
+		return b.Reshape(ys, 1, B*S, d.VHeads, d.VDim)
 	}
 	if B > 1 {
 		if ow, ok := b.(engine.OverWriter); ok && lent != nil && engine.MoveRows {
@@ -524,9 +549,13 @@ func stackRows(b engine.Backend, caches []*LinearCache, part func(c *LinearCache
 type rowsOn struct{ on, off engine.Tensor }
 
 // lentStack is the stack caches decoded in together last step, rows in
-// caches' order; nil when they did not.
+// caches' order; nil when they did not. With engine.RowPrefix the caches
+// may be the stack's first rows.
 func (c *LinearCache) lentStack(caches []*LinearCache) *lentRow {
-	if c == nil || c.lent == nil || c.lent.conv.Shape()[0] != len(caches) {
+	if c == nil || c.lent == nil {
+		return nil
+	}
+	if rows := c.lent.conv.Shape()[0]; rows < len(caches) || (rows > len(caches) && engine.RowPrefix == 0) {
 		return nil
 	}
 	for j, o := range caches {

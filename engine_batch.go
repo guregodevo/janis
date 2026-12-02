@@ -177,15 +177,18 @@ func (e *Engine) restackSlots() {
 
 // pickSlot is the free slot whose tokens share the longest prefix with ids,
 // the least recently used among equals; -1 when every slot is busy. An
-// agent's next call lands on the slot that holds its conversation.
+// agent's next call lands on the slot that holds its conversation. With
+// engine.RowPrefix on fixed rows the first among equals: the replies stay
+// in the first slots, which are the ones a step computes.
 func (e *Engine) pickSlot(ids []int32) int {
 	best, bestLen := -1, -1
+	firstSlots := engine.RowPrefix > 0 && e.fixedRowsOn()
 	for i, s := range e.slots {
 		if e.slotBusy[i] {
 			continue
 		}
 		n := sharedPrefix(s.IDs, ids)
-		if n > bestLen || (n == bestLen && e.slotUsed[i] < e.slotUsed[best]) {
+		if n > bestLen || (n == bestLen && !firstSlots && e.slotUsed[i] < e.slotUsed[best]) {
 			best, bestLen = i, n
 		}
 	}

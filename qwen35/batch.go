@@ -20,6 +20,11 @@ type BatchDecoder struct {
 	off     bool
 	failed  int
 	plain   []qwen.LayerCache // each conversation's first cache, in the last plain step's order
+	// first are the recorded steps over the batch's first rows, by how
+	// many (engine.RowPrefix): they read and write the stacks and pools
+	// of step, and end with it. noFirst: one could not be recorded.
+	first   map[int]engine.BatchStep
+	noFirst bool
 	// Last is how the last Step ran: "replay" (the recorded step run
 	// again), "record" (recorded, then run) or "plain" (computed as usual).
 	Last string
@@ -62,7 +67,7 @@ func (d *BatchDecoder) StepOn(b engine.Backend, toks []int32, offsets []int, cac
 		recordNow = d.ranPlain(caches)
 	}
 	if recordNow {
-		if floats := d.record(b, toks, offsets, caches, on); floats != nil {
+		if floats := d.record(b, toks, offsets, caches, on, false); floats != nil {
 			d.Last = "record"
 			return floats
 		}
@@ -81,6 +86,62 @@ func (d *BatchDecoder) StepOn(b engine.Backend, toks []int32, offsets []int, cac
 	floats := b.Floats(d.m.forwardBatchT(b, b.FromInt32(toks, len(toks)), offsets, caches, held))
 	holdRows(b, caches, offsets, on)
 	return floats
+}
+
+// StepFirst is StepOn over the batch's first rows when the last rows are
+// held (qwen.FirstRowsStepper, engine.RowPrefix): the rows up to the last
+// one on, rounded up to a multiple of engine.RowPrefix, run a recorded
+// step of their own over the same stacks and pools, recorded the first
+// time that many rows run. It returns the logits of the rows it computed
+// and how many they are: every row, by StepOn, when no row can be left
+// out or the batch has no recorded step yet.
+func (d *BatchDecoder) StepFirst(b engine.Backend, toks []int32, offsets []int, caches [][]qwen.LayerCache, on []bool) ([]float32, int) {
+	n := len(caches)
+	p := firstRows(on, n)
+	_, writes := b.(engine.PrefixWriter)
+	if p >= n || !writes || d.noFirst || d.step == nil || !d.same(caches) {
+		return d.StepOn(b, toks, offsets, caches, on), n
+	}
+	if st := d.first[p]; st != nil {
+		if hs, holds := st.(engine.HeldStep); holds && st.FitsRows(offsets[:p]) {
+			floats := hs.RunRowsOn(toks[:p], offsets[:p], on[:p])
+			d.replayed(caches[:p], offsets[:p], on[:p])
+			return floats, p
+		}
+		st.Close()
+		delete(d.first, p)
+	}
+	if floats := d.record(b, toks[:p], offsets[:p], caches[:p], on[:p], true); floats != nil {
+		d.Last = "record"
+		return floats, p
+	}
+	d.noFirst = true
+	return d.StepOn(b, toks, offsets, caches, on), n
+}
+
+// firstRows is how many of n rows a step computes with engine.RowPrefix:
+// up to the last row on, rounded up to a multiple of it, at least 2 (a
+// batch of one row is not a batched step); n with it unset.
+func firstRows(on []bool, n int) int {
+	m := engine.RowPrefix
+	if m <= 0 || on == nil {
+		return n
+	}
+	last := 0
+	for j, o := range on {
+		if o {
+			last = j + 1
+		}
+	}
+	return min(n, max(2, (last+m-1)/m*m))
+}
+
+// closeFirst ends the recorded steps over the batch's first rows.
+func (d *BatchDecoder) closeFirst() {
+	for _, st := range d.first {
+		st.Close()
+	}
+	d.first = nil
 }
 
 // replayed advances the caches over a replayed step: a held row (on[j]
@@ -184,6 +245,7 @@ func (d *BatchDecoder) Settle() {
 		}
 	}
 	d.step.Close()
+	d.closeFirst()
 	d.step, d.members, d.all, d.lens = nil, nil, nil, nil
 }
 
@@ -193,6 +255,7 @@ func (d *BatchDecoder) Drop() {
 	if d.step != nil {
 		d.step.Close()
 	}
+	d.closeFirst()
 	d.step, d.members, d.all, d.lens = nil, nil, nil, nil
 }
 
@@ -225,8 +288,11 @@ func (d *BatchDecoder) same(caches [][]qwen.LayerCache) bool {
 // record records the step and computes it, or returns nil when it cannot
 // be recorded now: the conversations' recurrent states are not stacked in
 // this order yet (the plain step that comes first stacks them), or the
-// backend does not record.
-func (d *BatchDecoder) record(b engine.Backend, toks []int32, offsets []int, caches [][]qwen.LayerCache, on []bool) []float32 {
+// backend does not record. first records a step over the first rows of
+// the batch's recorded step (StepFirst): kept beside it, on its stacks,
+// nil with nothing computed when the stacks cannot be the step's as they
+// are.
+func (d *BatchDecoder) record(b engine.Backend, toks []int32, offsets []int, caches [][]qwen.LayerCache, on []bool, first bool) []float32 {
 	if d.off || len(caches) < 2 {
 		return nil
 	}
@@ -262,8 +328,19 @@ func (d *BatchDecoder) record(b engine.Backend, toks []int32, offsets []int, cac
 	}
 	moved := rp.BeginBatchStep(offsets, carry)
 	if moved == nil {
-		d.off = true
+		d.off = d.off || !first
 		return nil
+	}
+	if first {
+		for i := range carry {
+			if moved[i] != carry[i] {
+				// A copy of the stacks: the step would part from the others.
+				if ab, ok := rp.(interface{ AbortStep() }); ok {
+					ab.AbortStep()
+				}
+				return nil
+			}
+		}
 	}
 	hand := func(ts []engine.Tensor) {
 		for k, i := range layers {
@@ -293,6 +370,19 @@ func (d *BatchDecoder) record(b engine.Backend, toks []int32, offsets []int, cac
 		}
 	}
 	holdRows(b, caches, offsets, on)
+	if first {
+		// The stacks hold the step whether it can be replayed or not.
+		copy(d.lens, lens)
+		if step == nil {
+			d.noFirst = true
+			return floats
+		}
+		if d.first == nil {
+			d.first = map[int]engine.BatchStep{}
+		}
+		d.first[len(caches)] = step
+		return floats
+	}
 	if step == nil {
 		// Computed as usual: the caches hold the step; view the key and
 		// value caches at their lengths.

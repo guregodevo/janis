@@ -271,6 +271,14 @@ type RowStepper interface {
 	StepOn(b engine.Backend, toks []int32, offsets []int, caches [][]LayerCache, on []bool) []float32
 }
 
+// FirstRowsStepper is a RowStepper that leaves out the last rows when
+// they are held (qwen35.BatchDecoder.StepFirst, engine.RowPrefix): it
+// returns the logits of the rows it computed, the first ones, and how
+// many they are; every row on is among them.
+type FirstRowsStepper interface {
+	StepFirst(b engine.Backend, toks []int32, offsets []int, caches [][]LayerCache, on []bool) ([]float32, int)
+}
+
 // LengthHinter is a layer cache told the most tokens its conversation
 // holds by the end of the reply being begun: the prompt and its token
 // budget. A pool of rows that must not be made again sizes itself by it.
@@ -325,7 +333,13 @@ func StepRows(b engine.Backend, st RowStepper, sessions []*Session, gens []*Gen)
 	if !any {
 		return
 	}
-	all := st.StepOn(b, ids, offsets, caches, on)
+	var all []float32
+	computed := n
+	if fs, ok := st.(FirstRowsStepper); ok && engine.RowPrefix > 0 {
+		all, computed = fs.StepFirst(b, ids, offsets, caches, on)
+	} else {
+		all = st.StepOn(b, ids, offsets, caches, on)
+	}
 	if sw, ok := b.(engine.Sweeper); ok {
 		var kept []engine.Tensor
 		for _, s := range sessions {
@@ -335,7 +349,7 @@ func StepRows(b engine.Backend, st RowStepper, sessions []*Session, gens []*Gen)
 		unpinGone(sw, prev, kept)
 		sw.Sweep()
 	}
-	width := len(all) / n
+	width := len(all) / computed
 	var rows []*Gen
 	var at []int
 	for i, g := range gens {

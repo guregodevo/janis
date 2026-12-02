@@ -223,6 +223,39 @@ func TestOnFixedRowsARowHeldByItsGatesIsTheReplyAlone(t *testing.T) {
 	joinAndLeave(t, 24, true)
 }
 
+// ON FIXED ROWS, STEPS OVER THE FIRST ROWS GIVE THE REPLIES DECODED ALONE.
+//
+// JANIS_FIXED_ROWS with JANIS_HOLD_BY_GATE=1 and JANIS_ROW_PREFIX=1: a
+// step computes the slots up to the last one with a reply, on a recorded
+// step of its own over the batch's stacks and pools. The fixed-row
+// scenario: replies join and leave, the rows computed change from step to
+// step, and each text equals the one Chat gives alone. On a backend that
+// writes a stack's first rows (ggml), more than one step is recorded.
+func TestOnFixedRowsStepsOverTheFirstRowsGiveTheRepliesAlone(t *testing.T) {
+	gate, first := engine.HoldByGate, engine.RowPrefix
+	engine.HoldByGate, engine.RowPrefix = true, 1
+	t.Cleanup(func() { engine.HoldByGate, engine.RowPrefix = gate, first })
+	kinds := joinAndLeave(t, 24, true)
+	if os.Getenv("JANIS_BACKEND") == "ggml" && kinds["record"] < 2 {
+		t.Errorf("steps %v: no step recorded over the first rows", kinds)
+	}
+}
+
+// ON FIXED ROWS, STEPS OVER THE FIRST ROWS OUTLAST A POOL MADE AGAIN.
+//
+// The scenario above with replies 600 tokens long in pools with 256 tokens
+// of room past the longest row: the rows fill their pool, every row is
+// stacked again, and the steps over the first rows are recorded again on
+// the new stacks. Every reply has its text (the texts are not compared:
+// see the test below).
+func TestOnFixedRowsStepsOverTheFirstRowsOutlastAPoolMadeAgain(t *testing.T) {
+	gate, first := engine.HoldByGate, engine.RowPrefix
+	engine.HoldByGate, engine.RowPrefix = true, 1
+	t.Cleanup(func() { engine.HoldByGate, engine.RowPrefix = gate, first })
+	t.Setenv("JANIS_POOL_SPARE", "256")
+	joinAndLeave(t, 600, true)
+}
+
 // ON FIXED ROWS, A ROW THAT FILLS ITS POOL IS STACKED AGAIN.
 //
 // Replies 600 tokens long in pools with 256 tokens of room past the

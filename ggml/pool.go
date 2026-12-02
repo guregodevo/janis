@@ -99,7 +99,7 @@ func (p *kvPool) Tensors() []engine.Tensor { return []engine.Tensor{p.k, p.v} }
 func (p *kvPool) Append(k, v engine.Tensor, at []int) {
 	b := p.b
 	tk, tv := as(k), as(v)
-	B := p.rows
+	B := len(at) // the pool's first rows, when fewer than it holds (engine.RowPrefix)
 	b.mu.Lock()
 	rs := b.rec0
 	b.mu.Unlock()
@@ -140,7 +140,15 @@ func (p *kvPool) Append(k, v engine.Tensor, at []int) {
 		src = C.ggml_cont(ctx, q8Source(ctx, tk))
 	}
 	idx := C.ggml_reshape_3d(ctx, kIdx.t, 1, 1, C.int64_t(B))
-	b.extra = append(b.extra, C.ggml_set_rows(ctx, p.k.grp.base, src, idx))
+	firstRows := func(base *C.struct_ggml_tensor) *C.struct_ggml_tensor {
+		if B == p.rows {
+			return base
+		}
+		v := C.ggml_view_4d(ctx, base, base.ne[0], base.ne[1], base.ne[2], C.int64_t(B), base.nb[1], base.nb[2], base.nb[3], 0)
+		C.ggml_backend_view_init(v)
+		return v
+	}
+	b.extra = append(b.extra, C.ggml_set_rows(ctx, firstRows(p.k.grp.base), src, idx))
 	b.extraDeps = append(b.extraDeps, tk, kIdx)
 	vs := C.ggml_cont(ctx, f32(ctx, tv)) // ne (Dv, 1, Hk, B)
 	if p.v.grp.vt {
@@ -150,7 +158,7 @@ func (p *kvPool) Append(k, v engine.Tensor, at []int) {
 		b.extra = append(b.extra, C.ggml_set_rows(ctx, dst, C.ggml_reshape_2d(ctx, vs, 1, C.int64_t(B*m)), vIdx.t))
 		b.extraDeps = append(b.extraDeps, tv, vIdx)
 	} else {
-		b.extra = append(b.extra, C.ggml_set_rows(ctx, p.v.grp.base, vs, idx))
+		b.extra = append(b.extra, C.ggml_set_rows(ctx, firstRows(p.v.grp.base), vs, idx))
 		b.extraDeps = append(b.extraDeps, tv)
 	}
 	b.mu.Unlock()
