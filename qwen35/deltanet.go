@@ -188,7 +188,10 @@ type GatedDeltaNet struct {
 	DtBias  engine.Tensor // [Hv]
 	NegA    engine.Tensor // -exp(A_log), [Hv], f32 (precomputed)
 	NormW   engine.Tensor // gated-RMSNorm weight [Dv]
-	QKOnes  engine.Tensor // ones [Dk] — weightless q/k RMSNorm
+	// dtBias32, normW32: DtBias and NormW in f32, folded once, for the
+	// fused decode ops (engine.GatedDeltaDecoder).
+	dtBias32, normW32 engine.Tensor
+	QKOnes            engine.Tensor // ones [Dk] — weightless q/k RMSNorm
 
 	KHeads, VHeads, KDim, VDim, ConvK int
 	Eps                               float32
@@ -255,6 +258,7 @@ func LoadGatedDeltaNet(b engine.Backend, st *safetensors.File, prefix string, cf
 	if d.NormW, err = qwen.LoadTensor(b, st, prefix+".norm.weight"); err != nil {
 		return nil, err
 	}
+	d.dtBias32, d.normW32 = b.Cast(d.DtBias, engine.F32), b.Cast(d.NormW, engine.F32)
 	ones := make([]float32, d.KDim)
 	for i := range ones {
 		ones[i] = 1
@@ -283,6 +287,15 @@ func (d *GatedDeltaNet) ForwardBatch(b engine.Backend, x engine.Tensor, caches [
 		qkv, z = d.cut(b, whole, 0), b.Reshape(d.cut(b, whole, 1), 1, B, d.VHeads, d.VDim)
 	}
 	ys := d.scan(b, qkv, aProj, bProj, caches, 1, held, whole)
+	if gd, ok := b.(engine.GatedDeltaDecoder); ok && whole != nil && B > 1 && d.KDim == d.VDim {
+		// silu(z) * norm(y) in one op, z read where it lies.
+		if out := gd.GatedDeltaOutput(ys, whole, d.inRows[0], d.normW32, d.Eps, d.VHeads, d.VDim); out != nil {
+			if rr, ok := b.(engine.RawReader); ok {
+				out = b.Cast(out, rr.DTypeOf(x))
+			}
+			return d.OutProj.Forward(b, b.Reshape(out, 1, B, d.VHeads*d.VDim))
+		}
+	}
 	return d.output(b, x, ys, z, B, nil)
 }
 
@@ -408,6 +421,25 @@ func (d *GatedDeltaNet) scan(b engine.Backend, qkv, aProj, bProj engine.Tensor, 
 		total := convIn.Shape()[1]
 		newTails = b.Slice(convIn, 1, total-(d.ConvK-1), total)
 		convOut = b.SiLU(d.Conv(b, convIn)) // [B, S, convDim]
+	}
+
+	// One decode token a row whose conv was the update: the gates, the q
+	// and k norm and the scan's inputs in one op (engine.GatedDeltaDecoder).
+	if gd, ok := b.(engine.GatedDeltaDecoder); ok && convOut != nil && whole != nil && lent != nil && newTails == tails && S == 1 && held == nil && d.KDim == d.VDim {
+		offA := d.inRows[0] + d.inRows[1]
+		if ys, st, ok := gd.GatedDeltaDecode(convOut, whole, offA, offA+d.inRows[2], d.dtBias32, d.NegA, lent.state, d.KHeads, d.VHeads, d.KDim); ok {
+			state := st
+			if ow, ok := b.(engine.OverWriter); ok && engine.MoveRows {
+				if ow.WriteOver(lent.state, state) {
+					state = lent.state
+				}
+			}
+			for j, c := range caches {
+				c.Conv, c.State, c.steps = nil, nil, c.steps+S
+				c.lent = &lentRow{b: b, conv: newTails, state: state, row: j}
+			}
+			return b.Reshape(ys, 1, B*S, d.VHeads, d.VDim)
+		}
 	}
 
 	// Gates, computed in f32 like the reference: beta = sigmoid(b),

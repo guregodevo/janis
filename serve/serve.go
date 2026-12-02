@@ -62,6 +62,12 @@ type Server struct {
 	// Edit serves the weight-edit endpoints (weights.go): GET and POST
 	// /v1/weights. Off unless janis serve --edit.
 	Edit bool
+	// Grants, when set, has model calls answered only to a grant signed by
+	// the endpoint in front of this server (grant.go). nil: no check.
+	Grants *Grants
+	// Usage, when set with Grants, is told the tokens of each granted call
+	// that was answered, and posts them to the endpoint (usage.go).
+	Usage *Reporter
 
 	load    Loader
 	work    chan func() // every call into the engine, one at a time, on one OS thread
@@ -183,8 +189,8 @@ func (s *Server) Handler() http.Handler {
 		writeJSON(w, http.StatusOK, health)
 	})
 	mux.HandleFunc("POST /v1/chat/completions", s.handleChat)
-	mux.HandleFunc("POST /v1/systemone", s.handleDecide)
-	if s.Edit {
+	mux.HandleFunc("POST /v1/systemone", s.needsGrant(s.handleDecide))
+	if s.Edit && s.Grants == nil { // the weight routes are for this machine's owner, never a granted client
 		s.weightRoutes(mux)
 	}
 	return mux
@@ -373,9 +379,17 @@ const (
 )
 
 func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
+	grant, ok := s.granted(w, r)
+	if !ok {
+		return
+	}
 	var req chatRequest
 	if err := json.NewDecoder(io.LimitReader(r.Body, 64<<20)).Decode(&req); err != nil {
 		writeError(w, http.StatusBadRequest, "a JSON body: "+err.Error())
+		return
+	}
+	if grant != nil && modelName(grant.Model) != modelName(req.Model) {
+		refuseGrant(w, errGrantModel)
 		return
 	}
 	if len(req.Messages) == 0 {
@@ -436,6 +450,9 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 		} else if req.MaxTokens > 0 {
 			opts.MaxTokens, opts.ToWindow = req.MaxTokens, false
 		}
+		if grant != nil && grant.MaxTokens > 0 && (opts.ToWindow || opts.MaxTokens > grant.MaxTokens) {
+			opts.MaxTokens, opts.ToWindow = grant.MaxTokens, false
+		}
 		if req.Seed != nil {
 			opts.Seed = *req.Seed
 		} else {
@@ -464,6 +481,17 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 		if traceTokens {
 			opts.OnToken = func(id int32, text string) { s.logf("token %d %q", id, text) }
 		}
+		started := time.Now()
+		// done is told the usage a finished reply was answered with: the
+		// figures posted to the endpoint are the ones the client read.
+		done := func(u usage, finish string) {
+			if grant == nil || s.Usage == nil {
+				return
+			}
+			s.Usage.Report(UsageReport{ID: id, Key: grant.Key, Run: grant.Run, Model: modelName(grant.Model), Host: grant.Host,
+				PromptTokens: u.PromptTokens, CompletionTokens: u.CompletionTokens, Finish: finish,
+				Started: started.Unix(), Seconds: time.Since(started).Seconds()})
+		}
 		budget := countTokens(&opts)
 		inTokens := 0
 		for _, m := range msgs {
@@ -485,7 +513,7 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 		}
 		answer := func() {
 			if req.Stream {
-				s.streamChat(st, ctx, req, msgs, opts, budget, id, created, inTokens, chatFn)
+				s.streamChat(st, ctx, req, msgs, opts, budget, id, created, inTokens, chatFn, done)
 				return
 			}
 			reply, err := chatFn(msgs, opts, nil)
@@ -501,6 +529,7 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 			finish := finishReason(len(calls), budget.spent())
 			u := usage{PromptTokens: inTokens, CompletionTokens: s.current.NumTokens(reply) + s.current.NumTokens(reasoning.String())}
 			u.TotalTokens = u.PromptTokens + u.CompletionTokens
+			done(u, finish)
 			msg := map[string]any{"role": "assistant", "content": text}
 			if reasoning.Len() > 0 {
 				msg["reasoning_content"] = reasoning.String()
@@ -601,7 +630,7 @@ func (st *sseStream) stopKeepalive() {
 // streamChat writes server-sent events: the role, text deltas as they come
 // (held back by the length of "<tool_call>" so an opening tag is never
 // half-sent), then the tool calls, the finish and, when asked, the usage.
-func (s *Server) streamChat(st *sseStream, ctx context.Context, req chatRequest, msgs []llm.Message, opts llm.Options, budget *tokenBudget, id string, created int64, inTokens int, chatFn func([]llm.Message, llm.Options, func(string)) (string, error)) {
+func (s *Server) streamChat(st *sseStream, ctx context.Context, req chatRequest, msgs []llm.Message, opts llm.Options, budget *tokenBudget, id string, created int64, inTokens int, chatFn func([]llm.Message, llm.Options, func(string)) (string, error), done func(usage, string)) {
 	send := st.send
 	chunk := func(delta map[string]any, finish any) map[string]any {
 		return map[string]any{"id": id, "object": "chat.completion.chunk", "created": created, "model": s.name,
@@ -669,9 +698,10 @@ func (s *Server) streamChat(st *sseStream, ctx context.Context, req chatRequest,
 		send(chunk(map[string]any{"content": full.String()[emitted:]}, nil))
 	}
 	send(chunk(map[string]any{}, finish))
+	u := usage{PromptTokens: inTokens, CompletionTokens: s.current.NumTokens(reply) + s.current.NumTokens(thought.String())}
+	u.TotalTokens = u.PromptTokens + u.CompletionTokens
+	done(u, finish)
 	if req.StreamOptions != nil && req.StreamOptions.IncludeUsage {
-		u := usage{PromptTokens: inTokens, CompletionTokens: s.current.NumTokens(reply) + s.current.NumTokens(thought.String())}
-		u.TotalTokens = u.PromptTokens + u.CompletionTokens
 		send(map[string]any{"id": id, "object": "chat.completion.chunk", "created": created, "model": s.name, "choices": []any{}, "usage": u})
 	}
 	st.write([]byte("data: [DONE]\n\n"))

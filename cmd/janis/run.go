@@ -7,6 +7,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"os"
@@ -149,6 +150,18 @@ func serveForeground(f serveFlags) {
 		fail(err)
 	}
 	srv.Version, srv.Edit = version, *f.edit
+	if srv.Grants, err = grantsFromEnv(); err != nil {
+		l.Close()
+		fail(err)
+	}
+	if srv.Usage, err = usageFromEnv(srv.Grants != nil, *f.port); err != nil {
+		l.Close()
+		fail(err)
+	}
+	if srv.Grants != nil && *f.edit {
+		l.Close()
+		fail(fmt.Errorf("janis serve --edit: not with %s; the weight endpoints are not for granted clients", grantKeyEnv))
+	}
 	st := runState{PID: os.Getpid(), Host: *f.host, Port: *f.port, Model: f.modelName(), Log: os.Getenv(logEnv), Edit: *f.edit, Started: time.Now().UTC()}
 	if err := st.write(); err != nil {
 		fmt.Fprintf(os.Stderr, "janis serve: no state file, janis stop will not find this server: %v\n", err)
@@ -464,4 +477,69 @@ func uptime(d time.Duration) string {
 	default:
 		return d.String()
 	}
+}
+
+// A server behind an endpoint that holds the keys (hyperscalr's pool with
+// --redirect) is started with the endpoint's public key and this host's
+// name there: it then answers a model call only to a grant the endpoint
+// signed for this host (serve/grant.go). Set in the environment, so a
+// server started in the background or restarted keeps them.
+const (
+	grantKeyEnv  = "JANIS_GRANT_KEY"  // the key, or a file that holds it
+	grantHostEnv = "JANIS_GRANT_HOST" // this host's name at the endpoint
+)
+
+func grantsFromEnv() (*serve.Grants, error) {
+	v, host := os.Getenv(grantKeyEnv), os.Getenv(grantHostEnv)
+	if v == "" {
+		if host != "" {
+			return nil, fmt.Errorf("%s is set and %s is not", grantHostEnv, grantKeyEnv)
+		}
+		return nil, nil
+	}
+	if host == "" {
+		return nil, fmt.Errorf("%s needs %s: a grant names the host it is for", grantKeyEnv, grantHostEnv)
+	}
+	if b, err := os.ReadFile(v); err == nil {
+		v = string(b)
+	}
+	key, err := serve.ParseGrantKey(v)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", grantKeyEnv, err)
+	}
+	return &serve.Grants{Key: key, Host: host}, nil
+}
+
+// With grants, a server also says what each granted call cost: it posts
+// the reply's token counts to the endpoint, signed with this host's usage
+// key, and keeps a report on disk until the endpoint accepts it.
+const (
+	usageURLEnv   = "JANIS_USAGE_URL"   // the endpoint's intake, https://endpoint/v1/usage
+	usageKeyEnv   = "JANIS_USAGE_KEY"   // this host's usage key, or a file that holds it
+	usageSpoolEnv = "JANIS_USAGE_SPOOL" // where waiting reports are kept (default: janis/usage-PORT.jsonl in the user's cache folder)
+)
+
+func usageFromEnv(grants bool, port int) (*serve.Reporter, error) {
+	url, key := os.Getenv(usageURLEnv), os.Getenv(usageKeyEnv)
+	if url == "" && key == "" {
+		return nil, nil
+	}
+	if url == "" || key == "" {
+		return nil, fmt.Errorf("%s and %s go together", usageURLEnv, usageKeyEnv)
+	}
+	if !grants {
+		return nil, fmt.Errorf("%s needs %s: usage is reported for granted calls", usageURLEnv, grantKeyEnv)
+	}
+	if b, err := os.ReadFile(key); err == nil {
+		key = string(b)
+	}
+	spool := os.Getenv(usageSpoolEnv)
+	if spool == "" {
+		dir, err := os.UserCacheDir()
+		if err != nil {
+			return nil, err
+		}
+		spool = filepath.Join(dir, "janis", fmt.Sprintf("usage-%d.jsonl", port))
+	}
+	return serve.NewReporter(url, []byte(strings.TrimSpace(key)), spool, log.Printf)
 }
