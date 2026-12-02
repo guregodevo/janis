@@ -62,6 +62,9 @@ type Server struct {
 	// Edit serves the weight-edit endpoints (weights.go): GET and POST
 	// /v1/weights. Off unless janis serve --edit.
 	Edit bool
+	// Grants, when set, has model calls answered only to a grant signed by
+	// the endpoint in front of this server (grant.go). nil: no check.
+	Grants *Grants
 
 	load    Loader
 	work    chan func() // every call into the engine, one at a time, on one OS thread
@@ -183,8 +186,8 @@ func (s *Server) Handler() http.Handler {
 		writeJSON(w, http.StatusOK, health)
 	})
 	mux.HandleFunc("POST /v1/chat/completions", s.handleChat)
-	mux.HandleFunc("POST /v1/systemone", s.handleDecide)
-	if s.Edit {
+	mux.HandleFunc("POST /v1/systemone", s.needsGrant(s.handleDecide))
+	if s.Edit && s.Grants == nil { // the weight routes are for this machine's owner, never a granted client
 		s.weightRoutes(mux)
 	}
 	return mux
@@ -373,9 +376,17 @@ const (
 )
 
 func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
+	grant, ok := s.granted(w, r)
+	if !ok {
+		return
+	}
 	var req chatRequest
 	if err := json.NewDecoder(io.LimitReader(r.Body, 64<<20)).Decode(&req); err != nil {
 		writeError(w, http.StatusBadRequest, "a JSON body: "+err.Error())
+		return
+	}
+	if grant != nil && modelName(grant.Model) != modelName(req.Model) {
+		refuseGrant(w, errGrantModel)
 		return
 	}
 	if len(req.Messages) == 0 {
@@ -435,6 +446,9 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 			opts.MaxTokens, opts.ToWindow = req.MaxCompletionTokens, false
 		} else if req.MaxTokens > 0 {
 			opts.MaxTokens, opts.ToWindow = req.MaxTokens, false
+		}
+		if grant != nil && grant.MaxTokens > 0 && (opts.ToWindow || opts.MaxTokens > grant.MaxTokens) {
+			opts.MaxTokens, opts.ToWindow = grant.MaxTokens, false
 		}
 		if req.Seed != nil {
 			opts.Seed = *req.Seed
