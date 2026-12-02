@@ -293,6 +293,9 @@ func (p *kvPool) Grow(room int) {
 	kShape := []int{p.rows, p.hk, room, p.d}
 	nk := b.poolBuffer(kShape, false, b.cacheType(kShape, false))
 	nv := b.poolBuffer([]int{p.rows, p.hk, room, p.dv}, oldV.grp.vt, C.GGML_TYPE_F16)
+	// A row at a time: the row's copy out of the old buffers is freed as
+	// soon as it is written, not left to the collector (20 rows of 16
+	// layers of the 27B would be 5 GB of copies waiting for it).
 	for j := 0; j < p.rows; j++ {
 		k, v := p.Row(j, oldRoom)
 		b.mu.Lock()
@@ -302,8 +305,10 @@ func (p *kvPool) Grow(room int) {
 		b.writeCacheRow(nk.grp, as(k), j)
 		b.writeCacheRow(nv.grp, as(v), j)
 		b.mu.Unlock()
+		b.flush()
+		as(k).free()
+		as(v).free()
 	}
-	b.flush()
 	p.k, p.v, p.room = nk, nv, room
 	oldK.pin, oldV.pin = false, false
 	oldK.free()
