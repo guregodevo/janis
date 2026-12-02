@@ -66,6 +66,16 @@ type GatedDeltaDecoder interface {
 	GatedDeltaOutput(y, whole Tensor, offZ int, w Tensor, eps float32, Hv, D int) Tensor
 }
 
+// GatedDeltaPrompter runs a prompt's tokens through a gated delta net
+// layer's conv, SiLU, q and k norm, gates and scan, the conv's inputs read
+// where they lie in the fused projection whole: tail the stored conv inputs,
+// newTail a buffer of its own the last ones are written into, state the
+// recurrent state -> y [1, S, Hv, D] and the new state; ok false when the
+// backend cannot here.
+type GatedDeltaPrompter interface {
+	GatedDeltaPrompt(whole, tail, newTail, w Tensor, offA, offB int, dtBias, negA, state Tensor, Hk, Hv, D int) (y, st Tensor, ok bool)
+}
+
 // Zeroer makes a tensor of zeros where the backend keeps it (a memset on the
 // device), with no host buffer to fill and copy from (Zeros).
 type Zeroer interface {
