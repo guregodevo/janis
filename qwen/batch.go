@@ -538,6 +538,45 @@ func SwapRows(b engine.Backend, sessions []*Session, i, j int) (swapped, joined 
 	return true, joined
 }
 
+// LaterMarker is a layer cache whose marks may wait on the device for a
+// move to host memory (qwen35.LinearCache with JANIS_HOST_MARKS_LATER=1).
+type LaterMarker interface {
+	MarksLater() int
+	MarkToHostNow(b engine.Backend) bool
+}
+
+// MarksToHost moves waiting marks of the sessions' caches to host memory:
+// a twelfth of those waiting, at least two, so a prompt's 48 marks of the
+// 27B are gone in a dozen steps and many prompts' do not pile up on the
+// device. It moves the pins: a tensor only such a mark held is then free.
+// Called between steps; it returns how many moved.
+func MarksToHost(b engine.Backend, sessions []*Session) int {
+	waiting := 0
+	for _, s := range sessions {
+		for _, c := range s.Caches {
+			if lm, ok := c.(LaterMarker); ok {
+				waiting += lm.MarksLater()
+			}
+		}
+	}
+	if waiting == 0 {
+		return 0
+	}
+	budget, moved := max(2, (waiting+11)/12), 0
+	restack(b, sessions, func() {
+		for _, s := range sessions {
+			for _, c := range s.Caches {
+				lm, ok := c.(LaterMarker)
+				for ok && moved < budget && lm.MarksLater() > 0 {
+					lm.MarkToHostNow(b)
+					moved++
+				}
+			}
+		}
+	})
+	return moved
+}
+
 // PoolsFull reports whether a session's keys and values fill the pool
 // they are lent to: the next step makes a new pool, every row copied.
 func PoolsFull(sessions []*Session) bool {

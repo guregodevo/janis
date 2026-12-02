@@ -304,6 +304,9 @@ func (e *Engine) StepChats(rs []Reply) {
 	}
 	mlxComputeMu.Lock()
 	defer mlxComputeMu.Unlock()
+	if t := time.Now(); qwen.MarksToHost(e.bk, e.slots) > 0 {
+		e.slotStats.add("marks to host", time.Since(t))
+	}
 	if e.fixedRowsOn() {
 		t0 := time.Now()
 		if !slices.Equal(set, e.slotStep) && e.slotStats != nil {
