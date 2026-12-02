@@ -169,13 +169,16 @@ type recording struct {
 	embeds []embedRecipe
 
 	// A batched step (BeginBatchStep): row j at offs[j], offset is -1.
-	offs   []int
-	posB   *tensor            // I32 [B]: each row's RoPE position
-	rowsB  []*tensor          // I32 [1] per row: its token's row in a key cache
-	colsB  map[[3]int]*tensor // per (row, capacity, m): its elements in a transposed value cache
-	masksB map[[2]int]*tensor // F32 [bucket] per (row, bucket)
-	limits []int              // per row: the least room of the caches it writes
-	cur    int                // the row the cache appends are for (AppendRow)
+	offs  []int
+	posB  *tensor   // I32 [B]: each row's RoPE position
+	rowsB []*tensor // I32 [1] per row: its token's row in a key cache
+	// rowsBRead: the step's graph reads rowsB[j] (a pooled step reads
+	// none); with leanStep the others are not written at each run.
+	rowsBRead []bool
+	colsB     map[[3]int]*tensor // per (row, capacity, m): its elements in a transposed value cache
+	masksB    map[[2]int]*tensor // F32 [bucket] per (row, bucket)
+	limits    []int              // per row: the least room of the caches it writes
+	cur       int                // the row the cache appends are for (AppendRow)
 	// A pool's inputs: the value elements per (room, m), the mask per length.
 	poolCols  map[[2]int]*tensor
 	poolMasks map[int]*tensor
@@ -434,6 +437,7 @@ func (b *Backend) BeginBatchStep(offsets []int, carry []engine.Tensor) []engine.
 	rs.posB = b.replayInput(engine.I32, B)
 	for j := range offsets {
 		rs.rowsB = append(rs.rowsB, b.replayInput(engine.I32, 1))
+		rs.rowsBRead = append(rs.rowsBRead, false)
 		rs.limits[j] = math.MaxInt
 	}
 	moved := make([]engine.Tensor, len(carry))
@@ -497,7 +501,9 @@ func (rs *recording) fillRows(offs []int) {
 	p := make([]int32, len(offs))
 	for j, o := range offs {
 		p[j] = int32(o)
-		setInt32(rs.rowsB[j], []int32{int32(o)})
+		if !leanStep || rs.rowsBRead[j] {
+			setInt32(rs.rowsB[j], []int32{int32(o)})
+		}
 	}
 	setInt32(rs.posB, p)
 	for k, t := range rs.colsB {
@@ -668,6 +674,7 @@ func (b *Backend) recordAppend(grp *batch, tb *tensor, shape []int, axis int) (*
 		idx = b.replayRow(grp.off).t
 		if rs.offs != nil {
 			idx = rs.rowsB[rs.cur].t
+			rs.rowsBRead[rs.cur] = true
 		}
 	}
 	if src._type != C.GGML_TYPE_F32 {
@@ -915,7 +922,7 @@ func (s *step) RunRowsCandidates(toks []int32, offs []int) (ids []int32, vals []
 	setInt32(s.ids, toks)
 	s.ids.host = append([]int32(nil), toks...)
 	for _, e := range s.rs.embeds {
-		setFloat32(e.out, dequantRows(e.w, e.s, e.b, toks, e.groupSize, e.bits))
+		setFloat32(e.out, stepRows(e.w, e.s, e.b, toks, e.groupSize, e.bits))
 	}
 	s.rs.fillRows(offs)
 	s.readCands = true
@@ -929,7 +936,7 @@ func (s *step) RunRows(toks []int32, offs []int) []float32 {
 	setInt32(s.ids, toks)
 	s.ids.host = append([]int32(nil), toks...)
 	for _, e := range s.rs.embeds {
-		setFloat32(e.out, dequantRows(e.w, e.s, e.b, toks, e.groupSize, e.bits))
+		setFloat32(e.out, stepRows(e.w, e.s, e.b, toks, e.groupSize, e.bits))
 	}
 	s.rs.fillRows(offs)
 	if keepRowLogits {
@@ -1000,7 +1007,7 @@ func (s *step) Run(tok int32, offset int) []float32 {
 	setInt32(s.ids, []int32{tok})
 	s.ids.host = []int32{tok}
 	for _, e := range s.rs.embeds {
-		setFloat32(e.out, dequantRows(e.w, e.s, e.b, []int32{tok}, e.groupSize, e.bits))
+		setFloat32(e.out, stepRows(e.w, e.s, e.b, []int32{tok}, e.groupSize, e.bits))
 	}
 	s.rs.fill(offset)
 	// One conversation's logits are read and sampled before its next step:

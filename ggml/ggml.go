@@ -632,6 +632,7 @@ func (t *tensor) Shape() []int { return append([]int(nil), t.shape...) }
 // free releases what the tensor holds; a recorded, never computed node has
 // nothing of its own yet and is left to its flush. Idempotent.
 func (t *tensor) free() {
+	dropKeptRows(t)
 	memMu.Lock()
 	defer memMu.Unlock()
 	if t.freed || t.grp == nil && t.ctx == nil && t.buf == nil && t.q4 == nil && t.f32w == nil {
