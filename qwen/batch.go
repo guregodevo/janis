@@ -463,6 +463,41 @@ func Relend(b engine.Backend, sessions []*Session, j int) bool {
 	return true
 }
 
+// MarkSettler is a layer cache whose marks may wait for a copy to host
+// memory made off the engine's thread (qwen35.LinearCache with
+// JANIS_HOST_MARKS_LATER=1): SettleMarks lets go of the device tensors of
+// the marks whose copy is made.
+type MarkSettler interface {
+	MarksPending() bool
+	SettleMarks()
+}
+
+// SettleMarks lets every session's caches let go of the marks copied to
+// host memory since the last call, and moves the pins: a tensor only such
+// a mark held is then free to go. Called between steps.
+func SettleMarks(b engine.Backend, sessions []*Session) {
+	pending := false
+	for _, s := range sessions {
+		for _, c := range s.Caches {
+			if ms, ok := c.(MarkSettler); ok && ms.MarksPending() {
+				pending = true
+			}
+		}
+	}
+	if !pending {
+		return
+	}
+	restack(b, sessions, func() {
+		for _, s := range sessions {
+			for _, c := range s.Caches {
+				if ms, ok := c.(MarkSettler); ok {
+					ms.SettleMarks()
+				}
+			}
+		}
+	})
+}
+
 // PoolsFull reports whether a session's keys and values fill the pool
 // they are lent to: the next step makes a new pool, every row copied.
 func PoolsFull(sessions []*Session) bool {

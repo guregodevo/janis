@@ -56,6 +56,10 @@ func (c *LinearCache) own() {
 type linearMark struct {
 	conv, state   engine.Tensor
 	hconv, hstate engine.HostCopy
+	// copied, when not nil, closes once hconv and hstate hold the mark
+	// (hostMarksLater): until SettleMarks sees it closed, conv and state
+	// are the mark and stay on the device.
+	copied [2]<-chan struct{}
 }
 
 // hostMarks (JANIS_HOST_MARKS=1) keeps a recurrent layer's state at a mark
@@ -71,7 +75,7 @@ func SetHostMarks(on bool) { hostMarks = on }
 // at is the mark's conv tail and state on the device, made again from host
 // memory when it was kept there.
 func (m linearMark) at(b engine.Backend) (engine.Tensor, engine.Tensor) {
-	if m.hstate != nil {
+	if m.hstate != nil && m.state == nil {
 		hk := b.(engine.HostKeeper)
 		return hk.FromHost(m.hconv), hk.FromHost(m.hstate)
 	}
@@ -130,11 +134,64 @@ func (c *LinearCache) MarkToHost(b engine.Backend) {
 	if !hostMarks || !ok || !isKeeper || m.state == nil || m.conv == nil {
 		return
 	}
+	if later, ok := b.(engine.HostKeeperLater); ok && hostMarksLater {
+		hconv, d1 := later.ToHostLater(m.conv)
+		hstate, d2 := later.ToHostLater(m.state)
+		if hconv != nil && hstate != nil {
+			c.marks[c.steps] = linearMark{conv: m.conv, state: m.state, hconv: hconv, hstate: hstate, copied: [2]<-chan struct{}{d1, d2}}
+		}
+		return
+	}
 	hconv, hstate := hk.ToHost(m.conv), hk.ToHost(m.state)
 	if hconv == nil || hstate == nil {
 		return
 	}
 	c.marks[c.steps] = linearMark{hconv: hconv, hstate: hstate}
+}
+
+// hostMarksLater (JANIS_HOST_MARKS_LATER=1, with JANIS_HOST_MARKS=1) copies
+// a mark to host memory off the engine's thread: the prompt does not wait
+// for it, and the mark stays on the device until the copy is made
+// (SettleMarks).
+var hostMarksLater = os.Getenv("JANIS_HOST_MARKS_LATER") == "1"
+
+// SetHostMarksLater sets JANIS_HOST_MARKS_LATER for the marks made from
+// now on and returns the value it replaces.
+func SetHostMarksLater(on bool) bool {
+	old := hostMarksLater
+	hostMarksLater = on
+	return old
+}
+
+// MarksPending reports whether a mark's copy to host memory has been
+// asked for and not yet taken (qwen.MarkSettler).
+func (c *LinearCache) MarksPending() bool {
+	for _, m := range c.marks {
+		if m.copied[0] != nil {
+			return true
+		}
+	}
+	return false
+}
+
+// SettleMarks lets go of the device tensors of each mark whose copy to
+// host memory is made (qwen.MarkSettler).
+func (c *LinearCache) SettleMarks() {
+	for at, m := range c.marks {
+		if m.copied[0] == nil {
+			continue
+		}
+		select {
+		case <-m.copied[0]:
+		default:
+			continue
+		}
+		select {
+		case <-m.copied[1]:
+			c.marks[at] = linearMark{hconv: m.hconv, hstate: m.hstate}
+		default:
+		}
+	}
 }
 
 // Carry is the conv tail and the state a decode step replaces.

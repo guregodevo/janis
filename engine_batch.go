@@ -294,6 +294,7 @@ func (e *Engine) StepChats(rs []Reply) {
 	}
 	mlxComputeMu.Lock()
 	defer mlxComputeMu.Unlock()
+	qwen.SettleMarks(e.bk, e.slots) // marks copied to host memory since the last step
 	if e.fixedRowsOn() {
 		t0 := time.Now()
 		if !slices.Equal(set, e.slotStep) && e.slotStats != nil {

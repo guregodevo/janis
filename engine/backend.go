@@ -33,6 +33,14 @@ type HostKeeper interface {
 	FromHost(h HostCopy) Tensor
 }
 
+// HostKeeperLater is a HostKeeper that copies off the caller's thread:
+// ToHostLater returns the copy at once and closes done when it holds t's
+// bytes; the caller keeps t until then. nil, nil for a tensor ToHost
+// returns nil for.
+type HostKeeperLater interface {
+	ToHostLater(t Tensor) (h HostCopy, done <-chan struct{})
+}
+
 // DeviceMemory reports the device's free bytes, -1 when the backend
 // cannot tell (the CPU).
 type DeviceMemory interface{ DeviceFree() int64 }

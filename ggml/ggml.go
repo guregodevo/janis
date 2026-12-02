@@ -174,8 +174,12 @@ type Backend struct {
 	gdnChecked bool
 	// convOnce, convPatched: whether ggml-cuda has the conv update mode
 	// (convUpdatePatched).
-	convOnce     sync.Once
-	convPatched  bool
+	convOnce    sync.Once
+	convPatched bool
+	// hostOnce, hostJobs: the thread that copies tensors to host memory
+	// for ToHostLater.
+	hostOnce     sync.Once
+	hostJobs     chan hostJob
 	convSkips    bool // the patch skips rows (janis_conv_update_v2)
 	gdnInPlaceOK bool
 	// kvQ8 is JANIS_KV=q8_0, read at New: the caches that can be are Q8_0
