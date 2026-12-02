@@ -7,7 +7,7 @@ import (
 
 // THE FAST PATHS ARE ON BY DEFAULT ONLY WHERE THEY WERE MEASURED BETTER
 // (docs/flags.md): the Qwen3.5 family on CUDA; rows kept stacked from 2
-// streams, marks in host memory from 16, the prefill of up to 6 waiting
+// streams and their marks in host memory with them, the prefill of up to 6 waiting
 // requests from 6. Nothing on Metal, on the CPU, or for another family.
 func TestTheFastPathsAreOnByDefaultOnlyWhereTheyWereMeasuredBetter(t *testing.T) {
 	base := map[string]string{
@@ -31,8 +31,8 @@ func TestTheFastPathsAreOnByDefaultOnlyWhereTheyWereMeasuredBetter(t *testing.T)
 		want     map[string]string
 	}{
 		{true, "qwen3_5", 1, with(nil)},
-		{true, "qwen3_5", 2, with(map[string]string{"JANIS_MOVE_ROWS": "1"})},
-		{true, "qwen3_5", 12, with(map[string]string{"JANIS_PREFILL_ALL": "6", "JANIS_MOVE_ROWS": "1"})},
+		{true, "qwen3_5", 2, with(map[string]string{"JANIS_MOVE_ROWS": "1", "JANIS_HOST_MARKS": "1"})},
+		{true, "qwen3_5", 12, with(map[string]string{"JANIS_PREFILL_ALL": "6", "JANIS_MOVE_ROWS": "1", "JANIS_HOST_MARKS": "1"})},
 		{true, "qwen3_5", 20, with(map[string]string{"JANIS_PREFILL_ALL": "6", "JANIS_MOVE_ROWS": "1", "JANIS_HOST_MARKS": "1"})},
 		{false, "qwen3_5", 20, map[string]string{}},
 		{true, "inkling2_loop", 40, map[string]string{}},
