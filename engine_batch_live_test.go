@@ -430,6 +430,10 @@ func joinAndLeave(t *testing.T, maxTokens int, fixed bool) map[string]int {
 			e.slotDecoder.Settle()
 		}
 		e.session, e.slots = e.q35.NewSession(), nil
+		// A prompt read in slices is compared with the same slices read
+		// alone: on a GPU the slices' sums round otherwise than the whole
+		// prompt's, and a near tie flips (RTX 5090, 2026-12-02).
+		e.session.PrefillChunk = prefillSlice
 	}
 	followUp := func(reply string) []Message {
 		return append(append([]Message{}, a...), Message{Role: "assistant", Content: reply}, Message{Role: "user", Content: "Now name three more."})
