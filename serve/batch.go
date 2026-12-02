@@ -2,6 +2,7 @@ package serve
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"runtime/debug"
@@ -111,6 +112,9 @@ func (s *Server) runBatch(b Batcher) {
 	var replies []llm.Reply
 	var owners []*pendingChat
 	var starting *pendingChat
+	// full is how many replies decoded when a prompt last found no room
+	// (0: none did): nothing begins until fewer than that decode.
+	full := 0
 	defer func() { s.batch.decoding = 0 }()
 	defer func() {
 		if r := recover(); r != nil {
@@ -130,21 +134,26 @@ func (s *Server) runBatch(b Batcher) {
 	for {
 		s.batch.decoding = len(replies)
 		s.runQueued()
-		if len(replies) < b.Slots() {
+		if len(replies) < b.Slots() && (full == 0 || len(replies) < full) {
 			if pc := s.nextWaiting(len(replies) == 0); pc != nil {
+				full = 0
 				starting = pc
-				s.start(b, pc, &replies, &owners)
+				if !s.start(b, pc, &replies, &owners) {
+					full = len(replies)
+				}
 				starting = nil
 				// JANIS_PREFILL_ALL=N: up to N requests waiting that a
 				// slot can take start before the next step, so the batch
 				// changes once for them, not once a request.
-				for n := 1; n < prefillAllNow() && len(replies) < b.Slots(); n++ {
+				for n := 1; full == 0 && n < prefillAllNow() && len(replies) < b.Slots(); n++ {
 					pc := s.nextWaiting(false)
 					if pc == nil {
 						break
 					}
 					starting = pc
-					s.start(b, pc, &replies, &owners)
+					if !s.start(b, pc, &replies, &owners) {
+						full = len(replies)
+					}
 					starting = nil
 				}
 			} else if len(replies) == 0 {
@@ -238,9 +247,18 @@ func (s *Server) nextWaiting(last bool) *pendingChat {
 }
 
 // start prefills pc on a slot and adds its reply at the end of the batch.
-func (s *Server) start(b Batcher, pc *pendingChat, replies *[]llm.Reply, owners *[]*pendingChat) {
+// A prompt the device had no room for while other replies decode goes back
+// to the front of the queue, and start returns false: it begins again once
+// one of them ends. Alone, it is answered with llm.ErrNoRoom.
+func (s *Server) start(b Batcher, pc *pendingChat, replies *[]llm.Reply, owners *[]*pendingChat) bool {
 	r, err := b.BeginChat(pc.msgs, pc.opts, pc.onDelta)
 	switch {
+	case errors.Is(err, llm.ErrNoRoom) && len(*replies) > 0:
+		s.logf("%v; it waits for one of %d replies to end", err, len(*replies))
+		s.batch.mu.Lock()
+		s.batch.waiting = append([]*pendingChat{pc}, s.batch.waiting...)
+		s.batch.mu.Unlock()
+		return false
 	case err != nil:
 		pc.err = err
 	case r == nil:
@@ -253,7 +271,8 @@ func (s *Server) start(b Batcher, pc *pendingChat, replies *[]llm.Reply, owners 
 	default:
 		*replies = append(*replies, r)
 		*owners = append(*owners, pc)
-		return
+		return true
 	}
 	close(pc.done)
+	return true
 }
