@@ -291,6 +291,13 @@ func (p *kvPool) Grow(room int) {
 	}
 	oldK, oldV, oldRoom := p.k, p.v, p.room
 	kShape := []int{p.rows, p.hk, room, p.d}
+	// The pool grown before this one frees its old buffers when the last
+	// view of them is collected: without the collection 16 layers' old
+	// pools of the 27B, 4 GB at 20 rows, stood beside the new ones and the
+	// device peaked at 31,970 of 32,607 MiB (r65, r66).
+	if need := int64(p.rows*p.hk*room*(p.d+p.dv)) * 2; !b.cpu && b.devFree() < 4*need {
+		b.reclaim()
+	}
 	nk := b.poolBuffer(kShape, false, b.cacheType(kShape, false))
 	nv := b.poolBuffer([]int{p.rows, p.hk, room, p.dv}, oldV.grp.vt, C.GGML_TYPE_F16)
 	// A row at a time: the row's copy out of the old buffers is freed as
