@@ -79,8 +79,15 @@ func (s *Server) chatBatched(ctx context.Context, b Batcher, msgs []llm.Message,
 			if pc.first.IsZero() {
 				pc.first = time.Now()
 				ms := func(a, b time.Time) float64 { return float64(b.Sub(a).Microseconds()) / 1000 }
-				log.Printf("first token %.0f ms: queued %.0f, begin %.0f, then %.0f (%d decoding when it began)",
-					ms(pc.arrived, pc.first), ms(pc.arrived, pc.started), ms(pc.started, pc.begun), ms(pc.begun, pc.first), pc.decodingAtStart)
+				if pc.begun.IsZero() {
+					// The first token came inside BeginChat: the prompt's last
+					// token read by a forward of its own.
+					log.Printf("first token %.0f ms: queued %.0f, then %.0f in BeginChat (%d decoding when it began)",
+						ms(pc.arrived, pc.first), ms(pc.arrived, pc.started), ms(pc.started, pc.first), pc.decodingAtStart)
+				} else {
+					log.Printf("first token %.0f ms: queued %.0f, begin %.0f, then %.0f (%d decoding when it began)",
+						ms(pc.arrived, pc.first), ms(pc.arrived, pc.started), ms(pc.started, pc.begun), ms(pc.begun, pc.first), pc.decodingAtStart)
+				}
 			}
 			onDelta(d)
 		}
