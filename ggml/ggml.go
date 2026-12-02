@@ -2569,6 +2569,17 @@ func (b *Backend) SDPA(q, k, v engine.Tensor, scale float32, causal bool) engine
 		tmask = b.maskFor(Lq, Lk, Lkp)
 	}
 	shape := []int{B, H, Lq, Dv}
+	if freshFlash && !b.flash && !b.cpu && causal && Lq >= 32 && !tk.kv8() && !tv.kv8() {
+		fmask := b.maskFor(Lq, Lk, Lk)
+		return b.op(engine.F32, shape, []*tensor{tq, tk, tv, fmask}, func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor {
+			kk := C.ggml_cast(ctx, contig(ctx, tk.t), C.GGML_TYPE_F16)
+			vv := C.ggml_cast(ctx, contig(ctx, tv.t), C.GGML_TYPE_F16) // a value cache kept transposed, copied back
+			mask := C.ggml_cast(ctx, fmask.t, C.GGML_TYPE_F16)
+			r := C.ggml_flash_attn_ext(ctx, f32(ctx, tq), kk, vv, mask, C.float(scale), 0, 0) // ne (Dv, H, Lq, B)
+			C.ggml_flash_attn_ext_set_prec(r, C.GGML_PREC_F32)
+			return C.ggml_cont(ctx, C.ggml_permute(ctx, r, 0, 2, 1, 3)) // ne (Dv, Lq, H, B)
+		})
+	}
 	if b.flash {
 		return b.op(engine.F32, shape, []*tensor{tq, tk, tv, tmask}, func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor {
 			kk, vv := tk.t, tv.t
@@ -2628,11 +2639,12 @@ func (b *Backend) SDPA(q, k, v engine.Tensor, scale float32, causal bool) engine
 	})
 }
 
-// freshFlash is JANIS_GGML_FLASH_PROMPT=1: a prompt chunk with no cached
-// tokens before it attends over its own keys and values with ggml's flash
-// attention kernel (engine.FreshAttender), not the three ops: on an RTX
-// 5090 a 1,113-token prompt of the 27B spent ~14 ms in its attention's
-// softmax, converts and GEMMs where vLLM's flash attention took 2.5 (r69).
+// freshFlash is JANIS_GGML_FLASH_PROMPT=1: a prompt chunk on a GPU attends
+// over the cache and its own keys and values with ggml's flash attention
+// kernel, not the three ops, the value cache copied back from its
+// transposed layout for the kernel: on an RTX 5090 a 1,113-token prompt of
+// the 27B spent ~14 ms in its attention's softmax, converts and GEMMs where
+// vLLM's flash attention took 2.5 (r69). Decode steps are as before.
 var freshFlash = os.Getenv("JANIS_GGML_FLASH_PROMPT") == "1"
 
 // SetFreshFlash sets JANIS_GGML_FLASH_PROMPT for the graphs built from now
@@ -2641,31 +2653,6 @@ func SetFreshFlash(on bool) bool {
 	old := freshFlash
 	freshFlash = on
 	return old
-}
-
-// SDPAFresh is causal attention of q [B, H, L, D] over the chunk's own keys
-// and values k, v [B, Hk, L, D] (no cached token before them) with ggml's
-// flash attention kernel, keys and values in f16 as a cache holds them
-// (engine.FreshAttender). nil when JANIS_GGML_FLASH_PROMPT is off, on the
-// CPU, or for a chunk under 32 tokens.
-func (b *Backend) SDPAFresh(q, k, v engine.Tensor, scale float32) engine.Tensor {
-	if !freshFlash || b.cpu {
-		return nil
-	}
-	tq, tk, tv := as(q), as(k), as(v)
-	B, H, L, Dv := tq.shape[0], tq.shape[1], tq.shape[2], tv.shape[3]
-	if L < 32 || tk.shape[2] != L || tv.shape[2] != L {
-		return nil
-	}
-	tmask := b.maskFor(L, L, L)
-	return b.op(engine.F32, []int{B, H, L, Dv}, []*tensor{tq, tk, tv, tmask}, func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor {
-		kk := C.ggml_cast(ctx, contig(ctx, tk.t), C.GGML_TYPE_F16)
-		vv := C.ggml_cast(ctx, contig(ctx, tv.t), C.GGML_TYPE_F16)
-		mask := C.ggml_cast(ctx, tmask.t, C.GGML_TYPE_F16)
-		r := C.ggml_flash_attn_ext(ctx, f32(ctx, tq), kk, vv, mask, C.float(scale), 0, 0) // ne (Dv, H, L, B)
-		C.ggml_flash_attn_ext_set_prec(r, C.GGML_PREC_F32)
-		return C.ggml_cont(ctx, C.ggml_permute(ctx, r, 0, 2, 1, 3)) // ne (Dv, L, H, B)
-	})
 }
 
 // SDPARows is one decode step's attention for B conversations in one op

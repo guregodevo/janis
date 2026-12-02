@@ -137,18 +137,11 @@ func (a *Attention) attend(b engine.Backend, q, k, v engine.Tensor, cache *qwen.
 	q = b.RoPE(q, a.RopeDims, false, a.RopeBase, 1.0, offset)
 	k = b.RoPE(k, a.RopeDims, false, a.RopeBase, 1.0, offset)
 
-	// A prompt chunk with nothing cached before it attends over its own keys
-	// and values in one fused kernel where the backend has one.
-	var out engine.Tensor
-	if fa, ok := b.(engine.FreshAttender); ok && L > 1 && (cache == nil || cache.Len() == 0) {
-		out = fa.SDPAFresh(q, k, v, a.Scale)
-	}
 	if cache != nil {
 		k, v = cache.Update(b, k, v)
 	}
-	if out == nil {
-		out = b.SDPA(q, k, v, a.Scale, L > 1) // [1, H, L, hd]
-	}
+
+	out := b.SDPA(q, k, v, a.Scale, L > 1) // [1, H, L, hd]
 	return b.Reshape(b.Transpose(out, 0, 2, 1, 3), 1, L, a.NHeads*a.HeadDim)
 }
 
