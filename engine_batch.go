@@ -50,6 +50,13 @@ func (e *Engine) stepBetween() {
 	e.stepsBetween += time.Since(t)
 }
 
+// beginLate (JANIS_BEGIN_LATE=1) leaves a prompt's last token to the next
+// batched step on moving rows too, as fixed rows do: a prompt read its
+// last token in a forward of its own, ~20 ms of a 27B prompt on an
+// RTX 5090 (r59: 3.7 ms to build and ~15 to compute), every weight read
+// for one token. The reply's first token then comes with the step.
+var beginLate = os.Getenv("JANIS_BEGIN_LATE") == "1"
+
 // residentLogger is a backend that prints what its buffers hold
 // (ggml with JANIS_GGML_MEMLOG=1).
 type residentLogger interface{ LogResident(after string) }
@@ -279,9 +286,9 @@ func (e *Engine) beginSlot(slot int, ids []int32, maxTok int, p qwen.SampleParam
 	}
 	t = time.Now()
 	var g *qwen.Gen
-	if e.fixedRowsOn() {
+	if e.fixedRowsOn() || (beginLate && e.q35 != nil && e.Slots() > 1) {
 		s := e.slots[slot]
-		if prefillSlice > 0 && e.q35 != nil {
+		if prefillSlice > 0 && e.q35 != nil && e.fixedRowsOn() {
 			chunk, between := s.PrefillChunk, s.BetweenChunks
 			s.PrefillChunk, s.BetweenChunks = prefillSlice, e.stepBetween
 			e.stepsBetween = 0
