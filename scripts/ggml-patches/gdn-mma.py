@@ -7,7 +7,8 @@ a low bf16 term. A 27B prompt's delta net was 27.6 ms of a 1,113-token prompt on
 8.5 ms (r69); upstream measured +5.5% on the whole 27B prompt on a 5090.
 
 Changed from upstream: the swizzle and the two ldmatrix loads ggml b8640's mma.cuh lacks are added from v1.1.0's
-mma.cuh (the loads' Turing-and-later branch only), and two compute capability constants from its common.cuh; q and
+mma.cuh (the loads' Turing-and-later branch only), and two warp shuffles and two compute capability constants
+from its common.cuh (the shuffles' CUDA branch); q and
 k with one head for each value head (H_k == H, as gdn-prompt.py writes them) are taken besides upstream's 16 key
 heads. The kernel picks itself as upstream does: Ampere GA10x, Ada, Blackwell, GB10; S_v = 128; 64 tokens or more;
 16, 32, 48 or 64 value heads; else the op runs as before. The state goes where gdn-inplace.py says (in place or
@@ -62,13 +63,22 @@ CU = r'''#include "janis-gdn-mma.cuh"
 #include <mutex>
 
 // janis: what ggml b8640's ggml-cuda lacks of this file's needs, from llama.cpp v1.1.0's common.cuh and mma.cuh
-// (the swizzle verbatim; the two loads their Turing-and-later branch, the only one a CUDA build of janis takes).
+// (the swizzle verbatim; the two loads and two warp shuffles their CUDA branch, the only one a CUDA build of janis
+// takes).
 #ifndef GGML_CUDA_CC_AMPERE_GA10X
 #define GGML_CUDA_CC_AMPERE_GA10X 860
 #endif
 #ifndef GGML_CUDA_CC_GB10
 #define GGML_CUDA_CC_GB10 1210
 #endif
+template <typename T>
+static __device__ __forceinline__ T ggml_cuda_shfl(T value, int src_lane, int width = WARP_SIZE) {
+    return __shfl_sync(0xffffffff, value, src_lane, width);
+}
+template <typename T>
+static __device__ __forceinline__ T ggml_cuda_shfl_up(T value, unsigned delta, int width = WARP_SIZE) {
+    return __shfl_up_sync(0xffffffff, value, delta, width);
+}
 namespace ggml_cuda_mma {
     template <int stride, typename T>
     static __device__ __forceinline__ uint32_t swizzle(const uint32_t offset, const uint32_t i) {
