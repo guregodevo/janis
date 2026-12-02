@@ -65,6 +65,9 @@ type Server struct {
 	// Grants, when set, has model calls answered only to a grant signed by
 	// the endpoint in front of this server (grant.go). nil: no check.
 	Grants *Grants
+	// Usage, when set with Grants, is told the tokens of each granted call
+	// that was answered, and posts them to the endpoint (usage.go).
+	Usage *Reporter
 
 	load    Loader
 	work    chan func() // every call into the engine, one at a time, on one OS thread
@@ -478,6 +481,17 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 		if traceTokens {
 			opts.OnToken = func(id int32, text string) { s.logf("token %d %q", id, text) }
 		}
+		started := time.Now()
+		// done is told the usage a finished reply was answered with: the
+		// figures posted to the endpoint are the ones the client read.
+		done := func(u usage, finish string) {
+			if grant == nil || s.Usage == nil {
+				return
+			}
+			s.Usage.Report(UsageReport{ID: id, Key: grant.Key, Run: grant.Run, Model: modelName(grant.Model), Host: grant.Host,
+				PromptTokens: u.PromptTokens, CompletionTokens: u.CompletionTokens, Finish: finish,
+				Started: started.Unix(), Seconds: time.Since(started).Seconds()})
+		}
 		budget := countTokens(&opts)
 		inTokens := 0
 		for _, m := range msgs {
@@ -499,7 +513,7 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 		}
 		answer := func() {
 			if req.Stream {
-				s.streamChat(st, ctx, req, msgs, opts, budget, id, created, inTokens, chatFn)
+				s.streamChat(st, ctx, req, msgs, opts, budget, id, created, inTokens, chatFn, done)
 				return
 			}
 			reply, err := chatFn(msgs, opts, nil)
@@ -515,6 +529,7 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 			finish := finishReason(len(calls), budget.spent())
 			u := usage{PromptTokens: inTokens, CompletionTokens: s.current.NumTokens(reply) + s.current.NumTokens(reasoning.String())}
 			u.TotalTokens = u.PromptTokens + u.CompletionTokens
+			done(u, finish)
 			msg := map[string]any{"role": "assistant", "content": text}
 			if reasoning.Len() > 0 {
 				msg["reasoning_content"] = reasoning.String()
@@ -615,7 +630,7 @@ func (st *sseStream) stopKeepalive() {
 // streamChat writes server-sent events: the role, text deltas as they come
 // (held back by the length of "<tool_call>" so an opening tag is never
 // half-sent), then the tool calls, the finish and, when asked, the usage.
-func (s *Server) streamChat(st *sseStream, ctx context.Context, req chatRequest, msgs []llm.Message, opts llm.Options, budget *tokenBudget, id string, created int64, inTokens int, chatFn func([]llm.Message, llm.Options, func(string)) (string, error)) {
+func (s *Server) streamChat(st *sseStream, ctx context.Context, req chatRequest, msgs []llm.Message, opts llm.Options, budget *tokenBudget, id string, created int64, inTokens int, chatFn func([]llm.Message, llm.Options, func(string)) (string, error), done func(usage, string)) {
 	send := st.send
 	chunk := func(delta map[string]any, finish any) map[string]any {
 		return map[string]any{"id": id, "object": "chat.completion.chunk", "created": created, "model": s.name,
@@ -683,9 +698,10 @@ func (s *Server) streamChat(st *sseStream, ctx context.Context, req chatRequest,
 		send(chunk(map[string]any{"content": full.String()[emitted:]}, nil))
 	}
 	send(chunk(map[string]any{}, finish))
+	u := usage{PromptTokens: inTokens, CompletionTokens: s.current.NumTokens(reply) + s.current.NumTokens(thought.String())}
+	u.TotalTokens = u.PromptTokens + u.CompletionTokens
+	done(u, finish)
 	if req.StreamOptions != nil && req.StreamOptions.IncludeUsage {
-		u := usage{PromptTokens: inTokens, CompletionTokens: s.current.NumTokens(reply) + s.current.NumTokens(thought.String())}
-		u.TotalTokens = u.PromptTokens + u.CompletionTokens
 		send(map[string]any{"id": id, "object": "chat.completion.chunk", "created": created, "model": s.name, "choices": []any{}, "usage": u})
 	}
 	st.write([]byte("data: [DONE]\n\n"))

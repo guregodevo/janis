@@ -286,6 +286,16 @@ An endpoint in front of janis (hyperscalr's `pool serve --redirect`) checks the 
 | `--edit` | refused at start |
 | `GET /health`, `GET /v1/models` | open, as before |
 
+With these also set, janis tells the endpoint what each granted call cost:
+
+| Variable | Is |
+|---|---|
+| `JANIS_USAGE_URL` | the endpoint's intake (`https://<endpoint>/v1/usage`) |
+| `JANIS_USAGE_KEY` | this host's usage key (`hyperscalr usage key HOST`), or a file that holds it |
+| `JANIS_USAGE_SPOOL` | where reports wait (default `janis/usage-PORT.jsonl` in the user's cache folder) |
+
+After each answered granted call janis posts one JSON report: `id` (the completion's id), `kid`, `run`, `model`, `host`, `prompt_tokens`, `completion_tokens` (the reply's own `usage`, streamed or not), `finish_reason`, `started`, `seconds`. The header `X-Janis-Signature` is `sha256=` and the hex HMAC-SHA256 of the body with the usage key. A report is written to the spool before it is posted and removed when the endpoint answers 2xx; until then it is posted again, 1 s to 60 s apart, across a restart of janis. A call that failed or that the client left is not reported.
+
 A grant is `base64url(JSON) "." base64url(signature)`, no padding; the signature is over the first part as sent. The JSON has `kid` (the API key's id), `model`, `run`, `host`, `exp` (Unix seconds) and `max_tokens`. The query string is not logged.
 
 ### Weight edits (`--edit`)

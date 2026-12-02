@@ -7,6 +7,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"os"
@@ -150,6 +151,10 @@ func serveForeground(f serveFlags) {
 	}
 	srv.Version, srv.Edit = version, *f.edit
 	if srv.Grants, err = grantsFromEnv(); err != nil {
+		l.Close()
+		fail(err)
+	}
+	if srv.Usage, err = usageFromEnv(srv.Grants != nil, *f.port); err != nil {
 		l.Close()
 		fail(err)
 	}
@@ -503,4 +508,38 @@ func grantsFromEnv() (*serve.Grants, error) {
 		return nil, fmt.Errorf("%s: %w", grantKeyEnv, err)
 	}
 	return &serve.Grants{Key: key, Host: host}, nil
+}
+
+// With grants, a server also says what each granted call cost: it posts
+// the reply's token counts to the endpoint, signed with this host's usage
+// key, and keeps a report on disk until the endpoint accepts it.
+const (
+	usageURLEnv   = "JANIS_USAGE_URL"   // the endpoint's intake, https://endpoint/v1/usage
+	usageKeyEnv   = "JANIS_USAGE_KEY"   // this host's usage key, or a file that holds it
+	usageSpoolEnv = "JANIS_USAGE_SPOOL" // where waiting reports are kept (default: janis/usage-PORT.jsonl in the user's cache folder)
+)
+
+func usageFromEnv(grants bool, port int) (*serve.Reporter, error) {
+	url, key := os.Getenv(usageURLEnv), os.Getenv(usageKeyEnv)
+	if url == "" && key == "" {
+		return nil, nil
+	}
+	if url == "" || key == "" {
+		return nil, fmt.Errorf("%s and %s go together", usageURLEnv, usageKeyEnv)
+	}
+	if !grants {
+		return nil, fmt.Errorf("%s needs %s: usage is reported for granted calls", usageURLEnv, grantKeyEnv)
+	}
+	if b, err := os.ReadFile(key); err == nil {
+		key = string(b)
+	}
+	spool := os.Getenv(usageSpoolEnv)
+	if spool == "" {
+		dir, err := os.UserCacheDir()
+		if err != nil {
+			return nil, err
+		}
+		spool = filepath.Join(dir, "janis", fmt.Sprintf("usage-%d.jsonl", port))
+	}
+	return serve.NewReporter(url, []byte(strings.TrimSpace(key)), spool, log.Printf)
 }
