@@ -149,6 +149,14 @@ func serveForeground(f serveFlags) {
 		fail(err)
 	}
 	srv.Version, srv.Edit = version, *f.edit
+	if srv.Grants, err = grantsFromEnv(); err != nil {
+		l.Close()
+		fail(err)
+	}
+	if srv.Grants != nil && *f.edit {
+		l.Close()
+		fail(fmt.Errorf("janis serve --edit: not with %s; the weight endpoints are not for granted clients", grantKeyEnv))
+	}
 	st := runState{PID: os.Getpid(), Host: *f.host, Port: *f.port, Model: f.modelName(), Log: os.Getenv(logEnv), Edit: *f.edit, Started: time.Now().UTC()}
 	if err := st.write(); err != nil {
 		fmt.Fprintf(os.Stderr, "janis serve: no state file, janis stop will not find this server: %v\n", err)
@@ -464,4 +472,35 @@ func uptime(d time.Duration) string {
 	default:
 		return d.String()
 	}
+}
+
+// A server behind an endpoint that holds the keys (hyperscalr's pool with
+// --redirect) is started with the endpoint's public key and this host's
+// name there: it then answers a model call only to a grant the endpoint
+// signed for this host (serve/grant.go). Set in the environment, so a
+// server started in the background or restarted keeps them.
+const (
+	grantKeyEnv  = "JANIS_GRANT_KEY"  // the key, or a file that holds it
+	grantHostEnv = "JANIS_GRANT_HOST" // this host's name at the endpoint
+)
+
+func grantsFromEnv() (*serve.Grants, error) {
+	v, host := os.Getenv(grantKeyEnv), os.Getenv(grantHostEnv)
+	if v == "" {
+		if host != "" {
+			return nil, fmt.Errorf("%s is set and %s is not", grantHostEnv, grantKeyEnv)
+		}
+		return nil, nil
+	}
+	if host == "" {
+		return nil, fmt.Errorf("%s needs %s: a grant names the host it is for", grantKeyEnv, grantHostEnv)
+	}
+	if b, err := os.ReadFile(v); err == nil {
+		v = string(b)
+	}
+	key, err := serve.ParseGrantKey(v)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", grantKeyEnv, err)
+	}
+	return &serve.Grants{Key: key, Host: host}, nil
 }
