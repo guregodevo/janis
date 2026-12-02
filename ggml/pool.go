@@ -281,6 +281,35 @@ func (p *kvPool) Row(j, n int) (engine.Tensor, engine.Tensor) {
 	return row(p.k, p.d), row(p.v, p.dv)
 }
 
+// Grow gives every row room tokens (engine.PoolGrower): new buffers, the
+// rows copied over in one flush, the old buffers freed.
+func (p *kvPool) Grow(room int) {
+	b := p.b
+	room = (room + kvPad - 1) / kvPad * kvPad
+	if room <= p.room {
+		return
+	}
+	oldK, oldV, oldRoom := p.k, p.v, p.room
+	kShape := []int{p.rows, p.hk, room, p.d}
+	nk := b.poolBuffer(kShape, false, b.cacheType(kShape, false))
+	nv := b.poolBuffer([]int{p.rows, p.hk, room, p.dv}, oldV.grp.vt, C.GGML_TYPE_F16)
+	for j := 0; j < p.rows; j++ {
+		k, v := p.Row(j, oldRoom)
+		b.mu.Lock()
+		if b.rec == nil {
+			b.newRec()
+		}
+		b.writeCacheRow(nk.grp, as(k), j)
+		b.writeCacheRow(nv.grp, as(v), j)
+		b.mu.Unlock()
+	}
+	b.flush()
+	p.k, p.v, p.room = nk, nv, room
+	oldK.pin, oldV.pin = false, false
+	oldK.free()
+	oldV.free()
+}
+
 // SetRow copies k, v [1, Hk, L, D] into row j from its first token, now
 // (engine.PoolRowWriter): a conversation joining the pool at its row. The
 // tokens past L keep what they held; nothing reads them.

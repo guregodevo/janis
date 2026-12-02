@@ -263,6 +263,15 @@ func RowsTogether(b Backend, f func()) {
 	f()
 }
 
+// PoolGrower is a Pool that can be given more room: its rows are copied to
+// buffers of room tokens a row, and the conversations lent to it stay lent.
+// A recorded step that read the pool is ended before. A reply longer than
+// the pool was made for then costs the keys and values' copy, not every
+// row of every layer taken back and stacked again.
+type PoolGrower interface {
+	Grow(room int)
+}
+
 // PoolRowWriter is a Pool whose row can be written again: a conversation
 // joining the pool at its row.
 type PoolRowWriter interface {

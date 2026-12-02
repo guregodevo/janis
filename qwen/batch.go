@@ -594,6 +594,77 @@ func PoolsFull(sessions []*Session) bool {
 	return false
 }
 
+// GrowPools gives the pools the sessions are lent to room for what each
+// session reaches (LengthHinter) and spare tokens more, where a pool has
+// less: the keys and values are copied, the sessions stay lent, and the
+// batch's stacks stay as they are. The caller has ended the batch's
+// recorded step. False when a pool cannot grow (engine.PoolGrower): the
+// rows are then taken back and stacked again.
+func GrowPools(sessions []*Session, spare int) bool {
+	need := map[engine.Pool]int{}
+	for _, s := range sessions {
+		for _, c := range s.Caches {
+			kv, ok := c.(*KVCache)
+			if !ok || kv.pool == nil {
+				continue
+			}
+			need[kv.pool] = max(need[kv.pool], kv.Len()+1+spare, kv.upTo+1+spare)
+		}
+	}
+	// A session not lent yet joins a row of its layer's pool: its reach
+	// counts for the pool the others of its layer are lent to.
+	for _, s := range sessions {
+		for l, c := range s.Caches {
+			kv, ok := c.(*KVCache)
+			if !ok || kv.pool != nil {
+				continue
+			}
+			for _, o := range sessions {
+				if l < len(o.Caches) {
+					if ok2, isKV := o.Caches[l].(*KVCache); isKV && ok2.pool != nil {
+						need[ok2.pool] = max(need[ok2.pool], kv.Len()+1+spare, kv.upTo+1+spare)
+						break
+					}
+				}
+			}
+		}
+	}
+	for p, n := range need {
+		if n <= p.Room() {
+			continue
+		}
+		g, ok := p.(engine.PoolGrower)
+		if !ok {
+			return false
+		}
+		g.Grow(n)
+	}
+	return true
+}
+
+// PoolsShort reports whether a session reaches past the pool it is lent
+// to, or is to join (GrowPools's condition, with no spare).
+func PoolsShort(sessions []*Session) bool {
+	room := map[int]int{} // by layer: the room of the pool its sessions are lent to
+	for _, s := range sessions {
+		for l, c := range s.Caches {
+			if kv, ok := c.(*KVCache); ok && kv.pool != nil {
+				room[l] = kv.pool.Room()
+			}
+		}
+	}
+	for _, s := range sessions {
+		for l, c := range s.Caches {
+			if kv, ok := c.(*KVCache); ok {
+				if r, pooled := room[l]; pooled && (kv.Len() >= r || kv.upTo >= r) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
 // PoolFullAt says which session's keys and values fill their pool, for a
 // log line: "session 3: 2176 tokens in a pool of 2176".
 func PoolFullAt(sessions []*Session) string {
