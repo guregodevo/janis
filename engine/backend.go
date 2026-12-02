@@ -41,7 +41,10 @@ type DeviceMemory interface{ DeviceFree() int64 }
 // inputs and shifts them in place, in one op: pool [N, K-1, width] holds the
 // stored inputs, x's rows the new ones at x[..., off:off+width], w is the
 // conv's [width, K, 1] weight, slots (int32 [B], nil for rows 0..B-1) names
-// each row's slot in pool. The result is [B, 1, width], before the
+// each row's slot in pool, a negative slot a row to skip; an f32 slots of B
+// elements is instead the rows on (1) and the rows to skip (0), row b in
+// slot b. A skipped row's result is 0 and its stored inputs stay. The
+// result is [B, 1, width], before the
 // activation; nil when the backend cannot here, and the caller joins,
 // convolves and cuts as before.
 type ConvUpdater interface {

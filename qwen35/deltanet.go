@@ -373,7 +373,11 @@ func (d *GatedDeltaNet) scan(b engine.Backend, qkv, aProj, bProj engine.Tensor, 
 			newTails = b.Cast(b.Slice(b.Slice(whole, 1, S-(d.ConvK-1), S), 2, 0, convDim), engine.F32)
 		}
 	}
-	if cu, ok := b.(engine.ConvUpdater); ok && convOut == nil && lent != nil && S == 1 && held == nil && engine.MoveRows {
+	// A held row kept where it is (engine.HoldByGate): the conv update
+	// skips it, the scan's gates leave its state.
+	gateHeld := held != nil && B > 1 && engine.HoldByGate
+	tailsKept := false
+	if cu, ok := b.(engine.ConvUpdater); ok && convOut == nil && lent != nil && S == 1 && ((held == nil && engine.MoveRows) || gateHeld) {
 		// One decode token a row on stacked rows: the conv reads each row's
 		// input where it lies (in the fused projection when there is one)
 		// and shifts the stacked tails in place, which are then this
@@ -382,8 +386,12 @@ func (d *GatedDeltaNet) scan(b engine.Backend, qkv, aProj, bProj engine.Tensor, 
 		if whole != nil {
 			src = whole
 		}
-		if c := cu.ConvUpdate(tails, src, 0, convDim, d.ConvW, nil); c != nil {
-			convOut, newTails = b.SiLU(c), tails
+		var rows engine.Tensor
+		if gateHeld {
+			rows = held.on
+		}
+		if c := cu.ConvUpdate(tails, src, 0, convDim, d.ConvW, rows); c != nil {
+			convOut, newTails, tailsKept = b.SiLU(c), tails, gateHeld
 		}
 	}
 	if convOut == nil {
@@ -400,6 +408,13 @@ func (d *GatedDeltaNet) scan(b engine.Backend, qkv, aProj, bProj engine.Tensor, 
 	// g = exp(-exp(A_log) * softplus(a + dt_bias)).
 	beta := b.Sigmoid(b.Cast(bProj, engine.F32))                                  // [B, S, Hv]
 	logG := b.Mul(b.Softplus(b.Cast(b.Add(aProj, d.DtBias), engine.F32)), d.NegA) // [B, S, Hv]
+
+	// A held row kept by its gates: decay 1 (its log 0) and write 0 leave
+	// its state as the scan read it.
+	if gateHeld {
+		on3 := b.Reshape(held.on, B, 1, 1)
+		beta, logG = b.Mul(beta, on3), b.Mul(logG, on3)
+	}
 
 	var state, oldState engine.Tensor
 	if lent != nil {
@@ -432,8 +447,12 @@ func (d *GatedDeltaNet) scan(b engine.Backend, qkv, aProj, bProj engine.Tensor, 
 	if held != nil && B > 1 {
 		// A held row's tail and state are the ones it came with.
 		on3, off3 := b.Reshape(held.on, B, 1, 1), b.Reshape(held.off, B, 1, 1)
-		newTails = b.Add(b.Mul(tails, off3), b.Mul(newTails, on3))
-		state = b.Add(b.Mul(oldState, held.off), b.Mul(state, held.on))
+		if !tailsKept {
+			newTails = b.Add(b.Mul(tails, off3), b.Mul(newTails, on3))
+		}
+		if !gateHeld {
+			state = b.Add(b.Mul(oldState, held.off), b.Mul(state, held.on))
+		}
 	}
 	if B > 1 {
 		if ow, ok := b.(engine.OverWriter); ok && lent != nil && engine.MoveRows {

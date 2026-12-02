@@ -2,7 +2,9 @@
 """conv-update.py LLAMA_SRC_DIR: ggml-cuda's SSM_CONV gets an update mode for one decode token a row, switched on
 by the node's op_params[0] (JANIS_CONV_UPDATE). src0 is a pool of conv states [C, K-1, slots], src1 the weights
 [K, C], src2 the rows' new inputs [>= C + offset, B] (read by their row stride, op_params[1] elements in), src3,
-when set, an int32 [B]: the slot of each row (row b's slot is b without it). Each row's K-1 stored inputs and its
+when set, an int32 [B]: the slot of each row (row b's slot is b without it), a negative slot a row to skip; or an
+f32 [B]: 1 for a row on, 0 for a row to skip, in slot b. A skipped row's output is 0 and its state stays, as
+vLLM's kernels leave a row with no state index (janis_conv_update_v2 tells janis the skip is in). Each row's K-1 stored inputs and its
 new one are convolved, the result written to dst [C, 1, B] (with a following SiLU fused, as SSM_CONV is), and the
 state shifted in place: the oldest input dropped, the new one appended. A decode step of the 27B joined the state
 and the input, transposed them, convolved and cut the new state out again: ~5 kernels a layer, ~1.6 ms a step at
@@ -43,6 +45,7 @@ KERNEL = MARK + r'''
 template <int K>
 static __global__ void janis_conv_update_f32(float * __restrict__ pool, const float * __restrict__ w,
                                              const char * __restrict__ x, const int32_t * __restrict__ slots,
+                                             const float * __restrict__ on,
                                              float * __restrict__ y, const int C, const int64_t pool_nb1,
                                              const int64_t pool_nb2, const int64_t w_nb1, const int64_t x_nb1,
                                              const int64_t x_off, const int64_t y_nb2, const bool apply_silu) {
@@ -52,6 +55,10 @@ static __global__ void janis_conv_update_f32(float * __restrict__ pool, const fl
         return;
     }
     const int64_t s  = slots ? slots[b] : b;
+    if (s < 0 || (on && on[b] == 0.0f)) { // a row to skip: no output, its state as it was
+        ((float *) ((char *) y + (int64_t) b * y_nb2))[c] = 0.0f;
+        return;
+    }
     char *        st = (char *) pool + s * pool_nb2 + (int64_t) c * sizeof(float);
     const float * wc = (const float *) ((const char *) w + (int64_t) c * w_nb1);
 
@@ -92,8 +99,9 @@ static void janis_conv_update(ggml_backend_cuda_context & ctx, ggml_tensor * dst
     GGML_ASSERT(out->type == GGML_TYPE_F32 && out->ne[0] == C && out->ne[1] == 1);
     GGML_ASSERT(pool->ne[0] == C && pool->ne[1] == K - 1 && pool->nb[0] == sizeof(float));
     GGML_ASSERT(w->nb[0] == sizeof(float) && x->nb[0] == sizeof(float) && x->ne[0] >= x_off + C && x->ne[1] == B);
-    GGML_ASSERT(slots == nullptr || (slots->type == GGML_TYPE_I32 && ggml_nelements(slots) == B));
-    GGML_ASSERT(slots != nullptr || pool->ne[2] >= B);
+    const bool by_mask = slots != nullptr && slots->type == GGML_TYPE_F32;
+    GGML_ASSERT(slots == nullptr || ((slots->type == GGML_TYPE_I32 || by_mask) && ggml_nelements(slots) == B));
+    GGML_ASSERT((slots != nullptr && !by_mask) || pool->ne[2] >= B);
 
     const int    threads = 128;
     const dim3   blocks((C + threads - 1) / threads, (unsigned) B, 1);
@@ -101,16 +109,17 @@ static void janis_conv_update(ggml_backend_cuda_context & ctx, ggml_tensor * dst
     float *      pd      = (float *) pool->data;
     const float * wd     = (const float *) w->data;
     const char *  xd     = (const char *) x->data;
-    const int32_t * sd   = slots ? (const int32_t *) slots->data : nullptr;
+    const int32_t * sd   = slots && !by_mask ? (const int32_t *) slots->data : nullptr;
+    const float *   od   = by_mask ? (const float *) slots->data : nullptr;
     float *       yd     = (float *) out->data;
     const bool    silu   = silu_dst != nullptr;
     switch (K) {
         case 3:
-            janis_conv_update_f32<3><<<blocks, threads, 0, stream>>>(pd, wd, xd, sd, yd, C, pool->nb[1], pool->nb[2],
+            janis_conv_update_f32<3><<<blocks, threads, 0, stream>>>(pd, wd, xd, sd, od, yd, C, pool->nb[1], pool->nb[2],
                                                                      w->nb[1], x->nb[1], x_off, out->nb[2], silu);
             break;
         case 4:
-            janis_conv_update_f32<4><<<blocks, threads, 0, stream>>>(pd, wd, xd, sd, yd, C, pool->nb[1], pool->nb[2],
+            janis_conv_update_f32<4><<<blocks, threads, 0, stream>>>(pd, wd, xd, sd, od, yd, C, pool->nb[1], pool->nb[2],
                                                                      w->nb[1], x->nb[1], x_off, out->nb[2], silu);
             break;
         default:
@@ -119,6 +128,10 @@ static void janis_conv_update(ggml_backend_cuda_context & ctx, ggml_tensor * dst
 }
 
 extern "C" __attribute__((visibility("default"))) int janis_conv_update_v1(void) {
+    return 1;
+}
+
+extern "C" __attribute__((visibility("default"))) int janis_conv_update_v2(void) {
     return 1;
 }
 
