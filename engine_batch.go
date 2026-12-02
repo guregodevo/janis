@@ -6,6 +6,7 @@ import (
 	"log"
 	"os"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/guregodevo/janis/engine"
@@ -65,6 +66,13 @@ type residentLogger interface{ LogResident(after string) }
 
 // ErrNoSlot is BeginChat's answer when every slot holds a reply.
 var ErrNoSlot = errors.New("llm: every slot holds a reply")
+
+// ErrNoRoom is BeginChat's answer when a prompt's prefill found no room on
+// the device. Only that prompt's slot is dropped: the replies decoding keep
+// their rows, and the prompt can begin again once one of them ends. Four
+// coder conversations of ~19k tokens on an RTX 5090: one prefill out of
+// room failed the three replies decoding beside it as well (#141).
+var ErrNoRoom = errors.New("llm: no room on the device for this prompt")
 
 // A Reply is a chat reply in progress: BeginChat makes one, StepChats
 // advances it a token, FinishChat ends it.
@@ -289,11 +297,45 @@ func (e *Engine) BeginChat(msgs []Message, opts Options, onDelta func(string)) (
 	if slot < 0 {
 		return nil, ErrNoSlot
 	}
-	g := e.beginSlot(slot, ids, maxTok, p)
+	g, err := e.beginSlotOrNoRoom(slot, ids, maxTok, p)
+	if err != nil {
+		return nil, err
+	}
 	if g == nil {
 		return nil, nil
 	}
 	return &chatGen{slot: slot, g: g, opened: e.opensThinking(opts)}, nil
+}
+
+// beginSlotOrNoRoom is beginSlot, or ErrNoRoom when the device had no room
+// for the prefill: the slot's session is dropped (its caches may hold part
+// of the prompt) and the device's dropped results swept. Any other failure
+// goes on up, to the server's reset of every session. Called under
+// mlxComputeMu.
+func (e *Engine) beginSlotOrNoRoom(slot int, ids []int32, maxTok int, p qwen.SampleParams) (g *qwen.Gen, err error) {
+	defer func() {
+		r := recover()
+		if r == nil {
+			return
+		}
+		if !noRoom(r) {
+			panic(r)
+		}
+		e.slots[slot].Reset(e.bk)
+		e.slotBusy[slot] = false
+		if sw, ok := e.bk.(engine.Sweeper); ok {
+			sw.Sweep()
+		}
+		g, err = nil, fmt.Errorf("%w: %v", ErrNoRoom, r)
+	}()
+	return e.beginSlot(slot, ids, maxTok, p), nil
+}
+
+// noRoom is whether a panic is the ggml backend finding no room on the
+// device (ggml.go: "ggml: no room on the device for ...").
+func noRoom(r any) bool {
+	s, ok := r.(string)
+	return ok && strings.HasPrefix(s, "ggml: no room on the device")
 }
 
 // beginSlot prefills ids on the free slot and begins its reply: BeginChat

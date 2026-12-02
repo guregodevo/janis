@@ -17,6 +17,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -522,7 +523,11 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			if err != nil {
-				writeError(w, http.StatusInternalServerError, err.Error())
+				code := chatErrorCode(err)
+				if code == http.StatusServiceUnavailable {
+					w.Header().Set("Retry-After", noRoomRetryAfter)
+				}
+				writeError(w, code, err.Error())
 				return
 			}
 			text, calls := s.parseCalls(reply, req.Tools)
@@ -681,7 +686,7 @@ func (s *Server) streamChat(st *sseStream, ctx context.Context, req chatRequest,
 		return
 	}
 	if err != nil {
-		send(map[string]any{"error": errorBody(http.StatusInternalServerError, err.Error())})
+		send(map[string]any{"error": errorBody(chatErrorCode(err), err.Error())})
 		return
 	}
 	_, calls := s.parseCalls(reply, req.Tools)
@@ -1200,6 +1205,20 @@ func writeCancelled(w http.ResponseWriter) {
 func cancelledError() map[string]any {
 	return errorBody(http.StatusServiceUnavailable, "cancelled: janis is stopping or the client left")
 }
+
+// chatErrorCode is the status a failed chat is answered with: 503 for a
+// prompt the device has no room for even alone (llm.ErrNoRoom), which a
+// client may send again later; 500 otherwise.
+func chatErrorCode(err error) int {
+	if errors.Is(err, llm.ErrNoRoom) {
+		return http.StatusServiceUnavailable
+	}
+	return http.StatusInternalServerError
+}
+
+// noRoomRetryAfter is the Retry-After of a 503 for a prompt with no room, in
+// seconds.
+const noRoomRetryAfter = "10"
 
 func writeError(w http.ResponseWriter, code int, msg string) {
 	writeJSON(w, code, map[string]any{"error": errorBody(code, msg)})

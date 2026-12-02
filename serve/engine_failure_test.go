@@ -181,3 +181,94 @@ func TestAFailedGenerationEndsItsRequestAndTheServerGoesOn(t *testing.T) {
 		t.Errorf("sessions reset %d times, want 1", n)
 	}
 }
+
+// roomBatcher is a fakeBatcher whose device has no room for the prompt
+// "needs room" while another reply decodes, and none ever for "never fits":
+// BeginChat answers llm.ErrNoRoom, as the engine does once it has dropped
+// the prompt's slot.
+type roomBatcher struct {
+	fakeBatcher
+	decodingNow atomic.Int32
+	refused     atomic.Int32
+	resets      atomic.Int32
+}
+
+func (f *roomBatcher) BeginChat(msgs []llm.Message, opts llm.Options, onDelta func(string)) (llm.Reply, error) {
+	switch last := msgs[len(msgs)-1].Content; {
+	case last == "never fits", last == "needs room" && f.decodingNow.Load() > 0:
+		f.refused.Add(1)
+		return nil, fmt.Errorf("%w: ggml: no room on the device for a batch of 1815 results", llm.ErrNoRoom)
+	}
+	return f.fakeBatcher.BeginChat(msgs, opts, onDelta)
+}
+
+func (f *roomBatcher) StepChats(rs []llm.Reply) {
+	f.fakeBatcher.StepChats(rs)
+	n := int32(0)
+	for _, r := range rs {
+		if !r.Done() {
+			n++
+		}
+	}
+	f.decodingNow.Store(n)
+}
+
+func (f *roomBatcher) ResetSessions() { f.resets.Add(1) }
+
+// A PROMPT WITH NO ROOM BESIDE THE REPLIES DECODING WAITS FOR ONE TO END.
+//
+// The replies decoding are not failed and no session is reset: the prompt
+// goes back to the front of the queue and begins once the reply beside it
+// has ended (#141: one prefill out of room failed three agents' replies).
+func TestAPromptWithNoRoomWaitsForAReplyToEnd(t *testing.T) {
+	eng := &roomBatcher{fakeBatcher: fakeBatcher{slots: 4}}
+	installFake(t, "Qwen3-8B-4bit", 40960)
+	s := NewWithLoader(func(dir string) (Generator, error) { return eng, nil })
+	s.logf = func(string, ...any) {}
+	url := serveFor(t, s)
+	var long string
+	streamed := make(chan struct{})
+	go func() {
+		defer close(streamed)
+		_, long = ask(t, url, "a long question"+strings.Repeat(" and more", 400), true)
+	}()
+	for eng.decodingNow.Load() == 0 {
+		time.Sleep(time.Millisecond)
+	}
+	code, body := ask(t, url, "needs room", false)
+	<-streamed
+	if code != http.StatusOK || !strings.Contains(body, "reply to needs room") {
+		t.Fatalf("the prompt with no room: %d %s, want its reply once the other ended", code, body)
+	}
+	if !strings.Contains(long, "[DONE]") || strings.Contains(long, "no room") {
+		t.Errorf("the reply decoding beside it did not end as done: %s", long[max(0, len(long)-300):])
+	}
+	if eng.refused.Load() < 1 {
+		t.Error("the prompt was never refused: the test did not put it beside a reply")
+	}
+	if n := eng.resets.Load(); n != 0 {
+		t.Errorf("sessions reset %d times, want 0", n)
+	}
+}
+
+// A PROMPT WITH NO ROOM EVEN ALONE IS ANSWERED 503, WITH RETRY-AFTER.
+func TestAPromptWithNoRoomAloneIsAnswered503(t *testing.T) {
+	eng := &roomBatcher{fakeBatcher: fakeBatcher{slots: 4}}
+	installFake(t, "Qwen3-8B-4bit", 40960)
+	s := NewWithLoader(func(dir string) (Generator, error) { return eng, nil })
+	s.logf = func(string, ...any) {}
+	url := serveFor(t, s)
+	resp, err := http.Post(url+"/v1/chat/completions", "application/json",
+		strings.NewReader(`{"model":"Qwen3-8B-4bit","messages":[{"role":"user","content":"never fits"}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	b, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode != http.StatusServiceUnavailable || resp.Header.Get("Retry-After") == "" || !strings.Contains(string(b), "no room") {
+		t.Fatalf("%d, Retry-After %q, %s; want a 503 with Retry-After naming the reason", resp.StatusCode, resp.Header.Get("Retry-After"), b)
+	}
+	if code, body := ask(t, url, "hello", false); code != http.StatusOK || !strings.Contains(body, "reply to hello") {
+		t.Fatalf("next request: %d %s", code, body)
+	}
+}
