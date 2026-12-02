@@ -50,7 +50,7 @@ type pendingChat struct {
 	// BeginChat was called and returned, and its first token was streamed,
 	// for firstTokenLog.
 	arrived, started, begun, first time.Time
-	decodingAtStart                 int
+	decodingAtStart                int
 }
 
 // firstTokenLog (JANIS_BATCH_STATS=1) prints, for each request, where the
