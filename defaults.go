@@ -34,7 +34,7 @@ func defaultFastPaths(cuda bool, modelType string, parallel int) map[string]stri
 		return d
 	}
 	for _, k := range []string{"JANIS_PARALLEL_SAMPLE", "JANIS_GGML_GQA_ROWS", "JANIS_FUSE_PROJ", "JANIS_GGML_GDN_INPLACE",
-		"JANIS_GGML_FEWER_COPIES", "JANIS_GGML_CONV_UPDATE", "JANIS_GGML_GDN_FUSE"} {
+		"JANIS_GGML_FEWER_COPIES", "JANIS_GGML_CONV_UPDATE", "JANIS_GGML_GDN_FUSE", "JANIS_GGML_FLASH_PROMPT"} {
 		d[k] = "1"
 	}
 	d["JANIS_GGML_GDN_TILES"] = "6"

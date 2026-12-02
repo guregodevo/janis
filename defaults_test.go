@@ -12,7 +12,7 @@ import (
 func TestTheFastPathsAreOnByDefaultOnlyWhereTheyWereMeasuredBetter(t *testing.T) {
 	base := map[string]string{
 		"JANIS_PARALLEL_SAMPLE": "1", "JANIS_GGML_GQA_ROWS": "1", "JANIS_FUSE_PROJ": "1", "JANIS_GGML_GDN_INPLACE": "1",
-		"JANIS_GGML_FEWER_COPIES": "1", "JANIS_GGML_CONV_UPDATE": "1", "JANIS_GGML_GDN_FUSE": "1", "JANIS_GGML_GDN_TILES": "6", "JANIS_GGML_TOPK": "84",
+		"JANIS_GGML_FEWER_COPIES": "1", "JANIS_GGML_CONV_UPDATE": "1", "JANIS_GGML_GDN_FUSE": "1", "JANIS_GGML_FLASH_PROMPT": "1", "JANIS_GGML_GDN_TILES": "6", "JANIS_GGML_TOPK": "84",
 	}
 	with := func(extra map[string]string) map[string]string {
 		m := map[string]string{}

@@ -2644,7 +2644,8 @@ func (b *Backend) SDPA(q, k, v engine.Tensor, scale float32, causal bool) engine
 // kernel, not the three ops, the value cache copied back from its
 // transposed layout for the kernel: on an RTX 5090 a 1,113-token prompt of
 // the 27B spent ~14 ms in its attention's softmax, converts and GEMMs where
-// vLLM's flash attention took 2.5 (r69). Decode steps are as before.
+// vLLM's flash attention took 2.5 (r69). Decode steps are as before. On by
+// default for the Qwen3.5 family on CUDA (janis.defaultFastPaths).
 var freshFlash = os.Getenv("JANIS_GGML_FLASH_PROMPT") == "1"
 
 // SetFreshFlash sets JANIS_GGML_FLASH_PROMPT for the graphs built from now
