@@ -18,6 +18,7 @@
 | 4.12 | Before changing how a step is built at a join, measure the end-to-end time with the change: recording at once removed ~30 ms a join on paper and nothing in tok/s. | finding 76 (r45) |
 | 4.13 | Keep a row out of a step by its inputs, not by blending its outputs: a held row's state kept as old·off + new·on costs a second copy of every state a layer and forbids writing in place. Gates of 1 and 0, or a kernel that skips the row, cost nothing. | finding 81 (r50, r51): 29.2 → 20.0 ms a step |
 | 4.14 | A slot pool that computes every slot pays the full batch from the first arrival. Compute the rows in use, addressed by index, as vLLM's state indices do. | finding 81: fixed rows 226–248 tok/s against moving rows' 236–269 |
+| 4.15 | A prompt need not stop the streams: read it in slices and decode a step between them. The slice sets the stall, and each slice is a pass over the weights, so the first token pays for small ones: 512 tokens cost it nothing, 256 cost 0.06 s, 64 cost 0.5 s. | finding 91 (r62, r63) |
 
 ## What did not work
 
