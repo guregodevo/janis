@@ -101,7 +101,8 @@ func (b *Backend) gdnInPlace() bool {
 // gdnInPlaceFor reports whether a gated delta net reading state may write
 // its new state into it: state is a carried state of the step being
 // recorded, no row is held (a held row reads the state it came with after
-// the scan), and the backend writes in place.
+// the scan) or held rows are kept by their gates (engine.HoldByGate), and
+// the backend writes in place.
 func (b *Backend) gdnInPlaceFor(state *tensor) bool {
 	if !gdnInPlaceWanted || b.cpu {
 		return false
@@ -109,7 +110,7 @@ func (b *Backend) gdnInPlaceFor(state *tensor) bool {
 	b.mu.Lock()
 	rs := b.rec0
 	carried := false
-	if rs != nil && rs.onB == nil {
+	if rs != nil && (rs.onB == nil || engine.HoldByGate) {
 		for _, c := range rs.carry {
 			if c == state {
 				carried = true

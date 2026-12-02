@@ -209,6 +209,20 @@ func TestOnFixedRowsRepliesThatJoinAndLeaveAreTheRepliesAlone(t *testing.T) {
 	joinAndLeave(t, 24, true)
 }
 
+// ON FIXED ROWS, A ROW HELD BY ITS GATES IS THE REPLY DECODED ALONE.
+//
+// JANIS_FIXED_ROWS with JANIS_HOLD_BY_GATE=1: a held row's recurrent state
+// is kept by a decay of 1 and a write of 0 in the scan, not by a blend of
+// the old and new states after it. The fixed-row scenario: the follow-up
+// of the ended conversation reads the state its held row kept, and each
+// text equals the one Chat gives alone.
+func TestOnFixedRowsARowHeldByItsGatesIsTheReplyAlone(t *testing.T) {
+	was := engine.HoldByGate
+	engine.HoldByGate = true
+	t.Cleanup(func() { engine.HoldByGate = was })
+	joinAndLeave(t, 24, true)
+}
+
 // ON FIXED ROWS, A ROW THAT FILLS ITS POOL IS STACKED AGAIN.
 //
 // Replies 600 tokens long in pools with 256 tokens of room past the

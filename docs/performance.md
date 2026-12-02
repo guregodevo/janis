@@ -246,7 +246,9 @@ The same sweep on both servers, on the same box: N requests at once, 1,100-word 
 | + `JANIS_GGML_TOPK=84` (#125), the same host (r47) | 20 | 588.6 (590.2, 587.0) | (771.9 at 20, r13) | ~76% |
 | + `JANIS_GGML_CONV_UPDATE=1`, another host (r48; 594.3 without it there) | 20 | 609.7 (612.0, 607.3) | (771.9 at 20, r13) | ~79% |
 
-The last two rows are on another host than vLLM's (principle 2.11): the share is an estimate.
+| main bb2099d, no flag set (#131), both servers on host 192.234.50.233, alternating (r50) | 20 | 559.4 (559.1, 559.6) | 750.1 (750.2, 749.9) | 75% |
+
+The three rows before the last are on another host than vLLM's (principle 2.11): their share is an estimate. The last row is both servers on one host, one day.
 
 Requests arriving one at a time: 20 requests, one every 1.5 s, ~1,100-token prompts, 512 tokens out (`stagger.py`).
 
@@ -257,6 +259,7 @@ Requests arriving one at a time: 20 requests, one every 1.5 s, ~1,100-token prom
 | + a sweep's flush without the collector (#121, r40) | 240.7 | 0.77 s | 0.87 s | |
 | main 41b52ef (#121, #122, #124's copy-free paths) + `JANIS_GGML_TOPK=84`, another host (r47) | 255.6 | 0.63 s | 0.60 s | |
 | + `JANIS_GGML_CONV_UPDATE=1`, another host (r48) | 257.7 | 0.62 s | 0.59 s | |
+| main bb2099d, no flag set, the same host as vLLM, alternating (r50) | 248.4 (249.3, 247.4) | 0.67 s | 0.66–0.76 s | 284.3 tok/s (284.3, 284.2), 0.37 s, 0.18 s |
 
 | Measure | janis | vLLM |
 |---|---|---|
@@ -351,6 +354,27 @@ What each flag did is in #113 and findings 42–54.
 | 77 | A prompt is GPU-bound; decode replay is most of the engine's time | Go CPU profile, 30 s of staggered arrivals on main (r46): replayed steps 16.8 s, prompts 7.5 s (~375 ms each: the prompt's graph 6.4 s, its mark copied to host 0.75 s, Go recording its ops ~0.5 s), joins 1.6 s (`joinAhead`, mostly sweeping freed buffers), host sampling 1.0 s, the collector 4.2 s on other threads. Batch stats put a prompt at 455–577 ms against 340 ms of graph compute (r44); a CPU profile does not see a thread asleep in a device wait, so the rest is not attributed | principle 2.13; the gap wants a GPU timeline (nsys) |
 | 78 | A decode step's conv in one kernel a layer is 0.95 ms shorter, the same bits | `JANIS_GGML_CONV_UPDATE=1` (patch `conv-update.py`), one binary, the switch alternating on one host (r48): a 20-row step 23.85 / 24.20 → 22.97 / 23.17 ms, burst 599.7 / 588.8 → 612.0 / 607.3 tok/s, staggered 255.4 → 257.7 (step 19.71 → 19.02 ms). The op against the joined conv: the same bits, with rows in slots 0..3 and in permuted slots, the other slots untouched; 8 batched steps (plain, recorded, 6 replayed) the same logits and tails with and without it | #130 |
 | 79 | With no flag set janis now runs what the flags ran | the measured fast paths on by default for the Qwen3.5 family on CUDA (`defaults.go`); one host (r49): 20 streams 630.5 / 618.8 tok/s with no flag set, 623.9 / 617.1 with every flag set by hand; a 20-row step 22.70 / 23.13 against 22.95 / 23.15 ms; staggered 258.3 against 258.6 tok/s. `JANIS_GGML_TOPK=0 JANIS_GGML_CONV_UPDATE=0` set: 583.9 tok/s, the step 24.97 ms. 12 streams: 468.3 tok/s with no flag set (rows not kept stacked there), 314.6 with every fast path off, what `janis serve` did before | #131 |
+
+Fixed rows on the 27B (`JANIS_FIXED_ROWS=1`), with a held row blended as on main and kept by its gates (`JANIS_HOLD_BY_GATE=1`), against moving rows; one host, branch 89b815d (r51):
+
+| Slots | Load | Rows | Box tok/s | Replayed step | Longest gap of a stream | First token p50 | Peak GB |
+|---|---|---|---|---|---|---|---|
+| 12 | one every 1.5 s | moving | 235.7 | 16.8 ms | 0.51 s | 0.49 s | 22.2 |
+| 12 | one every 1.5 s | fixed, blend | 192.6 | 29.2 ms | 0.35 s | 0.44 s | 25.1 |
+| 12 | one every 1.5 s | fixed, gates | 226.2 | 20.0 ms | 0.38 s | 0.41 s | 23.1 |
+| 12 | one every 1.5 s | fixed, gates, `JANIS_GGML_CONV_UPDATE=0` | 221.4 | 21.2 ms | 0.38 s | 0.41 s | 23.2 |
+| 12 | burst | moving | 515.0 | 18.3 ms | | | 23.2 |
+| 12 | burst | fixed, blend | out of memory in its first step | | | | 26.8 |
+| 12 | burst | fixed, gates | 489.3 | 20.4 ms | | | 26.1 |
+| 20 | one every 1.5 s | moving (no flag set) | 268.9 | 17.2 ms | 0.51 s | 0.51 s | 22.5 |
+| 20 | one every 1.5 s | fixed, blend | 202.4 | 41.6 ms | 0.47 s | 0.55 s | 26.8 |
+| 20 | one every 1.5 s | fixed, gates | 248.2 | 23.6 ms | 0.46 s | 0.49 s | 23.5 |
+| 20 | burst | moving (no flag set) | 667.3 | 21.5 ms | | | 25.8 |
+| 20 | burst | fixed, gates | out of memory at ~940 tokens a reply | | | | 28.9 |
+
+A fixed-row step computes every slot, idle ones too: its step is the full batch's from the first arrival. Moving rows compute the rows in use.
+| 80 | On one host janis main is 75% of vLLM at 20 streams and 87% with staggered arrivals | r50, both servers alternating on one RTX 5090: burst 559.1 / 559.6 against 750.2 / 749.9 tok/s; staggered 249.3 / 247.4 against 284.3 / 284.2; first token p50 0.67 against 0.37 s; a stream's longest gap 0.66–0.76 against 0.18 s; a 20-row step 24.8 against ~20.1 ms, a prompt 480 against ~335 ms. Of the burst's 9.2 s, ~4.8 s is the step and ~3.6 s the prompts. The 79–81% quoted from r48 and r49 compared hosts: the same janis did 559, 625 and 667 tok/s on three RTX 5090 hosts (r50, r49, r51). `pip install vllm` gave 0.34.0; ReplaySSM is not in it and is off by default in vLLM's source | principle 2.11; the README's comparison |
+| 81 | A held row's blend was fixed rows' cost on the 27B | fixed against moving rows at 12 slots (r50): a replayed step 28.2 against 18.1 ms, 4,664 against 3,560 nodes: 192 multiplies and 96 adds over the states (old·off + new·on a layer), and the copies of a scan that cannot write in place. A burst of 12 ran out of memory in its first step (22.9 GB of results). Held by its gates instead (decay 1, write 0, the scan in place, the conv update skipping the row): the step 29.2 → 20.0 ms at 12 slots and 41.6 → 23.6 at 20, staggered 192.6 → 226.2 and 202.4 → 248.2 tok/s, peak 25.1 → 23.1 and 26.8 → 23.5 GB, the burst of 12 runs (489.3 tok/s) (r51). Moving rows still do more: 235.7 and 268.9 tok/s, because a fixed-row step computes idle slots. A burst of 20 on fixed rows still runs out of memory when rows fill their pool | `JANIS_HOLD_BY_GATE=1`, opt-in; open: a step over the rows in use, by index (#133) |
 
 ## Against OpenRouter (ceilings, 16k context)
 

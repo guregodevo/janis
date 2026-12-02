@@ -13,18 +13,24 @@ package ggml
 
 // janis_conv_update_patched reports whether the ggml-cuda this process
 // loaded has scripts/ggml-patches/conv-update.py: its exported marker.
-static int janis_conv_update_patched(void) {
+static int janis_conv_update_marker(const char *marker) {
 	const char *names[] = {"libggml-cuda.so", "libggml-cuda.so.0", NULL};
 	for (int i = 0; names[i] != NULL; i++) {
 		void *h = dlopen(names[i], RTLD_NOW | RTLD_NOLOAD);
 		if (h == NULL) continue;
-		int (*f)(void) = (int (*)(void)) dlsym(h, "janis_conv_update_v1");
+		int (*f)(void) = (int (*)(void)) dlsym(h, marker);
 		dlclose(h);
 		if (f != NULL) return f();
 	}
-	int (*g)(void) = (int (*)(void)) dlsym(RTLD_DEFAULT, "janis_conv_update_v1");
+	int (*g)(void) = (int (*)(void)) dlsym(RTLD_DEFAULT, marker);
 	return g != NULL ? g() : 0;
 }
+
+static int janis_conv_update_patched(void) { return janis_conv_update_marker("janis_conv_update_v1"); }
+
+// janis_conv_update_skips reports whether the patch skips rows: a negative
+// slot, or a row off in an f32 mask.
+static int janis_conv_update_skips(void) { return janis_conv_update_marker("janis_conv_update_v2"); }
 */
 import "C"
 
@@ -58,6 +64,7 @@ func SetConvUpdate(on bool) bool {
 func (b *Backend) convUpdatePatched() bool {
 	b.convOnce.Do(func() {
 		b.convPatched = !b.cpu && C.janis_conv_update_patched() == 1
+		b.convSkips = b.convPatched && C.janis_conv_update_skips() == 1
 	})
 	return b.convPatched
 }
@@ -66,14 +73,21 @@ func (b *Backend) convUpdatePatched() bool {
 // has the patch), whatever JANIS_GGML_CONV_UPDATE says: for tests.
 func (b *Backend) ConvUpdates() bool { return b.convUpdatePatched() }
 
+// ConvUpdateSkips reports whether ConvUpdate's op skips rows (a negative
+// slot, a row off in a mask): for tests.
+func (b *Backend) ConvUpdateSkips() bool { return b.convUpdatePatched() && b.convSkips }
+
 // ConvUpdate is one decode token a row convolved with the row's stored
 // inputs, the stored inputs then shifted in place (engine.ConvUpdater): pool
 // [N, K-1, width] holds them, x's rows hold the new inputs at
 // x[..., off:off+width], one row a decode row ([B, 1, ·] or [1, B, ·]), w is
 // the conv's [width, K, 1] weight, and slots, nil for rows 0..B-1, names each
-// row's slot in pool (int32 [B]). The result is [B, 1, width], before the
-// activation. nil when JANIS_GGML_CONV_UPDATE is off, the backend has no
-// patch, or pool is not a buffer of its own to write into.
+// row's slot in pool (int32 [B], a negative slot a row to skip), or the rows
+// on (f32, B elements: 1 on, 0 a row to skip, row b in slot b). A skipped
+// row's result is 0 and its stored inputs stay. The result is [B, 1,
+// width], before the activation. nil when JANIS_GGML_CONV_UPDATE is off,
+// the backend has no patch (or none that skips rows, for a mask), or pool
+// is not a buffer of its own to write into.
 func (b *Backend) ConvUpdate(pool, x engine.Tensor, off, width int, w, slots engine.Tensor) engine.Tensor {
 	if !convUpdateWanted || !b.convUpdatePatched() {
 		return nil
@@ -96,7 +110,8 @@ func (b *Backend) ConvUpdate(pool, x engine.Tensor, off, width int, w, slots eng
 	var ts *tensor
 	if slots != nil {
 		ts = as(slots)
-		if ts.dt != engine.I32 || numel(ts.shape) != B {
+		mask := ts.dt == engine.F32
+		if (ts.dt != engine.I32 && !mask) || numel(ts.shape) != B || (mask && (!b.convSkips || B > tp.shape[0])) {
 			return nil
 		}
 		inputs = append(inputs, ts)
