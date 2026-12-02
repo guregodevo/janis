@@ -2570,6 +2570,17 @@ func (b *Backend) SDPA(q, k, v engine.Tensor, scale float32, causal bool) engine
 		tmask = b.maskFor(Lq, Lk, Lkp)
 	}
 	shape := []int{B, H, Lq, Dv}
+	if freshFlash && !b.flash && !b.cpu && causal && Lq >= 32 && !tk.kv8() && !tv.kv8() {
+		fmask := b.maskFor(Lq, Lk, Lk)
+		return b.op(engine.F32, shape, []*tensor{tq, tk, tv, fmask}, func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor {
+			kk := C.ggml_cast(ctx, contig(ctx, tk.t), C.GGML_TYPE_F16)
+			vv := C.ggml_cast(ctx, contig(ctx, tv.t), C.GGML_TYPE_F16) // a value cache kept transposed, copied back
+			mask := C.ggml_cast(ctx, fmask.t, C.GGML_TYPE_F16)
+			r := C.ggml_flash_attn_ext(ctx, f32(ctx, tq), kk, vv, mask, C.float(scale), 0, 0) // ne (Dv, H, Lq, B)
+			C.ggml_flash_attn_ext_set_prec(r, C.GGML_PREC_F32)
+			return C.ggml_cont(ctx, C.ggml_permute(ctx, r, 0, 2, 1, 3)) // ne (Dv, Lq, H, B)
+		})
+	}
 	if b.flash {
 		return b.op(engine.F32, shape, []*tensor{tq, tk, tv, tmask}, func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor {
 			kk, vv := tk.t, tv.t
@@ -2627,6 +2638,23 @@ func (b *Backend) SDPA(q, k, v engine.Tensor, scale float32, causal bool) engine
 		// any other V is copied transposed.
 		return C.ggml_mul_mat(ctx, valuesT(ctx, vv, tv.kv8()), p) // ne (Dv, Lq, H, B)
 	})
+}
+
+// freshFlash is JANIS_GGML_FLASH_PROMPT=1: a prompt chunk on a GPU attends
+// over the cache and its own keys and values with ggml's flash attention
+// kernel, not the three ops, the value cache copied back from its
+// transposed layout for the kernel: on an RTX 5090 a 1,113-token prompt of
+// the 27B spent ~14 ms in its attention's softmax, converts and GEMMs where
+// vLLM's flash attention took 2.5 (r69). Decode steps are as before. On by
+// default for the Qwen3.5 family on CUDA (janis.defaultFastPaths).
+var freshFlash = os.Getenv("JANIS_GGML_FLASH_PROMPT") == "1"
+
+// SetFreshFlash sets JANIS_GGML_FLASH_PROMPT for the graphs built from now
+// on and returns the value it replaces: for tests and measurements.
+func SetFreshFlash(on bool) bool {
+	old := freshFlash
+	freshFlash = on
+	return old
 }
 
 // SDPARows is one decode step's attention for B conversations in one op

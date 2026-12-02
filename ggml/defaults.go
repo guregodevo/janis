@@ -29,6 +29,8 @@ func SetFastPath(name string, on bool, n int) {
 		gdnFuseWanted = on
 	case "JANIS_GGML_GDN_PROMPT":
 		gdnPromptWanted = on
+	case "JANIS_GGML_FLASH_PROMPT":
+		freshFlash = on
 	case "JANIS_PARALLEL_SAMPLE":
 		keepRowLogits = on
 	}
