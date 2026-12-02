@@ -274,6 +274,10 @@ func (e *Engine) BeginChat(msgs []Message, opts Options, onDelta func(string)) (
 // once the slot is picked. Called under mlxComputeMu.
 func (e *Engine) beginSlot(slot int, ids []int32, maxTok int, p qwen.SampleParams) *qwen.Gen {
 	t := time.Now()
+	if qwen.MarksToHost(e.bk, e.slots, true) > 0 {
+		e.slotStats.add("marks to host", time.Since(t)) // the last prompt's, before this one is read
+		t = time.Now()
+	}
 	if e.fixedRowsOn() {
 		qwen.Reclaim(e.bk, e.slots, slot) // the prefill uses the slot alone
 		e.slotStats.add("reclaim", time.Since(t))
@@ -339,6 +343,9 @@ func (e *Engine) StepChats(rs []Reply) {
 	}
 	mlxComputeMu.Lock()
 	defer mlxComputeMu.Unlock()
+	if t := time.Now(); qwen.MarksToHost(e.bk, e.slots, false) > 0 {
+		e.slotStats.add("marks to host", time.Since(t))
+	}
 	if e.fixedRowsOn() {
 		t0 := time.Now()
 		if !slices.Equal(set, e.slotStep) && e.slotStats != nil {

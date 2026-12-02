@@ -56,6 +56,9 @@ func (c *LinearCache) own() {
 type linearMark struct {
 	conv, state   engine.Tensor
 	hconv, hstate engine.HostCopy
+	// later: the mark is to move to host memory and has not yet
+	// (hostMarksLater): it is conv and state until MarkToHostNow.
+	later bool
 }
 
 // hostMarks (JANIS_HOST_MARKS=1) keeps a recurrent layer's state at a mark
@@ -130,11 +133,66 @@ func (c *LinearCache) MarkToHost(b engine.Backend) {
 	if !hostMarks || !ok || !isKeeper || m.state == nil || m.conv == nil {
 		return
 	}
+	if hostMarksLater {
+		m.later = true
+		c.marks[c.steps] = m
+		return
+	}
 	hconv, hstate := hk.ToHost(m.conv), hk.ToHost(m.state)
 	if hconv == nil || hstate == nil {
 		return
 	}
 	c.marks[c.steps] = linearMark{hconv: hconv, hstate: hstate}
+}
+
+// hostMarksLater (JANIS_HOST_MARKS_LATER=1, with JANIS_HOST_MARKS=1) leaves
+// a prompt's marks on the device at the prompt's end and moves them to
+// host memory between the decode steps that follow, a few layers a step
+// (qwen.MarksToHost): the copy, ~20-45 ms of a 27B prompt at 20 streams on
+// an RTX 5090 (r59), is then not before the reply's first token.
+var hostMarksLater = os.Getenv("JANIS_HOST_MARKS_LATER") == "1"
+
+// SetHostMarksLater sets JANIS_HOST_MARKS_LATER for the marks made from now
+// on and returns the value it replaces.
+func SetHostMarksLater(on bool) bool {
+	old := hostMarksLater
+	hostMarksLater = on
+	return old
+}
+
+// MarksLater is how many of the cache's marks wait to move to host memory
+// (qwen.LaterMarker).
+func (c *LinearCache) MarksLater() int {
+	n := 0
+	for _, m := range c.marks {
+		if m.later {
+			n++
+		}
+	}
+	return n
+}
+
+// MarkToHostNow moves one waiting mark to host memory (qwen.LaterMarker),
+// false when none waits or it cannot move: it then stays on the device.
+func (c *LinearCache) MarkToHostNow(b engine.Backend) bool {
+	hk, ok := b.(engine.HostKeeper)
+	for at, m := range c.marks {
+		if !m.later {
+			continue
+		}
+		m.later = false
+		c.marks[at] = m
+		if !ok {
+			return false
+		}
+		hconv, hstate := hk.ToHost(m.conv), hk.ToHost(m.state)
+		if hconv == nil || hstate == nil {
+			return false
+		}
+		c.marks[at] = linearMark{hconv: hconv, hstate: hstate}
+		return true
+	}
+	return false
 }
 
 // Carry is the conv tail and the state a decode step replaces.

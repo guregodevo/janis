@@ -79,3 +79,70 @@ func TestAMarkKeptInHostMemoryGivesTheNextTurnsLogits(t *testing.T) {
 	}
 	t.Logf("%d recurrent-layer marks in host memory; marks %s; the second prompt's logits equal; one zeroed mark moves them by up to %.3g", onHost, gotMarks, moved)
 }
+
+// JANIS_HOST_MARKS_LATER=1: MARKS MOVED TO HOST MEMORY BETWEEN THE STEPS
+// AFTER A PROMPT GIVE THE NEXT TURN'S LOGITS, on ggml.
+//
+// The scenario above with the marks left on the device at the prompt's
+// end. Read at once, the second prompt returns to the mark on the device;
+// read after qwen.MarksToHost has moved them, a few a call, no recurrent
+// layer's mark is left on the device and it returns to the mark in host
+// memory. Both give the logits of the marks kept on the device.
+//
+//	JANIS_BATCH_E2E=1 go test -tags ggml ./qwen35 -run HostMemory -v
+func TestMarksMovedToHostMemoryLaterGiveTheNextTurnsLogits(t *testing.T) {
+	b, m := ggmlModel(t)
+	defer b.Close()
+	defer func(old bool) { hostMarks = old }(hostMarks)
+	defer SetHostMarksLater(SetHostMarksLater(false))
+	first := []int32{785, 6722, 315, 9625, 374, 40, 1079, 264, 2632, 315, 279, 1879, 13}
+	second := append(append([]int32{}, first...), 9707, 11, 1879)
+	turn := func(host, later, move bool) (logits []float32, onHost, onDevice, waiting, calls int) {
+		hostMarks = host
+		SetHostMarksLater(later)
+		s := m.NewSession()
+		s.Generate(b, first, 4, qwen.SampleParams{})
+		for _, c := range s.Caches {
+			if lc, ok := c.(*LinearCache); ok {
+				waiting += lc.MarksLater()
+			}
+		}
+		if move {
+			for qwen.MarksToHost(b, []*qwen.Session{s}, false) > 0 {
+				calls++
+			}
+		}
+		for _, c := range s.Caches {
+			if lc, ok := c.(*LinearCache); ok {
+				for _, mk := range lc.marks {
+					if mk.hstate != nil {
+						onHost++
+					}
+					if mk.state != nil {
+						onDevice++
+					}
+				}
+			}
+		}
+		return s.Prefill(b, second, nil), onHost, onDevice, waiting, calls
+	}
+	want, _, devMarks, _, _ := turn(false, false, false)
+	atOnce, _, stillOnDevice, waiting, _ := turn(true, true, false)
+	moved, onHost, onDevice, _, calls := turn(true, true, true)
+	if devMarks == 0 || waiting != devMarks || stillOnDevice != devMarks {
+		t.Fatalf("%d marks on the device without the flags; with them %d wait and %d are on the device: want all", devMarks, waiting, stillOnDevice)
+	}
+	if onHost != devMarks || onDevice != 0 || calls < 2 {
+		t.Fatalf("moved: %d marks in host memory, %d on the device, in %d calls; want %d, 0, and more than one call", onHost, onDevice, calls, devMarks)
+	}
+	for name, got := range map[string][]float32{"read at once": atOnce, "read once moved": moved} {
+		worst := 0.0
+		for i := range want {
+			worst = math.Max(worst, math.Abs(float64(got[i]-want[i])))
+		}
+		if worst != 0 || len(got) != len(want) {
+			t.Fatalf("%s: the second prompt's logits differ by up to %g", name, worst)
+		}
+	}
+	t.Logf("%d marks moved to host memory in %d calls: the second prompt's logits equal read at once (the marks on the device) and once moved", devMarks, calls)
+}
