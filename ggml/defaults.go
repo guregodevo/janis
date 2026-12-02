@@ -25,6 +25,8 @@ func SetFastPath(name string, on bool, n int) {
 		TopKCandidates = n
 	case "JANIS_GGML_CONV_UPDATE":
 		convUpdateWanted = on
+	case "JANIS_GGML_GDN_FUSE":
+		gdnFuseWanted = on
 	case "JANIS_PARALLEL_SAMPLE":
 		keepRowLogits = on
 	}
