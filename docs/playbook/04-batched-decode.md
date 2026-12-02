@@ -16,6 +16,8 @@
 | 4.10 | Time a join's flushes, not only its kernels: build, alloc and compute each (`JANIS_GGML_TIMING=1`). A join's half second was 33–48 flushes of host work, their GPU compute 12–33 ms. | finding 67 (r36) |
 | 4.11 | Read a step's candidates, not its logits, and select them on the device without sorting the vocabulary: ggml's TOP_K sorted each row and cost more than the read it saved; a radix select is 8× faster and the step 0.7 ms shorter. | findings 60, 75 (r34b, r47) |
 | 4.12 | Before changing how a step is built at a join, measure the end-to-end time with the change: recording at once removed ~30 ms a join on paper and nothing in tok/s. | finding 76 (r45) |
+| 4.13 | Keep a row out of a step by its inputs, not by blending its outputs: a held row's state kept as old·off + new·on costs a second copy of every state a layer and forbids writing in place. Gates of 1 and 0, or a kernel that skips the row, cost nothing. | finding 81 (r50, r51): 29.2 → 20.0 ms a step |
+| 4.14 | A slot pool that computes every slot pays the full batch from the first arrival. Compute the rows in use, addressed by index, as vLLM's state indices do. | finding 81: fixed rows 226–248 tok/s against moving rows' 236–269 |
 
 ## What did not work
 

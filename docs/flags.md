@@ -30,6 +30,7 @@ Since #131 janis resolves these when it opens a model (`defaults.go`, `resolveFa
 | `JANIS_GGML_SHORTDOTS=1` | dots of ~8 as products and adds, not a warp an element | prefill −21%, 40 streams +10% (#91, finding 34) | no: ggml's dot uses FMA | off | to review: needs a quality figure (rule 9, playbook 7.6) |
 | `JANIS_GGML_FLATCONV=1` | the conv's taps summed as ggml-cuda's `sum_rows` does | part of 69.6 → 52.4 ms a step at 32 rows (finding 21) | yes, by construction | off | to review |
 | `JANIS_FIXED_ROWS=1`, `JANIS_INKLING_HOST_MARKS=1` | rows kept in place across joins; sliding windows of marks in host memory | joins and ends 26.1 → 3.6 s at 32 streams, 272.5 → 348.6 tok/s (#90) | yes | off | to review |
+| `JANIS_HOLD_BY_GATE=1` (with `JANIS_FIXED_ROWS=1`, Qwen3.5 family) | a held row's state kept by its gates, the scan in place, the conv update skipping the row; not a blend of old and new states | a step 29.2 → 20.0 ms at 12 slots of the 27B, 41.6 → 23.6 at 20; staggered +17% and +23% (finding 81) | yes for the rows on; a held row's state is the one it had | off | on with fixed rows once a second host agrees |
 | `JANIS_GGML_MXFP8=q8_0` | 8-bit float experts as Q8_0 | −3.6 GB idle; off by 0.54–0.59% of the weights' norm (finding 12) | no | off | opt-in: no quality figure |
 
 ## Debug switches (no default to choose)
