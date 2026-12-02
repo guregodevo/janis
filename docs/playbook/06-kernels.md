@@ -14,6 +14,8 @@ janis runs ggml (llama.cpp b8640). Facts about ggml-cuda that decided a change a
 | 6.6 | A changed summation order changes the bits. A kernel that keeps each output's arithmetic order gives the same bits; say which one a change is. | layouts 1–5 the kernel's bits, 6–7 not (findings 53, 54) |
 | 6.7 | ggml-cuda gives each output element of `mul_mat_vec_f` a warp, gives up CUDA graphs past 8 rows of `mul_mat_id`, runs cuBLAS in TF32, and quantizes a 4-bit matmul's input to 8 bits. Plan around these. | `AGENTS.md` facts; findings 22, 34 |
 | 6.8 | A graph allocator whose reserve failed is not reused: make a new one for a retry. | finding 49 |
+| 6.9 | Price a kernel before fusing it away: trace a step, count the kernels and their time, and take the saving from a change already measured on the same kind of kernel. ~770 elementwise kernels a step were worth ~0.7 µs each; the ~190 copies and transposes #130 removed were worth ~5 µs each. | findings 84, 86 (r56, r57) |
+| 6.10 | A step that hardly changes with the rows is bound by what it reads once: the 27B's 4-bit matmul is ~13 ms at 6 rows and at 20. Fewer small kernels do not move that floor. | finding 84 (r56) |
 
 ## The delta net kernel, measured (1,124 tokens × 48 heads of 128, RTX 5090)
 
