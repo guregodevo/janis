@@ -177,15 +177,18 @@ func (e *Engine) restackSlots() {
 
 // pickSlot is the free slot whose tokens share the longest prefix with ids,
 // the least recently used among equals; -1 when every slot is busy. An
-// agent's next call lands on the slot that holds its conversation.
+// agent's next call lands on the slot that holds its conversation. With
+// engine.RowPrefix on fixed rows the first among equals: the replies stay
+// in the first slots, which are the ones a step computes.
 func (e *Engine) pickSlot(ids []int32) int {
 	best, bestLen := -1, -1
+	firstSlots := engine.RowPrefix > 0 && e.fixedRowsOn()
 	for i, s := range e.slots {
 		if e.slotBusy[i] {
 			continue
 		}
 		n := sharedPrefix(s.IDs, ids)
-		if n > bestLen || (n == bestLen && e.slotUsed[i] < e.slotUsed[best]) {
+		if n > bestLen || (n == bestLen && !firstSlots && e.slotUsed[i] < e.slotUsed[best]) {
 			best, bestLen = i, n
 		}
 	}
@@ -315,6 +318,13 @@ func (e *Engine) StepChats(rs []Reply) {
 			e.restackSlots() // the next step makes a new pool
 			e.slotStats.add("restack", time.Since(t0))
 		}
+		if engine.RowPrefix > 0 && e.q35 != nil {
+			e.packSlots(rs)
+			for i, r := range rs {
+				set[i] = r.(*chatGen).slot
+			}
+			e.slotStep = set
+		}
 		byslot := make([]*qwen.Gen, len(e.slots))
 		for i, g := range gens {
 			byslot[set[i]] = g
@@ -344,6 +354,53 @@ func (e *Engine) StepChats(rs []Reply) {
 	qwen.StepBatch(e.bk, e.slotDecoder, gens)
 	e.slotStats.step(e.slotDecoder.Ran(), len(gens), time.Since(t))
 	e.slotStats.flush()
+}
+
+// packSlots moves the last replies into the free slots before them
+// (engine.RowPrefix on fixed rows): the replies are then the first slots,
+// the ones a step computes. A free slot's conversation moves to the slot
+// the reply left, its rows with it. rs are the replies being decoded.
+func (e *Engine) packSlots(rs []Reply) {
+	sw, ok := e.slotDecoder.(interface{ SwapRows(i, j int) })
+	if !ok {
+		return
+	}
+	for {
+		free, last := -1, -1
+		for i, busy := range e.slotBusy {
+			if busy {
+				last = i
+			} else if free < 0 {
+				free = i
+			}
+		}
+		if free < 0 || last < free {
+			return
+		}
+		if !slices.ContainsFunc(rs, func(r Reply) bool { return r.(*chatGen).slot == last }) {
+			return // a reply not in this step holds the slot: its slot is not ours to change
+		}
+		t := time.Now()
+		swapped, joined := qwen.SwapRows(e.bk, e.slots, free, last)
+		if !swapped {
+			return
+		}
+		e.slotBusy[free], e.slotBusy[last] = true, false
+		e.slotUsed[free], e.slotUsed[last] = e.slotUsed[last], e.slotUsed[free]
+		for _, r := range rs {
+			if c := r.(*chatGen); c.slot == last {
+				c.slot = free
+			}
+		}
+		sw.SwapRows(free, last)
+		if !joined {
+			e.restackSlots()
+			e.slotStats.add("pack failed", time.Since(t))
+			return
+		}
+		e.slotPacks++
+		e.slotStats.add("pack", time.Since(t))
+	}
 }
 
 // ResetSessions drops every session's conversation and the batch's

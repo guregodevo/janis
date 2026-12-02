@@ -439,7 +439,7 @@ func (b *Backend) BeginBatchStep(offsets []int, carry []engine.Tensor) []engine.
 	moved := make([]engine.Tensor, len(carry))
 	for i, c := range carry {
 		x := as(c)
-		if engine.MoveRows && ownsBuffer(x) {
+		if (engine.MoveRows || engine.RowPrefix > 0) && ownsBuffer(x) {
 			// The stack is the step's carry as it is (JANIS_MOVE_ROWS=1):
 			// each run writes the new state over it, and the caches lent to
 			// it read that. A copy held every row twice while the step was
@@ -471,6 +471,37 @@ func (b *Backend) WriteOver(dst, src engine.Tensor) bool {
 		return false
 	}
 	b.extra = append(b.extra, C.ggml_cpy(b.rec, s.t, d.t))
+	b.extraDeps = append(b.extraDeps, s, d)
+	return true
+}
+
+// WritePrefix writes src [B, ...] over the first B rows of dst [N, ...] in
+// the graph that computes src (engine.PrefixWriter): a step over a
+// batch's first rows writes their new states into the stacks. A step
+// being recorded keeps the write as one of its nodes.
+func (b *Backend) WritePrefix(dst, src engine.Tensor) bool {
+	d, s := as(dst), as(src)
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.rec == nil || !ownsBuffer(d) || s.t == nil || len(s.shape) != len(d.shape) || s.shape[0] > d.shape[0] {
+		return false
+	}
+	for i := 1; i < len(s.shape); i++ {
+		if s.shape[i] != d.shape[i] {
+			return false
+		}
+	}
+	ctx := b.rec
+	per := C.int64_t(numel(d.shape[1:]))
+	rows := C.int64_t(s.shape[0])
+	into := C.ggml_view_2d(ctx, d.t, per, rows, C.size_t(per)*d.t.nb[0], 0)
+	C.ggml_backend_view_init(into)
+	from := s.t
+	if s.dt != d.dt {
+		from = C.ggml_cast(ctx, from, ggmlType(d.dt))
+	}
+	from = C.ggml_reshape_2d(ctx, contig(ctx, from), per, rows)
+	b.extra = append(b.extra, C.ggml_cpy(ctx, from, into))
 	b.extraDeps = append(b.extraDeps, s, d)
 	return true
 }

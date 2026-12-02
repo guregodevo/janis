@@ -180,6 +180,7 @@ type Backend struct {
 	// ops (scripts/ggml-patches/gdn-decode.py).
 	gdnFuseOnce    sync.Once
 	gdnFusePatched bool
+	rowsHeld       int  // WriteRowsTogether: row writes wait for one flush
 	convSkips      bool // the patch skips rows (janis_conv_update_v2)
 	gdnInPlaceOK   bool
 	// kvQ8 is JANIS_KV=q8_0, read at New: the caches that can be are Q8_0
@@ -3544,6 +3545,9 @@ func (b *Backend) GatedDeltaScan(q, k, v, g, beta, state engine.Tensor) (engine.
 func (b *Backend) GatedDeltaConvScan(conv, logG, beta, state engine.Tensor, Hk, Hv, D int) (engine.Tensor, engine.Tensor) {
 	tc, tg, tb, ts := as(conv), as(logG), as(beta), as(state)
 	B, T, Cn := tc.shape[0], tc.shape[1], tc.shape[2]
+	// A state of more rows than the conv's: the stack's first B rows are
+	// scanned (engine.PrefixWriter).
+	firstRows := ts.shape[0] > B
 	keys := 2 * Hk * D
 	if Cn != keys+Hv*D || Hv%Hk != 0 {
 		panic(fmt.Sprintf("ggml: GatedDeltaConvScan: %d channels for %d key heads and %d value heads of %d", Cn, Hk, Hv, D))
@@ -3585,7 +3589,17 @@ func (b *Backend) GatedDeltaConvScan(conv, logG, beta, state engine.Tensor, Hk, 
 		}
 		gh := C.ggml_reshape_4d(ctx, contig(ctx, f32(ctx, tg)), 1, C.int64_t(Hv), C.int64_t(T), C.int64_t(B))
 		bh := C.ggml_reshape_4d(ctx, contig(ctx, f32(ctx, tb)), 1, C.int64_t(Hv), C.int64_t(T), C.int64_t(B))
-		sh := C.ggml_reshape_4d(ctx, contig(ctx, f32(ctx, ts)), C.int64_t(D), C.int64_t(D), C.int64_t(Hv), C.int64_t(B))
+		var sh *C.struct_ggml_tensor
+		if firstRows {
+			all := contig(ctx, f32(ctx, ts))
+			per := C.size_t(D*D*Hv) * all.nb[0]
+			sh = C.ggml_view_4d(ctx, all, C.int64_t(D), C.int64_t(D), C.int64_t(Hv), C.int64_t(B), C.size_t(D)*all.nb[0], C.size_t(D*D)*all.nb[0], per, 0)
+			if all == ts.t && ts.t.data != nil {
+				C.ggml_backend_view_init(sh)
+			}
+		} else {
+			sh = C.ggml_reshape_4d(ctx, contig(ctx, f32(ctx, ts)), C.int64_t(D), C.int64_t(D), C.int64_t(Hv), C.int64_t(B))
+		}
 		r := C.ggml_gated_delta_net(ctx, half(0), half(Hv), vh, gh, bh, sh)
 		if inPlace {
 			r.op_params[0] = 1 // the new state into ts (gdnInPlace)

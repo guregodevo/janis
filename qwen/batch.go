@@ -271,6 +271,14 @@ type RowStepper interface {
 	StepOn(b engine.Backend, toks []int32, offsets []int, caches [][]LayerCache, on []bool) []float32
 }
 
+// FirstRowsStepper is a RowStepper that leaves out the last rows when
+// they are held (qwen35.BatchDecoder.StepFirst, engine.RowPrefix): it
+// returns the logits of the rows it computed, the first ones, and how
+// many they are; every row on is among them.
+type FirstRowsStepper interface {
+	StepFirst(b engine.Backend, toks []int32, offsets []int, caches [][]LayerCache, on []bool) ([]float32, int)
+}
+
 // LengthHinter is a layer cache told the most tokens its conversation
 // holds by the end of the reply being begun: the prompt and its token
 // budget. A pool of rows that must not be made again sizes itself by it.
@@ -325,7 +333,13 @@ func StepRows(b engine.Backend, st RowStepper, sessions []*Session, gens []*Gen)
 	if !any {
 		return
 	}
-	all := st.StepOn(b, ids, offsets, caches, on)
+	var all []float32
+	computed := n
+	if fs, ok := st.(FirstRowsStepper); ok && engine.RowPrefix > 0 {
+		all, computed = fs.StepFirst(b, ids, offsets, caches, on)
+	} else {
+		all = st.StepOn(b, ids, offsets, caches, on)
+	}
 	if sw, ok := b.(engine.Sweeper); ok {
 		var kept []engine.Tensor
 		for _, s := range sessions {
@@ -335,7 +349,7 @@ func StepRows(b engine.Backend, st RowStepper, sessions []*Session, gens []*Gen)
 		unpinGone(sw, prev, kept)
 		sw.Sweep()
 	}
-	width := len(all) / n
+	width := len(all) / computed
 	var rows []*Gen
 	var at []int
 	for i, g := range gens {
@@ -455,12 +469,73 @@ func Relend(b engine.Backend, sessions []*Session, j int) bool {
 			return false
 		}
 	}
-	restack(b, sessions, func() {
-		for l, c := range s.Caches {
-			c.(RowJoiner).Join(b, sessions[sib].Caches[l], j)
-		}
+	engine.RowsTogether(b, func() {
+		restack(b, sessions, func() {
+			for l, c := range s.Caches {
+				c.(RowJoiner).Join(b, sessions[sib].Caches[l], j)
+			}
+		})
 	})
 	return true
+}
+
+// RowMover is a layer cache lent to a batch's stack that moves to another
+// row of it, its tokens copied there: false, nothing changed, when it
+// cannot.
+type RowMover interface {
+	MoveRow(b engine.Backend, to int) bool
+}
+
+// MoveRow copies the cache's keys and values to row to of the pool it is
+// lent to and lends them there (RowMover).
+func (c *KVCache) MoveRow(_ engine.Backend, to int) bool {
+	w, ok := c.pool.(engine.PoolRowWriter)
+	if c.pool == nil || !ok {
+		return false
+	}
+	if c.n > 0 {
+		k, v := c.pool.Row(c.row, c.n)
+		w.SetRow(to, k, v)
+	}
+	c.row = to
+	return true
+}
+
+// SwapRows exchanges sessions i and j, both lent to the batch's stacks,
+// and their rows: session i's rows are taken back, session j's moved to
+// row i, and session i's written into row j. The stacks and the recorded
+// steps stay. With engine.RowPrefix an idle slot before the last reply
+// then leaves the rows a step computes. swapped false: nothing changed.
+// joined false: the sessions are exchanged and the one now at j could not
+// join its row; the next step stacks the rows again.
+func SwapRows(b engine.Backend, sessions []*Session, i, j int) (swapped, joined bool) {
+	si, sj := sessions[i], sessions[j]
+	if si.Caches == nil || sj.Caches == nil || !lentAll(si.Caches) || !lentAll(sj.Caches) {
+		return false, false
+	}
+	for _, c := range sj.Caches {
+		if _, ok := c.(RowMover); !ok {
+			return false, false
+		}
+	}
+	if _, ok := b.(ownFlusher); !ok {
+		return false, false
+	}
+	Reclaim(b, sessions, i)
+	b.(ownFlusher).FlushOwned() // row i is read before it is written
+	// Row j is copied to row i, then written: one flush, in that order.
+	engine.RowsTogether(b, func() {
+		restack(b, sessions, func() {
+			for _, c := range sj.Caches {
+				if !c.(RowMover).MoveRow(b, i) {
+					panic("qwen: a row lent to a stack could not move in it")
+				}
+			}
+		})
+		sessions[i], sessions[j] = sj, si
+		joined = Relend(b, sessions, j)
+	})
+	return true, joined
 }
 
 // PoolsFull reports whether a session's keys and values fill the pool

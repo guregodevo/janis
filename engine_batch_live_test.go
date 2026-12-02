@@ -223,6 +223,118 @@ func TestOnFixedRowsARowHeldByItsGatesIsTheReplyAlone(t *testing.T) {
 	joinAndLeave(t, 24, true)
 }
 
+// ON FIXED ROWS, STEPS OVER THE FIRST ROWS GIVE THE REPLIES DECODED ALONE.
+//
+// JANIS_FIXED_ROWS with JANIS_HOLD_BY_GATE=1 and JANIS_ROW_PREFIX=1: a
+// step computes the slots up to the last one with a reply, on a recorded
+// step of its own over the batch's stacks and pools. The fixed-row
+// scenario: replies join and leave, the rows computed change from step to
+// step, and each text equals the one Chat gives alone. When a's reply
+// ends, b's rows move from slot 1 to slot 0 and a's conversation to slot
+// 1, where its follow-up reads the state it kept. On a backend that
+// writes a stack's first rows (ggml), more than one step is recorded.
+func TestOnFixedRowsStepsOverTheFirstRowsGiveTheRepliesAlone(t *testing.T) {
+	gate, first := engine.HoldByGate, engine.RowPrefix
+	engine.HoldByGate, engine.RowPrefix = true, 1
+	t.Cleanup(func() { engine.HoldByGate, engine.RowPrefix = gate, first })
+	kinds := joinAndLeave(t, 24, true)
+	if os.Getenv("JANIS_BACKEND") == "ggml" && kinds["record"] < 2 {
+		t.Errorf("steps %v: no step recorded over the first rows", kinds)
+	}
+}
+
+// ON FIXED ROWS, A REPLY MOVED TO A FREE SLOT BEFORE IT IS THE REPLY ALONE.
+//
+// JANIS_ROW_PREFIX=1: b's short reply begins on slot 0, a's joins on slot
+// 1. When b's ends and is finished, a's rows move to slot 0 and b's
+// conversation to slot 1, so the steps compute a's row and one held row,
+// not three. a's reply goes on to its end; then b's follow-up joins on
+// the slot its conversation moved to and reads the state it kept. Each
+// text equals the one Chat gives alone; at least one reply was moved.
+func TestOnFixedRowsAReplyMovedToAFreeSlotBeforeItIsTheReplyAlone(t *testing.T) {
+	gate, first, fixed := engine.HoldByGate, engine.RowPrefix, fixedRows
+	engine.HoldByGate, engine.RowPrefix, fixedRows = true, 1, true
+	t.Cleanup(func() { engine.HoldByGate, engine.RowPrefix, fixedRows = gate, first, fixed })
+	e := batchEngine(t, 3)
+	short, long := Options{Temp: 0, MaxTokens: 8}, Options{Temp: 0, MaxTokens: 40}
+	a := userPrompt("Name three prime numbers.")
+	b := userPrompt("Write one sentence about the sea, and nothing else.")
+	fresh := func() {
+		if e.slotDecoder != nil {
+			e.slotDecoder.Settle()
+		}
+		e.session, e.slots = e.q35.NewSession(), nil
+	}
+	followUp := func(reply string) []Message {
+		return append(append([]Message{}, b...), Message{Role: "assistant", Content: reply}, Message{Role: "user", Content: "Now one about the sky."})
+	}
+	fresh()
+	aloneB := e.Chat(b, short)
+	aloneB2 := e.Chat(followUp(aloneB), short)
+	fresh()
+	aloneA := e.Chat(a, long)
+	fresh()
+
+	begin := func(m []Message, o Options) Reply {
+		r, err := e.BeginChat(m, o, nil)
+		if err != nil || r == nil {
+			t.Fatalf("BeginChat: %v %v", r, err)
+		}
+		return r
+	}
+	kinds := map[string]int{}
+	step := func(live ...Reply) {
+		e.StepChats(live)
+		kinds[e.slotDecoder.Ran()]++
+	}
+	rb := begin(b, short)
+	step(rb)
+	ra := begin(a, long)
+	for !rb.Done() {
+		step(rb, ra)
+	}
+	togetherB := e.FinishChat(rb)
+	for i := 0; i < 6 && !ra.Done(); i++ {
+		step(ra) // slot 0 is free: a's rows move there
+	}
+	if ra.(*chatGen).slot != 0 || e.slotPacks == 0 {
+		t.Errorf("a's reply is on slot %d after %d moves, want slot 0 after one", ra.(*chatGen).slot, e.slotPacks)
+	}
+	rb2 := begin(followUp(togetherB), short)
+	if got := rb2.(*chatGen).slot; got != 1 {
+		t.Errorf("b's follow-up is on slot %d, its conversation moved to slot 1", got)
+	}
+	for !ra.Done() || !rb2.Done() {
+		step(ra, rb2)
+	}
+	togetherA, togetherB2 := e.FinishChat(ra), e.FinishChat(rb2)
+	t.Logf("steps: %v, %d moves", kinds, e.slotPacks)
+	for _, c := range []struct{ name, alone, together string }{
+		{"a", aloneA, togetherA}, {"b", aloneB, togetherB}, {"b's follow-up", aloneB2, togetherB2},
+	} {
+		t.Logf("%s alone    %q", c.name, c.alone)
+		t.Logf("%s together %q", c.name, c.together)
+		if c.alone != c.together {
+			t.Errorf("%s:\n alone    %q\n together %q", c.name, c.alone, c.together)
+		}
+	}
+}
+
+// ON FIXED ROWS, STEPS OVER THE FIRST ROWS OUTLAST A POOL MADE AGAIN.
+//
+// The scenario above with replies 600 tokens long in pools with 256 tokens
+// of room past the longest row: the rows fill their pool, every row is
+// stacked again, and the steps over the first rows are recorded again on
+// the new stacks. Every reply has its text (the texts are not compared:
+// see the test below).
+func TestOnFixedRowsStepsOverTheFirstRowsOutlastAPoolMadeAgain(t *testing.T) {
+	gate, first := engine.HoldByGate, engine.RowPrefix
+	engine.HoldByGate, engine.RowPrefix = true, 1
+	t.Cleanup(func() { engine.HoldByGate, engine.RowPrefix = gate, first })
+	t.Setenv("JANIS_POOL_SPARE", "256")
+	joinAndLeave(t, 600, true)
+}
+
 // ON FIXED ROWS, A ROW THAT FILLS ITS POOL IS STACKED AGAIN.
 //
 // Replies 600 tokens long in pools with 256 tokens of room past the
@@ -333,7 +445,7 @@ func joinAndLeave(t *testing.T, maxTokens int, fixed bool) map[string]int {
 	}
 	togetherA := e.FinishChat(ra) // a's row is held from here
 	ra2 := begin(followUp(togetherA))
-	if ra2.(*chatGen).slot != ra.(*chatGen).slot {
+	if engine.RowPrefix == 0 && ra2.(*chatGen).slot != ra.(*chatGen).slot { // packed slots move a conversation
 		t.Errorf("the follow-up is on slot %d, the first turn was on %d", ra2.(*chatGen).slot, ra.(*chatGen).slot)
 	}
 	live = []Reply{ra2}

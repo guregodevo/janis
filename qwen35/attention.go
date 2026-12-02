@@ -230,8 +230,8 @@ func (a *Attention) pooled(kp engine.KVPooler, caches []*qwen.KVCache, offsets [
 // this step; nil when they are not.
 func sharedPool(caches []*qwen.KVCache, offsets []int) engine.Pool {
 	p, _ := caches[0].Lent()
-	if p == nil || p.Rows() != len(caches) {
-		return nil
+	if p == nil || p.Rows() < len(caches) || (p.Rows() > len(caches) && engine.RowPrefix == 0) {
+		return nil // more rows than caches: the pool's first rows (engine.RowPrefix)
 	}
 	for j, c := range caches {
 		q, r := c.Lent()
