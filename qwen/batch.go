@@ -279,6 +279,14 @@ type FirstRowsStepper interface {
 	StepFirst(b engine.Backend, toks []int32, offsets []int, caches [][]LayerCache, on []bool) ([]float32, int)
 }
 
+// RowCandidateStepper is a RowStepper whose replayed steps can read each
+// row's candidates instead of every logit, with rows held
+// (qwen35.BatchDecoder.StepRowsCandidates): ids and vals hold n a row for
+// the first rows computed.
+type RowCandidateStepper interface {
+	StepRowsCandidates(b engine.Backend, toks []int32, offsets []int, caches [][]LayerCache, on []bool, k int) (ids []int32, vals []float32, n, rows int, ok bool)
+}
+
 // LengthHinter is a layer cache told the most tokens its conversation
 // holds by the end of the reply being begun: the prompt and its token
 // budget. A pool of rows that must not be made again sizes itself by it.
@@ -335,6 +343,38 @@ func StepRows(b engine.Backend, st RowStepper, sessions []*Session, gens []*Gen)
 	}
 	var all []float32
 	computed := n
+	if cs, ok := st.(RowCandidateStepper); ok {
+		// Each row's candidates, not every logit, when every reply's
+		// sampling can do with them (StepBatch does the same).
+		var live []*Gen
+		for i, g := range gens {
+			if on[i] {
+				live = append(live, g)
+			}
+		}
+		if k := candidatesFor(live); k > 0 {
+			if cands, vals, m, _, ok := cs.StepRowsCandidates(b, ids, offsets, caches, on, k); ok {
+				if sw, ok := b.(engine.Sweeper); ok {
+					var kept []engine.Tensor
+					for _, s := range sessions {
+						pinCaches(sw, s.Caches)
+						kept = append(kept, cacheTensors(s.Caches)...)
+					}
+					unpinGone(sw, prev, kept)
+					sw.Sweep()
+				}
+				for i, g := range gens {
+					if !on[i] {
+						continue
+					}
+					g.valid++ // seen: no logits hook (candidatesFor)
+					g.tok = sampleCandidates(cands[i*m:(i+1)*m], vals[i*m:(i+1)*m], g.p, g.rng, g.gen)
+					g.commit()
+				}
+				return
+			}
+		}
+	}
 	if fs, ok := st.(FirstRowsStepper); ok && engine.RowPrefix > 0 {
 		all, computed = fs.StepFirst(b, ids, offsets, caches, on)
 	} else {

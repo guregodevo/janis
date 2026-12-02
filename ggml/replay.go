@@ -939,6 +939,15 @@ func (s *step) Candidates() int {
 // logits (engine.CandidateStep): ids and vals hold n a row, rows one after
 // another, in no order. ok false, nothing run, when the step was recorded
 // without them.
+// RunRowsCandidatesOn is RunRowsCandidates with rows held
+// (engine.HeldCandidateStep): a held row's candidates are not to be read.
+func (s *step) RunRowsCandidatesOn(toks []int32, offs []int, on []bool) (ids []int32, vals []float32, n int, ok bool) {
+	if s.rs.onB != nil {
+		s.rs.on = append(s.rs.on[:0], on...)
+	}
+	return s.RunRowsCandidates(toks, offs)
+}
+
 func (s *step) RunRowsCandidates(toks []int32, offs []int) (ids []int32, vals []float32, n int, ok bool) {
 	if s.candIdx == nil {
 		return nil, nil, 0, false

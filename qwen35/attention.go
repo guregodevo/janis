@@ -170,6 +170,10 @@ func (a *Attention) attendRows(b engine.Backend, ra engine.RowAttention, q, k, v
 	return b.Reshape(b.Transpose(out, 0, 2, 1, 3), 1, B, a.NHeads*a.HeadDim)
 }
 
+// poolByHint (JANIS_POOL_HINT=0 turns it off) sizes a new pool for the
+// length each row's reply reaches, when told (qwen.KVCache.WillReach).
+var poolByHint = os.Getenv("JANIS_POOL_HINT") != "0"
+
 // poolSpare is the room a new pool has past its longest row, in tokens
 // (JANIS_POOL_SPARE, 512 unset): a pool is made again, its rows copied,
 // when a row fills it.
@@ -214,12 +218,21 @@ func (a *Attention) pooled(kp engine.KVPooler, caches []*qwen.KVCache, offsets [
 	B := len(caches)
 	ks, vs := make([]engine.Tensor, B), make([]engine.Tensor, B)
 	room := 0
+	told := 0
 	for j, c := range caches {
 		c.Own()
 		ks[j], vs[j] = c.K, c.V
 		room = max(room, offsets[j]+1)
+		told = max(told, c.UpTo())
 	}
-	pool := kp.PoolKV(ks, vs, a.NKVHeads, a.HeadDim, a.HeadDim, room+poolSpare())
+	// A row told the length its reply reaches has room for it: a pool that
+	// filled mid-reply was made again with every row copied, which a burst
+	// of 20 of the 27B on fixed rows had no memory for (r54, r62).
+	if !poolByHint {
+		told = 0
+	}
+	room = max(room+poolSpare(), told+1)
+	pool := kp.PoolKV(ks, vs, a.NKVHeads, a.HeadDim, a.HeadDim, room)
 	for j, c := range caches {
 		c.Lend(pool, j, offsets[j])
 	}

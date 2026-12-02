@@ -56,11 +56,13 @@ type ConvUpdater interface {
 // another, the same values as the separate ops. GatedDeltaDecode: conv
 // [B, 1, 2*Hk*D + Hv*D] the conv's output after its SiLU, whole's rows the
 // fused projection with the decay's input at offA and the write's at offB,
-// state [B, Hv, D, D] -> y [B, 1, Hv, D], the new state; ok false when the
-// backend cannot here. GatedDeltaOutput: silu(z) * RMSNorm(y, w, eps), z at
+// state [N >= B, Hv, D, D] (the first B rows of a stack of more), on the
+// rows on and held (nil: every row on) -> y [B, 1, Hv, D], the new state
+// (state itself when written in place); ok false when the backend cannot
+// here. GatedDeltaOutput: silu(z) * RMSNorm(y, w, eps), z at
 // offZ of whole's rows -> [1, B, Hv, D]; nil when it cannot.
 type GatedDeltaDecoder interface {
-	GatedDeltaDecode(conv, whole Tensor, offA, offB int, dtBias, negA, state Tensor, Hk, Hv, D int) (y, st Tensor, ok bool)
+	GatedDeltaDecode(conv, whole Tensor, offA, offB int, dtBias, negA, state, on Tensor, Hk, Hv, D int) (y, st Tensor, ok bool)
 	GatedDeltaOutput(y, whole Tensor, offZ int, w Tensor, eps float32, Hv, D int) Tensor
 }
 

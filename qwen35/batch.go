@@ -197,6 +197,37 @@ func (d *BatchDecoder) StepCandidates(b engine.Backend, toks []int32, offsets []
 	return ids, vals, n, true
 }
 
+// StepRowsCandidates is StepCandidates with rows held
+// (qwen.RowCandidateStepper): the step over every row, or with
+// engine.RowPrefix the one kept for the first rows up to the last one on,
+// when it is recorded, fits the rows and reads at least k candidates a
+// row. It returns the candidates of the rows it computed, the first rows,
+// and how many they are. ok false, nothing run, otherwise: the caller
+// steps as usual, which records what is missing.
+func (d *BatchDecoder) StepRowsCandidates(b engine.Backend, toks []int32, offsets []int, caches [][]qwen.LayerCache, on []bool, k int) (ids []int32, vals []float32, n, rows int, ok bool) {
+	if d.step == nil || !d.same(caches) {
+		return nil, nil, 0, 0, false
+	}
+	st, p := d.step, len(caches)
+	if _, writes := b.(engine.PrefixWriter); writes && !d.noFirst {
+		if f := firstRows(on, p); f < p {
+			if st = d.first[f]; st == nil {
+				return nil, nil, 0, 0, false
+			}
+			p = f
+		}
+	}
+	cs, can := st.(engine.HeldCandidateStep)
+	if !can || cs.Candidates() < k || !st.FitsRows(offsets[:p]) {
+		return nil, nil, 0, 0, false
+	}
+	if ids, vals, n, ok = cs.RunRowsCandidatesOn(toks[:p], offsets[:p], on[:p]); !ok {
+		return nil, nil, 0, 0, false
+	}
+	d.replayed(caches[:p], offsets[:p], on[:p])
+	return ids, vals, n, p, true
+}
+
 // rowsOnFor is the rows on and off: the backend's (a recorded step's
 // inputs) when it holds rows, else tensors of their own.
 func rowsOnFor(b engine.Backend, on []bool) *rowsOn {
