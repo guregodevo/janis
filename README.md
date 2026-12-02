@@ -33,16 +33,18 @@ commands in [bench/mlx.md](bench/mlx.md) and [docs/backends.md](docs/backends.md
 
 Many requests at once on one GPU, next to vLLM 0.34.0 (AWQ INT4, Marlin
 kernels). janis with no flag set ([Many requests on one GPU](#many-requests-on-one-gpu)),
-both servers on one RTX 5090 host, one after the other, 2026-12-02
-([docs/performance.md](docs/performance.md), r50):
+both servers on one RTX 5090 host, alternating, 2026-12-02
+([docs/performance.md](docs/performance.md), r61):
 
 | | janis | vLLM |
 |---|---:|---:|
-| Qwen3.8-27B, RTX 5090: 20 streams, ~1,100-token prompts, 1,024 tokens out | 559.4 tok/s | 750.1 tok/s |
-| Qwen3.8-27B, RTX 5090: 20 requests, one every 1.5 s, 512 tokens out | 248.4 tok/s | 284.3 tok/s |
-| Qwen3.8-27B, RTX 5090: first token, median, one every 1.5 s | 0.67 s | 0.37 s |
-| Qwen3.8-27B, RTX 5090: a stream's longest gap, one every 1.5 s | 0.66–0.76 s | 0.18 s |
-| Qwen3.8-27B, RTX 5090: a decode step, 20 rows | 24.8 ms | ~20.1 ms |
+| Qwen3.8-27B, RTX 5090: 20 streams, ~1,100-token prompts, 1,024 tokens out | 658.5 tok/s | 798.6 tok/s |
+| Qwen3.8-27B, RTX 5090: 6 streams, the same | 296.7 tok/s | 380.5 tok/s |
+| Qwen3.8-27B, RTX 5090: 20 requests, one every 1.5 s, 512 tokens out | 262.7 tok/s | 285.8 tok/s |
+| Qwen3.8-27B, RTX 5090: 12 requests, one every 1.5 s | 228.9 tok/s | 258.2 tok/s |
+| Qwen3.8-27B, RTX 5090: first token, median, one every 1.5 s | 0.56 s | 0.34 s |
+| Qwen3.8-27B, RTX 5090: a stream's longest gap, one every 1.5 s | 0.54 s | 0.17 s |
+| Qwen3.8-27B, RTX 5090: a decode step, 20 rows | 21.6 ms | ~18.9 ms |
 
 On the Mac, janis runs `mlx-community`'s 4-bit weights (4.3 GB for the 8B)
 and llama.cpp and Ollama the Q4_K_M GGUF (5.2 GB). Decode reads every weight
@@ -196,12 +198,14 @@ until the card's memory is full. One RTX 5090, 1,024 tokens out
 | Inkling 2 Mini 4-bit, 2026-11-29 | 40 | ~1,400 tokens | 462.5 | 0.378 at $0.63/h | Darkbloom, $0.105 |
 
 The 27B's rows ran with no flag set: the measured fast paths are on by
-default on an NVIDIA GPU ([docs/flags.md](docs/flags.md)). Each figure is the
-mean of two runs on one host, janis and vLLM 0.34.0 (AWQ INT4, Marlin)
-alternating (r50): 559.1 and 559.6 tok/s against 750.2 and 749.9 at 20
-streams, 249.3 and 247.4 against 284.3 and 284.2 with requests arriving one
-every 1.5 s. RTX 5090 hosts differ: janis did 624.7 tok/s at 20 streams on
-another (r49) and 667.3 on a third (r51). With every fast path off, as before
+default on an NVIDIA GPU ([docs/flags.md](docs/flags.md)). The figures at 20
+are the mean of two runs on one host, janis and vLLM 0.34.0 (AWQ INT4, Marlin)
+alternating (r61): 661.3 and 655.6 tok/s against 800.3 and 796.9 at 20
+streams, 262.5 and 262.8 against 285.9 and 285.7 with requests arriving one
+every 1.5 s; the others are one run. That morning, before #142–#147, janis did
+559.1 and 559.6 tok/s at 20 streams on the same host (r50). RTX 5090 hosts
+differ: janis did 624.7 tok/s at 20 streams on another (r49) and 667.3 on a
+third (r51). With every fast path off, as before
 the defaults, 12 streams did 314.6 tok/s on r49's host, and 16 and more run
 out of memory (#95).
 

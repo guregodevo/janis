@@ -247,8 +247,10 @@ The same sweep on both servers, on the same box: N requests at once, 1,100-word 
 | + `JANIS_GGML_CONV_UPDATE=1`, another host (r48; 594.3 without it there) | 20 | 609.7 (612.0, 607.3) | (771.9 at 20, r13) | ~79% |
 
 | main bb2099d, no flag set (#131), both servers on host 192.234.50.233, alternating (r50) | 20 | 559.4 (559.1, 559.6) | 750.1 (750.2, 749.9) | 75% |
+| main 88f3782 (#142–#147), no flag set, the same host as the row above, alternating (r61) | 20 | 658.5 (661.3, 655.6) | 798.6 (800.3, 796.9) | 82% |
+| the same (r61) | 6 | 296.7 | 380.5 | 78% |
 
-The three rows before the last are on another host than vLLM's (principle 2.11): their share is an estimate. The last row is both servers on one host, one day.
+The three rows before the last three are on another host than vLLM's (principle 2.11): their share is an estimate. The last three rows are both servers on one host, one day; the last two after #142–#147.
 
 Requests arriving one at a time: 20 requests, one every 1.5 s, ~1,100-token prompts, 512 tokens out (`stagger.py`).
 
@@ -260,6 +262,8 @@ Requests arriving one at a time: 20 requests, one every 1.5 s, ~1,100-token prom
 | main 41b52ef (#121, #122, #124's copy-free paths) + `JANIS_GGML_TOPK=84`, another host (r47) | 255.6 | 0.63 s | 0.60 s | |
 | + `JANIS_GGML_CONV_UPDATE=1`, another host (r48) | 257.7 | 0.62 s | 0.59 s | |
 | main bb2099d, no flag set, the same host as vLLM, alternating (r50) | 248.4 (249.3, 247.4) | 0.67 s | 0.66–0.76 s | 284.3 tok/s (284.3, 284.2), 0.37 s, 0.18 s |
+| main 88f3782 (#142–#147), no flag set, the same host as vLLM, alternating (r61) | 262.7 (262.5, 262.8) | 0.55–0.57 s | 0.54 s | 285.8 tok/s (285.9, 285.7), 0.34 s, 0.17 s |
+| the same, 12 requests (r61) | 228.9 | 0.51 s | 0.49 s | 258.2 tok/s, 0.34 s, 0.17 s |
 
 | Measure | janis | vLLM |
 |---|---|---|
@@ -362,6 +366,9 @@ What each flag did is in #113 and findings 42–54.
 | 85 | The host's calls between steps are not where the time is | a replayed 20-row step made ~85 device calls: three reads a token for its embedding row, a key-row input a row no node read. With the rows kept on the host and the unread inputs not written (branch `lean-step`, the same values): a step 22.98 / 23.22 → 22.83 / 23.03 ms, burst 622.1 / 614.6 → 623.0 / 617.5 tok/s, staggered 257.0 / 256.7 → 257.4 / 256.9; the time between graph calls 1.39 → 0.90 ms, the graph call 21.95 → 22.18 (r55) | not merged |
 | 86 | A delta net layer's decode in two kernels around the scan is 0.5–0.6 ms a step shorter, the same bits | `JANIS_GGML_GDN_FUSE=1` (patch `gdn-decode.py`): one kernel writes q and k normalized, scaled and repeated with the log decay and the write, one writes silu(z) · norm(y). A replayed step 3,560 → 2,792 nodes. One host, the switch alternating (r57): a 20-row step 22.73 / 23.00 / 23.05 → 22.23 / 22.46 / 22.49 ms, burst 632.2 / 622.8 / 621.2 → 640.3 / 633.9 / 632.0 tok/s; staggered 258.9 / 258.5 → 260.7 / 260.9 (a step 18.86 / 18.89 → 18.26 / 18.27 ms); 6 rows with moving rows 278.4 → 282.6. Eight batched steps (plain, recorded, six replayed): the same logits and states, bit for bit. ~770 kernels a step fewer for ~0.55 ms: ~0.7 µs each, not the ~5 µs of #130's | on by default on CUDA; principle 6.9 |
 | 87 | Rows kept stacked win from 2 streams now that the conv update rides on them; the prompt marks' copy to host memory is not a prompt's lost time | one host, one run an arm (r58), no flag set against `JANIS_MOVE_ROWS=1`, and with `JANIS_HOST_MARKS=1` too. 12 streams: burst 480.8 → 497.6 → 498.3 tok/s, staggered 221.1 → 224.6 → 225.5, peak 27.7 → 28.7 → 23.2 GB (burst), 28.4 → 23.9 → 21.6 (staggered). 6 streams: burst 276.0 → 279.3 → 278.7, staggered 175.5 → 178.7 → 178.3. 2 streams: 134.3 → 138.1. Host marks: a prompt 390–397 → 413–423 ms at 6 and 12 streams staggered, 392.5 → 397.5–400 ms in a burst of 20; without them 20 streams peak at 32.1 GB with a failed allocation. Copying the marks off the engine's thread (branch `marks-later`): 633.9 against 640.4 / 636.3 tok/s, staggered 260.1 / 260.5 against 260.1 / 260.1, and a CUDA error in three runs of seven: a tensor read after it was freed | `JANIS_MOVE_ROWS` on from 2 streams; the later copy dropped |
+| 88 | A prompt's own graph is at vLLM's whole prompt; what janis adds is around it | a ~1,135-token prompt at 20 streams, 376–396 ms (`JANIS_PREFILL_TRACE=1`, `JANIS_GGML_TIMING=1`, r59): Go builds the graph in 12–15 ms; the graph computes in 304–312 ms (build 4, alloc 1); the marks' copy to host memory ~20–45 ms (the mark phase less the graph's compute, from 16 streams); the last token's own forward 3.7 ms to build and ~15 to compute; pins, sweeps and the logits read a few ms. vLLM's prompt ~310–335 ms (its slowest first token ÷ 20, r61, r50) | finding 89; open: the marks' copy, the graph's build |
+| 89 | A prompt's last token left to the next step shortens the prompt 11–24 ms and the stall at an arrival 20 ms, for 0.2–0.9% more tok/s and a first token ~10 ms later | `JANIS_BEGIN_LATE=1`, the switch alternating on one host (r60, r61): burst of 20 660.2 / 656.3 / 661.3 / 655.6 → 663.8 / 662.4 / 663.6 / 658.0 tok/s; 12 514.0 → 517.6; 6 293.9 / 296.7 → 295.7 / 297.6; staggered 263.8 / 263.7 / 262.5 / 262.8 → 263.8 / 263.9 / 263.0 / 263.3, a stream's longest gap 0.525–0.539 → 0.501–0.515 s, first token p50 0.551–0.565 → 0.556–0.577 s; a prompt 421–426 → 402–411 ms staggered, 388–392 → 375–380 in a burst | opt-in: the first token is not better |
+| 90 | After #142–#147 janis is 82% of vLLM in a burst of 20 and 92% with staggered arrivals, on one host | r61, alternating: burst 661.3 / 655.6 against 800.3 / 796.9 tok/s; staggered 262.5 / 262.8 against 285.9 / 285.7; 6 streams 296.7 against 380.5 (78%); 12 staggered 228.9 against 258.2 (89%); first token p50 0.55–0.57 against 0.34 s; a stream's longest gap 0.54 against 0.17 s. The same host that morning: janis 559.1 / 559.6, vLLM 750.2 / 749.9 (r50): janis +18%, vLLM's own runs 6% apart | principle 2.11; the README's comparison |
 
 ## Fixed rows (Qwen3.8-27B 4-bit, RTX 5090, 2026-12-02)
 
