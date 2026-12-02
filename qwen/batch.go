@@ -1,6 +1,7 @@
 package qwen
 
 import (
+	"fmt"
 	"math"
 	"math/rand"
 	"os"
@@ -591,6 +592,21 @@ func PoolsFull(sessions []*Session) bool {
 		}
 	}
 	return false
+}
+
+// PoolFullAt says which session's keys and values fill their pool, for a
+// log line: "session 3: 2176 tokens in a pool of 2176".
+func PoolFullAt(sessions []*Session) string {
+	for i, s := range sessions {
+		for _, c := range s.Caches {
+			if kv, ok := c.(*KVCache); ok {
+				if p, _ := kv.Lent(); p != nil && kv.Len() >= p.Room() {
+					return fmt.Sprintf("session %d: %d tokens in a pool of %d (told %d)", i, kv.Len(), p.Room(), kv.upTo)
+				}
+			}
+		}
+	}
+	return "a pool is full"
 }
 
 // lentAll reports whether every cache is lent to a batch's stack.

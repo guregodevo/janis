@@ -3,6 +3,7 @@ package llm
 import (
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"slices"
 	"time"
@@ -175,7 +176,18 @@ func (e *Engine) settleStep(slot int) {
 // that could not join, or a pool with no room left). The next step's pool
 // is made while the rows' copies are held; the old pool held too ran a
 // 6-slot 27B out of a 48 GB card.
-func (e *Engine) restackSlots() {
+func (e *Engine) restackSlots(why string) {
+	if e.slotStats != nil {
+		// With JANIS_BATCH_STATS=1: why, at once. A restack of many rows can
+		// run out of memory before the stats' next line.
+		busy := 0
+		for _, b := range e.slotBusy {
+			if b {
+				busy++
+			}
+		}
+		log.Printf("fixed rows: every row taken back and stacked again: %s (%d of %d slots busy)", why, busy, len(e.slots))
+	}
 	e.settleSlots()
 	if sw, ok := e.bk.(engine.Sweeper); ok {
 		sw.Sweep()
@@ -273,7 +285,7 @@ func (e *Engine) beginSlot(slot int, ids []int32, maxTok int, p qwen.SampleParam
 	if e.fixedRowsOn() {
 		t = time.Now()
 		if !qwen.Relend(e.bk, e.slots, slot) {
-			e.restackSlots()
+			e.restackSlots(fmt.Sprintf("slot %d could not join its row", slot))
 			e.slotStats.add("relend failed", time.Since(t))
 		} else {
 			e.slotStats.add("relend", time.Since(t))
@@ -322,7 +334,7 @@ func (e *Engine) StepChats(rs []Reply) {
 		}
 		e.slotStep = set
 		if qwen.PoolsFull(e.slots) {
-			e.restackSlots() // the next step makes a new pool
+			e.restackSlots(qwen.PoolFullAt(e.slots)) // the next step makes a new pool
 			e.slotStats.add("restack", time.Since(t0))
 		}
 		if engine.RowPrefix > 0 && e.q35 != nil {
@@ -401,7 +413,7 @@ func (e *Engine) packSlots(rs []Reply) {
 		}
 		sw.SwapRows(free, last)
 		if !joined {
-			e.restackSlots()
+			e.restackSlots(fmt.Sprintf("the conversation moved from slot %d could not join slot %d", free, last))
 			e.slotStats.add("pack failed", time.Since(t))
 			return
 		}
