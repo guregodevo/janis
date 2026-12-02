@@ -33,6 +33,9 @@ static int janis_gdn_decode_patched(void) { return janis_gdn_decode_marker("jani
 // janis_gdn_prompt_patched: scripts/ggml-patches/gdn-prompt.py is in.
 static int janis_gdn_prompt_patched(void) { return janis_gdn_decode_marker("janis_gdn_prompt_v1"); }
 
+// janis_gdn_mma_patched: scripts/ggml-patches/gdn-mma.py is in.
+static int janis_gdn_mma_patched(void) { return janis_gdn_decode_marker("janis_gdn_mma_v1"); }
+
 // janis_gdn_decode_holds reports whether the patch takes the rows on and
 // held (src4 of the prep mode).
 static int janis_gdn_decode_holds(void) { return janis_gdn_decode_marker("janis_gdn_decode_v2"); }
@@ -168,6 +171,7 @@ func (b *Backend) GDNFuses() bool {
 		b.gdnFusePatched = !b.cpu && C.janis_gdn_decode_patched() == 1
 		b.gdnFuseHolds = b.gdnFusePatched && C.janis_gdn_decode_holds() == 1
 		b.gdnPromptPatched = !b.cpu && C.janis_gdn_prompt_patched() == 1
+		b.gdnMMAPatched = !b.cpu && C.janis_gdn_mma_patched() == 1
 	})
 	return b.gdnFusePatched
 }
