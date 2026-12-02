@@ -24,6 +24,13 @@ var parallel = envInt("JANIS_PARALLEL", 1)
 // Qwen3.5, and Inkling 2 on pooled rows (fixedRowsOn).
 var fixedRows = os.Getenv("JANIS_FIXED_ROWS") == "1"
 
+// beginLate (JANIS_BEGIN_LATE=1) leaves a prompt's last token to the next
+// batched step on moving rows too, as fixed rows do: a prompt read its
+// last token in a forward of its own, ~20 ms of a 27B prompt on an
+// RTX 5090 (r59: 3.7 ms to build and ~15 to compute), every weight read
+// for one token. The reply's first token then comes with the step.
+var beginLate = os.Getenv("JANIS_BEGIN_LATE") == "1"
+
 // residentLogger is a backend that prints what its buffers hold
 // (ggml with JANIS_GGML_MEMLOG=1).
 type residentLogger interface{ LogResident(after string) }
@@ -253,7 +260,7 @@ func (e *Engine) beginSlot(slot int, ids []int32, maxTok int, p qwen.SampleParam
 	}
 	t = time.Now()
 	var g *qwen.Gen
-	if e.fixedRowsOn() {
+	if e.fixedRowsOn() || (beginLate && e.q35 != nil && e.Slots() > 1) {
 		g = e.slots[slot].BeginLate(e.bk, ids, maxTok, p) // the last token in the next step
 	} else {
 		g = e.slots[slot].Begin(e.bk, ids, maxTok, p)
