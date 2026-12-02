@@ -549,8 +549,11 @@ type LaterMarker interface {
 // a twelfth of those waiting, at least two, so a prompt's 48 marks of the
 // 27B are gone in a dozen steps and many prompts' do not pile up on the
 // device. It moves the pins: a tensor only such a mark held is then free.
-// Called between steps; it returns how many moved.
-func MarksToHost(b engine.Backend, sessions []*Session) int {
+// Called between steps; it returns how many moved. all moves every one:
+// before another prompt is read, so that one prompt's marks wait at most
+// (a burst's prompts read back to back left 20 prompts' on the device,
+// 5.7 GB more at the peak of a burst of the 27B, r66).
+func MarksToHost(b engine.Backend, sessions []*Session, all bool) int {
 	waiting := 0
 	for _, s := range sessions {
 		for _, c := range s.Caches {
@@ -563,6 +566,9 @@ func MarksToHost(b engine.Backend, sessions []*Session) int {
 		return 0
 	}
 	budget, moved := max(2, (waiting+11)/12), 0
+	if all {
+		budget = waiting
+	}
 	restack(b, sessions, func() {
 		for _, s := range sessions {
 			for _, c := range s.Caches {

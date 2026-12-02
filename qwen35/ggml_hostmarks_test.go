@@ -108,7 +108,7 @@ func TestMarksMovedToHostMemoryLaterGiveTheNextTurnsLogits(t *testing.T) {
 			}
 		}
 		if move {
-			for qwen.MarksToHost(b, []*qwen.Session{s}) > 0 {
+			for qwen.MarksToHost(b, []*qwen.Session{s}, false) > 0 {
 				calls++
 			}
 		}
