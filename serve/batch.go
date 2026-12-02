@@ -3,10 +3,12 @@ package serve
 import (
 	"context"
 	"fmt"
+	"log"
 	"os"
 	"runtime/debug"
 	"strconv"
 	"sync"
+	"time"
 
 	llm "github.com/guregodevo/janis"
 )
@@ -44,7 +46,18 @@ type pendingChat struct {
 	reply   string
 	err     error
 	done    chan struct{}
+	// arrived, started, begun, first: when the request was queued, its
+	// BeginChat was called and returned, and its first token was streamed,
+	// for firstTokenLog.
+	arrived, started, begun, first time.Time
+	decodingAtStart                 int
 }
+
+// firstTokenLog (JANIS_BATCH_STATS=1) prints, for each request, where the
+// time to its first token went: waiting in the queue, BeginChat (the
+// prompt's encode and prefill), and from there to the first token streamed
+// (the steps it waited for).
+var firstTokenLog = os.Getenv("JANIS_BATCH_STATS") == "1"
 
 // queue holds the requests the batch loop has not started, and whether the
 // loop runs. decoding is the number of replies the loop holds, read and
@@ -60,7 +73,18 @@ type queue struct {
 // starting the loop if it is not running, and returns its reply once the
 // loop has decoded it. ctx done before the request got a slot is ctx.Err().
 func (s *Server) chatBatched(ctx context.Context, b Batcher, msgs []llm.Message, opts llm.Options, onDelta func(string)) (string, error) {
-	pc := &pendingChat{ctx: ctx, msgs: msgs, opts: opts, onDelta: onDelta, done: make(chan struct{})}
+	pc := &pendingChat{ctx: ctx, msgs: msgs, opts: opts, onDelta: onDelta, done: make(chan struct{}), arrived: time.Now()}
+	if firstTokenLog && onDelta != nil {
+		pc.onDelta = func(d string) {
+			if pc.first.IsZero() {
+				pc.first = time.Now()
+				ms := func(a, b time.Time) float64 { return float64(b.Sub(a).Microseconds()) / 1000 }
+				log.Printf("first token %.0f ms: queued %.0f, begin %.0f, then %.0f (%d decoding when it began)",
+					ms(pc.arrived, pc.first), ms(pc.arrived, pc.started), ms(pc.started, pc.begun), ms(pc.begun, pc.first), pc.decodingAtStart)
+			}
+			onDelta(d)
+		}
+	}
 	s.batch.mu.Lock()
 	s.batch.waiting = append(s.batch.waiting, pc)
 	start := !s.batch.running
@@ -239,7 +263,9 @@ func (s *Server) nextWaiting(last bool) *pendingChat {
 
 // start prefills pc on a slot and adds its reply at the end of the batch.
 func (s *Server) start(b Batcher, pc *pendingChat, replies *[]llm.Reply, owners *[]*pendingChat) {
+	pc.started, pc.decodingAtStart = time.Now(), len(*replies)
 	r, err := b.BeginChat(pc.msgs, pc.opts, pc.onDelta)
+	pc.begun = time.Now()
 	switch {
 	case err != nil:
 		pc.err = err
