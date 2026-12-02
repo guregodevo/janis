@@ -18,6 +18,7 @@
 | 2.12 | Stop a server by what it alone has (its port), and log which binary answered each arm. Servers stopped by a name the binaries did not carry: seven arms measured the first one. | finding 70 (r39) |
 | 2.13 | A CPU profile does not see a thread asleep in a device wait. Read time beyond a graph's compute as host work only once a GPU timeline or a profile accounts for it: a prompt's "~200 ms of host work" was, by profile, ~25 ms of Go and a wait the profile cannot place. | finding 77 (r44, r46) |
 | 2.14 | A share of another server's speed is a same-host figure or an estimate, and says which. Three hosts with the same card ran the same janis at 559, 625 and 667 tok/s; the cross-host share read 81%, the same-host one 75%. | finding 80 (r49, r50, r51) |
+| 2.15 | Log the host's load beside each arm and reject a loaded host. A shared host at load 106–127 took janis's staggered run from 257 to 203 tok/s and left vLLM's at 287: host work is janis's, not vLLM's. | finding 82 (r53, r54) |
 
 ## Tools on a rented GPU host
 

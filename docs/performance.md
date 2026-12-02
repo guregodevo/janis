@@ -373,8 +373,29 @@ Fixed rows on the 27B (`JANIS_FIXED_ROWS=1`), with a held row blended as on main
 | 20 | burst | fixed, gates | out of memory at ~940 tokens a reply | | | | 28.9 |
 
 A fixed-row step computes every slot, idle ones too: its step is the full batch's from the first arrival. Moving rows compute the rows in use.
+
+Fixed rows computing the slots in use only (`JANIS_ROW_PREFIX=1` with `JANIS_FIXED_ROWS=1 JANIS_HOLD_BY_GATE=1`): a step over the first slots, the last reply's rows moved to a free slot before it. One host, vLLM 0.34.0 on it too, commit 0981f24 (r54; load 0.7–3.5 on 48 threads):
+
+| Slots | Load | Rows | Box tok/s | Replayed step | Longest gap of a stream | First token p50 | Peak GB |
+|---|---|---|---|---|---|---|---|
+| 20 | one every 1.5 s | moving (no flag set) | 258.2, 256.7 | 18.7–19.1 ms | 0.57 s | 0.60–0.61 s | 26.5 |
+| 20 | one every 1.5 s | fixed, gates, every slot | 247.4 | 23.6 ms | 0.49 s | 0.54 s | 23.6 |
+| 20 | one every 1.5 s | fixed, gates, the slots in use | 263.1, 262.4, 262.5 | 19.3–19.5 ms | 0.48 s | 0.54 s | 23.9 |
+| 20 | one every 1.5 s | the same, slots by twos (`JANIS_ROW_PREFIX=2`) | 260.4 | 19.6 ms | 0.48 s | 0.54 s | 23.8 |
+| 20 | one every 1.5 s | vLLM | 283.8, 283.4 | | 0.18 s | 0.36–0.37 s | |
+| 20 | burst | moving (no flag set) | 605.4 | 23.6 ms | | | 26.9 |
+| 20 | burst | fixed, gates, the slots in use | out of memory at ~940 tokens a reply | | | | 29.3 |
+| 20 | burst | vLLM | 737.0 | | | | |
+| 12 | one every 1.5 s | moving | 221.3 | 19.3 ms | 0.57 s | 0.55 s | 22.3 |
+| 12 | one every 1.5 s | fixed, gates, the slots in use | 226.8 | 19.7 ms | 0.44 s | 0.50 s | 23.9 |
+| 12 | burst | moving | 477.2 | 19.7 ms | | | 23.2 |
+| 12 | burst | fixed, gates, the slots in use | 468.0 | 20.6 ms | | | 26.0 |
+
+A move of a reply to a free slot took 15–17 ms, a join's row writes 1.5–2 ms in one flush (7–8 ms a flush a row, r51).
 | 80 | On one host janis main is 75% of vLLM at 20 streams and 87% with staggered arrivals | r50, both servers alternating on one RTX 5090: burst 559.1 / 559.6 against 750.2 / 749.9 tok/s; staggered 249.3 / 247.4 against 284.3 / 284.2; first token p50 0.67 against 0.37 s; a stream's longest gap 0.66–0.76 against 0.18 s; a 20-row step 24.8 against ~20.1 ms, a prompt 480 against ~335 ms. Of the burst's 9.2 s, ~4.8 s is the step and ~3.6 s the prompts. The 79–81% quoted from r48 and r49 compared hosts: the same janis did 559, 625 and 667 tok/s on three RTX 5090 hosts (r50, r49, r51). `pip install vllm` gave 0.34.0; ReplaySSM is not in it and is off by default in vLLM's source | principle 2.11; the README's comparison |
 | 81 | A held row's blend was fixed rows' cost on the 27B | fixed against moving rows at 12 slots (r50): a replayed step 28.2 against 18.1 ms, 4,664 against 3,560 nodes: 192 multiplies and 96 adds over the states (old·off + new·on a layer), and the copies of a scan that cannot write in place. A burst of 12 ran out of memory in its first step (22.9 GB of results). Held by its gates instead (decay 1, write 0, the scan in place, the conv update skipping the row): the step 29.2 → 20.0 ms at 12 slots and 41.6 → 23.6 at 20, staggered 192.6 → 226.2 and 202.4 → 248.2 tok/s, peak 25.1 → 23.1 and 26.8 → 23.5 GB, the burst of 12 runs (489.3 tok/s) (r51). Moving rows still do more: 235.7 and 268.9 tok/s, because a fixed-row step computes idle slots. A burst of 20 on fixed rows still runs out of memory when rows fill their pool | `JANIS_HOLD_BY_GATE=1`, opt-in; open: a step over the rows in use, by index (#133) |
+| 82 | Fixed rows over the slots in use are 2% above moving rows with staggered arrivals, 2% below in a burst | r54, one host: 20 requests one every 1.5 s 262.7 against 257.5 tok/s (3 and 2 runs), the longest gap 0.48 against 0.57 s, first token p50 0.54 against 0.61 s, peak 23.9 against 26.5 GB; 12 requests 226.8 against 221.3; a burst of 12 468.0 against 477.2; a burst of 20 on fixed rows still runs out of memory. Without the move of the last reply to a free slot the first slots stayed busy-and-idle: replies end in the order they came (r52: 250.4–251.6 against 253.4–253.7, a step 20.9 against 19.0 ms). On a host at load 106–127 a row write a flush made a join 65–164 ms and a move 120–274 ms (r53) | `JANIS_ROW_PREFIX=N`, opt-in |
+| 83 | With staggered arrivals the wall is the last arrival plus its reply: the step at few rows decides it, not the joins | 20 requests 1.5 s apart: the last is sent at 28.5 s; vLLM ends at 36.1 s (first token 0.37 s, then 14.1 ms a token), janis at 38.8–39.8 s (0.54–0.61 s, then ~19–20 ms a token). A step's time by rows: janis ~14.9 ms at 1 (67 tok/s), 19.7 at 12, 23.6 at 20; vLLM ~14.1 at ~7, ~20.1 at 20: the same ~0.45 ms a row, a floor ~3.5 ms higher. The 27B's 16.05 GB of weights read at 1,456 GB/s are 11 ms of it. A replayed step's graph call was 17.7 ms of its 19.5 (r54) | open: the step's fixed cost (findings 59, 60): the host's work between and inside steps |
 
 ## Against OpenRouter (ceilings, 16k context)
 
