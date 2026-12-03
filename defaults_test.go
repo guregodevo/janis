@@ -126,13 +126,13 @@ func TestTheStreamsFollowTheMemoryLeftBesideTheWeights(t *testing.T) {
 }
 
 // THE TOKEN BUDGET IS THE DEVICE'S ROOM FOR KEYS AND VALUES: the 27B on an
-// RTX 5090 (33.7 GB as ggml reads it, 16.05 GB of weights) holds ~104k
-// tokens, the most 8 agents held without failing a step (r90); none on the
-// CPU, for a dense model, or with no room left.
+// RTX 5090 (33.7 GB as ggml reads it, 16.05 GB of weights) holds ~69k
+// tokens, three copies of each (r92); none on the CPU, for a dense model,
+// or with no room left.
 func TestTheTokenBudgetIsTheDevicesRoomForKeysAndValues(t *testing.T) {
 	q27 := qwen.Config{Layers: 64, FullAttnInterval: 4, NKVHeads: 4, HeadDim: 256}
-	if got := defaultTokenBudget(arch{deltaNet: true}, q27, 33.7e9, 16054541349); got < 100000 || got > 108000 {
-		t.Errorf("the 27B on an RTX 5090: %d tokens, want ~104k", got)
+	if got := defaultTokenBudget(arch{deltaNet: true}, q27, 33.7e9, 16054541349); got < 67000 || got > 72000 {
+		t.Errorf("the 27B on an RTX 5090: %d tokens, want ~69k", got)
 	}
 	for _, c := range []struct {
 		name            string

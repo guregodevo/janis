@@ -243,12 +243,13 @@ const workingBytes = 4e9
 
 // defaultTokenBudget is the tokens the device holds for a model of
 // architecture a beside its weights and workingBytes: a token's keys and
-// values in the full attention layers, twice (a conversation's caches and
-// the batch's pools they are stacked into). The 27B on an RTX 5090: 104k.
-// 8 agents of conversations of 10k to 26k tokens, at 8 and 6 streams, held
-// more and failed a step (14 and 5 errors), at 4 held at most ~104k and
-// failed none (r90). 0 where it was not measured: other architectures, the
-// CPU.
+// values in the full attention layers, three times (a conversation's
+// caches, the batch's results while it stacks them, and the pools they are
+// stacked into). The 27B on an RTX 5090: 69k. 8 agents of conversations of
+// 10k to 26k tokens, at 8 and 6 streams, failed steps (14 and 5 errors, r90);
+// with twice (104k) 3 errors were left (r92): 8 conversations of ~10k joined
+// together, and stacking them asked for 7.1 GB of results. 0 where it was
+// not measured: other architectures, the CPU.
 func defaultTokenBudget(a arch, cfg qwen.Config, device, weights int64) int {
 	if !a.deltaNet || device <= 0 || cfg.FullAttnInterval <= 0 || cfg.NKVHeads <= 0 || cfg.HeadDim <= 0 {
 		return 0
@@ -259,7 +260,7 @@ func defaultTokenBudget(a arch, cfg qwen.Config, device, weights int64) int {
 	if perToken <= 0 || left <= 0 {
 		return 0
 	}
-	return int(left / (2 * perToken))
+	return int(left / (3 * perToken))
 }
 
 // resolveTokenBudget sets tokenBudget when a model opens, unless
