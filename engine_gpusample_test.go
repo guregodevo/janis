@@ -3,6 +3,7 @@
 package llm
 
 import (
+	"fmt"
 	"testing"
 
 	"github.com/guregodevo/janis/engine"
@@ -69,4 +70,35 @@ func TestRepliesDrawnOnTheDeviceAreTheRepliesDrawnOnTheHost(t *testing.T) {
 		}
 	}
 	t.Logf("steps drawn on the device %v; prompt 0: %q", steps, out["device, launched ahead"][0])
+}
+
+// TWENTY REPLIES LAUNCHED AHEAD FINISH AS THE HOST'S DO: the server's burst
+// on the engine (r93b: janis aborted finishing a reply, its row's stacked
+// state freed). 20 prompts of different lengths, up to 600 tokens, rows
+// ending one after another, finished as the server finishes them: the
+// replies the host draws, and no crash.
+//
+//	JANIS_BATCH_E2E=1 go test -tags ggml . -run TwentyReplies -v
+func TestTwentyRepliesLaunchedAheadFinishAsTheHostsDo(t *testing.T) {
+	var prompts [][]Message
+	for i := 0; i < 20; i++ {
+		prompts = append(prompts, userPrompt(fmt.Sprintf("Request %d. Write %d sentences about the sea and a lighthouse.", i, 2+i%9)))
+	}
+	opts := Options{Temp: 1, TopP: 0.95, TopK: 20, MaxTokens: 600, Seed: 7}
+	out := map[bool][]string{}
+	for _, pipe := range []bool{false, true} {
+		t.Run(map[bool]string{false: "host", true: "launched ahead"}[pipe], func(t *testing.T) {
+			defer ggml.SetGPUSample(ggml.SetGPUSample(pipe))
+			old := engine.GPUPipe
+			engine.GPUPipe = pipe
+			defer func() { engine.GPUPipe = old }()
+			e := batchEngine(t, len(prompts))
+			out[pipe] = decodeTogether(t, e, prompts, opts)
+		})
+	}
+	for i := range prompts {
+		if out[true][i] != out[false][i] {
+			t.Errorf("prompt %d: launched ahead %d bytes, the host %d", i, len(out[true][i]), len(out[false][i]))
+		}
+	}
 }
