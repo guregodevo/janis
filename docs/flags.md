@@ -10,6 +10,7 @@ Numbers: Qwen3.8-27B 4-bit on an RTX 5090 unless the row names Inkling 2 Mini; f
 |---|---|---|
 | The device | the GPU when the CUDA library (`libggml-cuda`) finds one, else the CPU | `JANIS_GGML_DEVICE=cpu` keeps the CPU; `=gpu` tries Metal as well |
 | The streams decoded together | on a GPU, for an architecture measured batching: the memory left beside the weights over a stream's share, measured on an RTX 5090 (the 27B 20, Inkling 2 Mini 40; finding 104); 1 elsewhere | `JANIS_PARALLEL=N` |
+| The tokens the replies decoding together hold (`JANIS_TOKEN_BUDGET=N`, `0` off) | on a GPU, the delta net architecture: the device's memory less the weights and 4 GB, over a token's keys and values three times (~69k for the 27B on an RTX 5090); a request past it waits for a reply to end (finding 106) | `JANIS_TOKEN_BUDGET=N` |
 | The fast paths below | by the model's architecture and the streams (`defaults.go` `fastPaths`) | `JANIS_<NAME>=0` or a value |
 
 ## Qwen3.5 family and the ggml backend

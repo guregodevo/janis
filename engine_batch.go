@@ -67,6 +67,17 @@ type residentLogger interface{ LogResident(after string) }
 // ErrNoSlot is BeginChat's answer when every slot holds a reply.
 var ErrNoSlot = errors.New("llm: every slot holds a reply")
 
+// tokensHeld is what the busy slots hold against tokenBudget.
+func (e *Engine) tokensHeld() int {
+	n := 0
+	for i, busy := range e.slotBusy {
+		if busy {
+			n += e.slotTokens[i]
+		}
+	}
+	return n
+}
+
 // ErrNoRoom is BeginChat's answer when a prompt's prefill found no room on
 // the device. Only that prompt's slot is dropped: the replies decoding keep
 // their rows, and the prompt can begin again once one of them ends. Four
@@ -139,6 +150,7 @@ func (e *Engine) slotSessions() {
 	n := e.Slots()
 	e.slots = make([]*qwen.Session, n)
 	e.slotBusy = make([]bool, n)
+	e.slotTokens = make([]int, n)
 	e.slotUsed = make([]int, n)
 	newSession := e.newSlotSession()
 	e.slots[0] = e.session
@@ -297,7 +309,17 @@ func (e *Engine) BeginChat(msgs []Message, opts Options, onDelta func(string)) (
 	if slot < 0 {
 		return nil, ErrNoSlot
 	}
+	need := len(ids) + maxTok
+	if held := e.tokensHeld(); tokenBudget > 0 && held > 0 && held+need > tokenBudget {
+		// Beside the replies decoding, this one's tokens would pass what
+		// the device holds: it waits for one of them to end, as a prompt
+		// whose prefill found no room does.
+		return nil, fmt.Errorf("%w: %d tokens beside %d, a budget of %d", ErrNoRoom, need, held, tokenBudget)
+	}
 	g, err := e.beginSlotOrNoRoom(slot, ids, maxTok, p)
+	if err == nil && g != nil {
+		e.slotTokens[slot] = need
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -518,6 +540,7 @@ func (e *Engine) packSlots(rs []Reply) {
 			return
 		}
 		e.slotBusy[free], e.slotBusy[last] = true, false
+		e.slotTokens[free], e.slotTokens[last] = e.slotTokens[last], 0
 		e.slotUsed[free], e.slotUsed[last] = e.slotUsed[last], e.slotUsed[free]
 		for _, r := range rs {
 			if c := r.(*chatGen); c.slot == last {
@@ -555,6 +578,7 @@ func (e *Engine) ResetSessions() {
 	}
 	for i := range e.slotBusy {
 		e.slotBusy[i] = false
+		e.slotTokens[i] = 0
 	}
 	e.slotStep = nil
 	if sw, ok := e.bk.(engine.Sweeper); ok {
@@ -583,5 +607,6 @@ func (e *Engine) finishSlot(c *chatGen) []int32 {
 		e.slotStats.add("settle", time.Since(t))
 	}
 	e.slotBusy[c.slot] = false
+	e.slotTokens[c.slot] = 0
 	return c.g.Finish()
 }
