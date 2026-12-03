@@ -28,7 +28,7 @@ var parallel = envInt("MEMDOORLLM_PARALLEL", 1)
 // Qwen3.5, and Inkling 2 on pooled rows (fixedRowsOn).
 var fixedRows = envvar.Getenv("MEMDOORLLM_FIXED_ROWS") == "1"
 
-// prefillSlice (MEMDOORLLM_PREFILL_SLICE=N, on fixed or moving rows) reads a prompt N
+// prefillSlice (MEMDOORLLM_PREFILL_SLICE=N, on fixed rows) reads a prompt N
 // tokens at a time and decodes a step of the running replies between the
 // slices: a prompt of the 27B stopped every stream for its ~400 ms on an
 // RTX 5090, 0.54 s at an arrival against vLLM's 0.17, which reads prompt
@@ -384,18 +384,15 @@ func (e *Engine) beginSlot(slot int, ids []int32, maxTok int, p qwen.SampleParam
 	}
 	t = time.Now()
 	var g *qwen.Gen
-	// On moving rows too: the running replies' stacks are not touched while
-	// this slot's prompt is read, so they decode between its slices as on
-	// fixed rows.
-	if prefillSlice > 0 && e.q35 != nil && (e.fixedRowsOn() || (engine.MoveRows && e.Slots() > 1)) {
-		s := e.slots[slot]
-		chunk, between := s.PrefillChunk, s.BetweenChunks
-		s.PrefillChunk, s.BetweenChunks = prefillSlice, e.stepBetween
-		e.stepsBetween = 0
-		defer func() { s.PrefillChunk, s.BetweenChunks = chunk, between }()
-	}
 	if e.fixedRowsOn() || (beginLate && e.q35 != nil && e.Slots() > 1) {
-		g = e.slots[slot].BeginLate(e.bk, ids, maxTok, p) // the last token in the next step
+		s := e.slots[slot]
+		if prefillSlice > 0 && e.q35 != nil && e.fixedRowsOn() {
+			chunk, between := s.PrefillChunk, s.BetweenChunks
+			s.PrefillChunk, s.BetweenChunks = prefillSlice, e.stepBetween
+			e.stepsBetween = 0
+			defer func() { s.PrefillChunk, s.BetweenChunks = chunk, between }()
+		}
+		g = s.BeginLate(e.bk, ids, maxTok, p) // the last token in the next step
 	} else {
 		g = e.slots[slot].Begin(e.bk, ids, maxTok, p)
 	}
