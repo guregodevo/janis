@@ -2,7 +2,11 @@
 
 package qwen35
 
-import "testing"
+import (
+	"testing"
+
+	"github.com/guregodevo/janis/ggml"
+)
 
 // JANIS_PASS_MARK=1: THE MARK ONE TOKEN SHORT OF A PROMPT'S END, KEPT INSIDE
 // THE PROMPT'S FORWARD, on ggml: the delta net's prompt op runs the rows
@@ -12,5 +16,7 @@ import "testing"
 func TestTheMarkKeptInsideThePromptsForwardGivesTheNextTurn(t *testing.T) {
 	b, m := ggmlModel(t)
 	defer b.Close()
+	ops := ggml.GDNFused()
 	checkPassMark(t, b, m)
+	t.Logf("prompt's logits: %d fused delta net ops built (prompt op patched: %v)", ggml.GDNFused()-ops, b.GDNPrompts())
 }
