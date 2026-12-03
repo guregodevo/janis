@@ -11,7 +11,7 @@ import (
 
 // passMarkTurns is a conversation's first turn, then a second prompt that
 // parts from it one token short of the first prompt's end, as on sets
-// JANIS_PASS_MARK: how many forwards the first turn ran, the second
+// JANIS_PASS_MARK: how many forwards read the first prompt, the second
 // prompt's tokens forwarded, the reply, the second prompt's logits, the
 // first prompt's and the session's marks.
 func passMarkTurns(b engine.Backend, m *Model, n int, on bool) (forwards, second int, reply []int32, logits, firstLogits []float32, marks string) {
@@ -25,6 +25,9 @@ func passMarkTurns(b engine.Backend, m *Model, n int, on bool) (forwards, second
 	f := s.Forward
 	var tokens []int
 	s.Forward = func(b engine.Backend, x engine.Tensor, k, offset int, caches []qwen.LayerCache) engine.Tensor {
+		if offset < n {
+			forwards++ // a forward of the first prompt's rows; the reply's steps come after
+		}
 		tokens = append(tokens, k)
 		out := f(b, x, k, offset, caches)
 		if offset+k == n && firstLogits == nil {
@@ -33,7 +36,6 @@ func passMarkTurns(b engine.Backend, m *Model, n int, on bool) (forwards, second
 		return out
 	}
 	reply = s.Generate(b, first, 4, qwen.SampleParams{})
-	forwards = len(tokens)
 	tokens = nil
 	logits = s.Prefill(b, next, nil)
 	for _, k := range tokens {
@@ -51,7 +53,7 @@ func checkPassMark(t *testing.T, b engine.Backend, m *Model) {
 		offF, offSecond, offReply, offLogits, offFirst, offMarks := passMarkTurns(b, m, n, false)
 		onF, onSecond, onReply, onLogits, onFirst, onMarks := passMarkTurns(b, m, n, true)
 		if onF != offF-1 {
-			t.Fatalf("%d tokens: the first turn ran %d forwards with the mark inside, %d without; want one fewer", n, onF, offF)
+			t.Fatalf("%d tokens: the first prompt took %d forwards with the mark inside, %d without; want one fewer", n, onF, offF)
 		}
 		if onSecond != 3 || offSecond != 3 || onMarks != offMarks {
 			t.Fatalf("%d tokens: the second prompt forwarded %d tokens (%d without), marks %s (%s without); want 3 from the mark at %d", n, onSecond, offSecond, onMarks, offMarks, n-1)
