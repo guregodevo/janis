@@ -249,6 +249,7 @@ The same sweep on both servers, on the same box: N requests at once, 1,100-word 
 | main bb2099d, no flag set (#131), both servers on host 192.234.50.233, alternating (r50) | 20 | 559.4 (559.1, 559.6) | 750.1 (750.2, 749.9) | 75% |
 | main 88f3782 (#142–#147), no flag set, the same host as the row above, alternating (r61) | 20 | 658.5 (661.3, 655.6) | 798.6 (800.3, 796.9) | 82% |
 | the same (r61) | 6 | 296.7 | 380.5 | 78% |
+| main with #155–#159 (the prompt's kernels and host time), no flag set, the same machine as r61, another day; vLLM not run again (r79) | 20 | 654.6 (645.1 without `JANIS_GGML_EMBED_ROWS`) | (798.6, r61) | ~82% |
 
 The three rows before the last three are on another host than vLLM's (principle 2.11): their share is an estimate. The last three rows are both servers on one host, one day; the last two after #142–#147.
 
@@ -264,16 +265,19 @@ Requests arriving one at a time: 20 requests, one every 1.5 s, ~1,100-token prom
 | main bb2099d, no flag set, the same host as vLLM, alternating (r50) | 248.4 (249.3, 247.4) | 0.67 s | 0.66–0.76 s | 284.3 tok/s (284.3, 284.2), 0.37 s, 0.18 s |
 | main 88f3782 (#142–#147), no flag set, the same host as vLLM, alternating (r61) | 262.7 (262.5, 262.8) | 0.55–0.57 s | 0.54 s | 285.8 tok/s (285.9, 285.7), 0.34 s, 0.17 s |
 | the same, 12 requests (r61) | 228.9 | 0.51 s | 0.49 s | 258.2 tok/s, 0.34 s, 0.17 s |
+| main with #155–#159, no flag set, the same machine as r61, another day (r79) | 262.0 / 260.3 | 0.53–0.54 s | 0.51–0.52 s | (285.8 tok/s, r61): ~91% |
 
 | Measure | janis | vLLM |
 |---|---|---|
 | Prefill kernels, by kernel name | 365.8 ms (finding 51) | 265.4 ms |
 | Steady decode, 20 rows | 24.1–24.3 ms a step with `JANIS_GGML_TOPK=84` (r47); 25.5 before | about 20 ms (derived from its run) |
-| One prefill after a warm-up | 434–473 ms, ~1,100 tokens (r47); 410 ms, 1,118 tokens (r21, another host) | 324 ms, 1,170 tokens (r13) |
+| One prefill after a warm-up | 434–473 ms, ~1,100 tokens (r47); 410 ms, 1,118 tokens (r21, another host); 373.1 ms, 1,113 tokens, alone on the host (r69); 340–341 ms, 1,118 tokens, with #155–#159 (r79) | 324 ms, 1,170 tokens (r13); 314.8 ms, 1,165 tokens, alone on the host (r69) |
 | Slowest first token, 20 streams | 9.2–9.4 s (r47); 10.1 s before | 6.4 s |
 | Memory, 20 streams | 27.5 GB peak with `HOST_MARKS` | `--gpu-memory-utilization 0.92` |
 
 What each flag did is in #113 and findings 42–54.
+
+#155–#159 took one prompt from 373 to 341 ms (findings 97–102); each gained 0.3–3% in a burst of 20 against itself on one host, and the loads on the machine of r61 are where r61 left them: 654.6 against 658.5 tok/s in a burst, 262.0 / 260.3 against 262.7 staggered (r79). The instances on that machine differ in CPU from run to run (EPYC 9474F, 9655, 9755), so loads compare within a run, not across runs. At 20 streams a run is mostly decode steps: the gap to vLLM is the step, 24.1–24.3 ms against about 20.
 
 ## Findings
 
@@ -460,11 +464,12 @@ Measured on 1× RTX 5090, ~1,400-token prompts (2026-11-29):
 | 5 | Experts split across GPUs | bandwidth and memory add up |
 | 6 | Qwen3.8-27B: more streams on a 32 GB card (finding 37, #95) | done opt-in (`JANIS_MOVE_ROWS=1`): 20 streams 346.4 tok/s against 309.9 at 12 off, the same box; on by default once a second host agrees; 24 streams |
 | 7 | Repack the weights at load (finding 38) | no ~26 s first request, no ~30 GB peak |
-| 8 | Prefill to vLLM's: layout 6 (#124) and zero states on the device (#122) done, 434–473 ms a 1,100-token prompt (r47); flash attention for prompt chunks (finding 51: 13.9 against 2.4 ms); where the ~100–200 ms beyond the graph's compute goes (finding 77) | 324 ms a 1,170-token prompt |
+| 8 | Prefill to vLLM's: layout 6 (#124), zero states on the device (#122), flash attention for prompt chunks (#155), vLLM's prefill conv (#156), llama.cpp's chunked delta net (#157), the end mark inside the forward (#158) and the embedding on the device (#159) done: 340–341 ms a 1,118-token prompt (r79). Left: the kernels (320 against 305 ms, r74 and r69: f32 elementwise 12 against 4 ms, copies 11 against 0), the graph's build and allocation on the host | 315 ms a 1,165-token prompt (r69) |
+| 8a | The decode step at 20 rows: 24.1–24.3 ms against vLLM's about 20 (r47): what a burst of 20 is made of | vLLM's step, then its 798.6 tok/s |
 | 9 | ggml-cuda's pool of temporaries (finding 47) | give it back after a burst, or bound it |
 | 10 | The host's work between decode steps (findings 59, 60): the logits read done (`JANIS_GGML_TOPK`, #125, −0.7 ms a step) | the GPU busy as vLLM's: ~4.3 ms a step |
 | 12 | One kernel for a decode step's convolution: done opt-in (`JANIS_GGML_CONV_UPDATE=1`, finding 78), −0.95 ms a step; it addresses states by slot, as vLLM does: a slot pool would let a join write one row and move none (item 1c) | vLLM's `_causal_conv1d_update` 0.15 ms a step |
-| 11 | Defaults resolved from the host (`docs/flags.md`): done for the Qwen3.5 family on CUDA (finding 79); `JANIS_MOVE_ROWS` on from 2 streams (finding 87), `JANIS_HOST_MARKS` with it (finding 91); other GPUs than the RTX 5090; Inkling's flags | every measured fast path on where it was measured |
+| 11 | Defaults resolved from the host (`docs/flags.md`): done for the Qwen3.5 family on CUDA (finding 79); `JANIS_MOVE_ROWS` on from 2 streams (finding 87), `JANIS_HOST_MARKS` with it (finding 91); other GPUs than the RTX 5090; Inkling's seven opt-in flags, measured one at a time against the README's set (r78, 2026-12-03) | every measured fast path on where it was measured |
 
 ## Operating notes
 
