@@ -380,7 +380,7 @@ func (d *BatchDecoder) same(caches [][]qwen.LayerCache) bool {
 // nil with nothing computed when the stacks cannot be the step's as they
 // are.
 func (d *BatchDecoder) record(b engine.Backend, toks []int32, offsets []int, caches [][]qwen.LayerCache, on []bool, first bool) []float32 {
-	if d.off || len(caches) < 2 {
+	if d.off {
 		return nil
 	}
 	rp, ok := b.(engine.BatchStepReplayer)
