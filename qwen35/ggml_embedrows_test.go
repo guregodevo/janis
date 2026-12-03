@@ -11,11 +11,11 @@ import (
 	"github.com/guregodevo/memdoorllm/qwen"
 )
 
-// JANIS_GGML_EMBED_ROWS=1: A PROMPT'S TOKENS LOOKED UP ON THE DEVICE GIVE
+// MEMDOORLLM_GGML_EMBED_ROWS=1: A PROMPT'S TOKENS LOOKED UP ON THE DEVICE GIVE
 // THE NEXT TOKEN THE HOST'S ROWS GAVE, on ggml, and the size of the table's
 // Q4_1 repack it keeps beside the packed table.
 //
-//	JANIS_BATCH_E2E=1 go test -tags ggml ./qwen35 -run LookedUpOnTheDevice -v
+//	MEMDOORLLM_BATCH_E2E=1 go test -tags ggml ./qwen35 -run LookedUpOnTheDevice -v
 func TestAPromptsTokensLookedUpOnTheDeviceGiveTheNextToken(t *testing.T) {
 	b, m := ggmlModel(t)
 	defer b.Close()

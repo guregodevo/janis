@@ -15,7 +15,7 @@ import (
 )
 
 // editsFormat names a file SaveEdits writes, in its metadata.
-const editsFormat = "janis-edits"
+const editsFormat = "memdoorllm-edits"
 
 // paramLister is a model whose weights an edit may replace in place.
 type paramLister interface {

@@ -1,8 +1,8 @@
 package qwen35
 
 import (
+	"github.com/guregodevo/memdoorllm/envvar"
 	"math"
-	"os"
 	"strconv"
 
 	"github.com/guregodevo/memdoorllm/engine"
@@ -170,22 +170,22 @@ func (a *Attention) attendRows(b engine.Backend, ra engine.RowAttention, q, k, v
 	return b.Reshape(b.Transpose(out, 0, 2, 1, 3), 1, B, a.NHeads*a.HeadDim)
 }
 
-// poolByHint (JANIS_POOL_HINT=1) sizes a new pool for the length each
+// poolByHint (MEMDOORLLM_POOL_HINT=1) sizes a new pool for the length each
 // row's reply reaches, when told (qwen.KVCache.WillReach). Off unless set:
 // on moving rows it measured no gain and 0.7 GB more at 20 streams of the
 // 27B (r64: 656.2 / 654.7 against 653.6 tok/s, peak 26.5 against 25.8 GB);
 // fixed rows give a pool room when a reply reaches past it
 // (qwen.GrowPools).
-var poolByHint = os.Getenv("JANIS_POOL_HINT") == "1"
+var poolByHint = envvar.Getenv("MEMDOORLLM_POOL_HINT") == "1"
 
 // poolSpare is the room a new pool has past its longest row, in tokens
-// (JANIS_POOL_SPARE, 512 unset): a pool is made again, its rows copied,
+// (MEMDOORLLM_POOL_SPARE, 512 unset): a pool is made again, its rows copied,
 // when a row fills it.
 // PoolSpare is poolSpare, for the engine that grows a pool.
 func PoolSpare() int { return poolSpare() }
 
 func poolSpare() int {
-	if n, err := strconv.Atoi(os.Getenv("JANIS_POOL_SPARE")); err == nil && n > 0 {
+	if n, err := strconv.Atoi(envvar.Getenv("MEMDOORLLM_POOL_SPARE")); err == nil && n > 0 {
 		return n
 	}
 	return 512

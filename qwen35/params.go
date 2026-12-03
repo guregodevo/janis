@@ -11,7 +11,7 @@ import (
 // embedding is not one (its table is read by row, not multiplied), nor is
 // A_log: the model keeps -exp(A_log), folded at load.
 //
-// Projections loaded as one layer (JANIS_FUSE_PROJ=1) are not listed:
+// Projections loaded as one layer (MEMDOORLLM_FUSE_PROJ=1) are not listed:
 // an edit loads the model without it.
 func (m *Model) Params() []qwen.Param {
 	var ps []qwen.Param

@@ -10,7 +10,7 @@ import "C"
 
 import (
 	"fmt"
-	"os"
+	"github.com/guregodevo/memdoorllm/envvar"
 
 	"github.com/guregodevo/memdoorllm/engine"
 )
@@ -28,7 +28,7 @@ import (
 // v·scores read every row.
 
 // RelPool makes a pool of B rows of room slots (engine.RelRows): the keys
-// as a cache of their type (Q8_0 under JANIS_KV=q8_0), the values f16 and
+// as a cache of their type (Q8_0 under MEMDOORLLM_KV=q8_0), the values f16 and
 // kept tokens innermost, as RelAttendPool multiplies by them.
 func (b *Backend) RelPool(ks, vs []engine.Tensor, at, room int) (engine.Tensor, engine.Tensor) {
 	B := len(ks)
@@ -117,7 +117,7 @@ func (b *Backend) RelAttendPool(q, kp, vp, rel, relProj, sinks, idx, hidden engi
 	per := H / G
 	n := to - from
 	zero := b.zeroSinks(H)
-	f32read := os.Getenv("JANIS_GGML_REL_F32") == "1"
+	f32read := envvar.Getenv("MEMDOORLLM_GGML_REL_F32") == "1"
 	return b.op(engine.F32, []int{B, H, 1, D}, []*tensor{tq, tkp, tvp, tr, tp, proj, tsk, ti, th, zero}, func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor {
 		cn, cH, cG, cper, cD, cB := C.int64_t(n), C.int64_t(H), C.int64_t(G), C.int64_t(per), C.int64_t(D), C.int64_t(B)
 		// The slots from.. of every row: the keys ne (D, n, G, B), the

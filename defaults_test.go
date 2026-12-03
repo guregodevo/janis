@@ -18,8 +18,8 @@ import (
 // for another family.
 func TestTheFastPathsAreOnByDefaultOnlyWhereTheyWereMeasuredBetter(t *testing.T) {
 	base := map[string]string{
-		"JANIS_PARALLEL_SAMPLE": "1", "JANIS_GGML_GQA_ROWS": "1", "JANIS_FUSE_PROJ": "1", "JANIS_GGML_GDN_INPLACE": "1",
-		"JANIS_GGML_FEWER_COPIES": "1", "JANIS_GGML_CONV_UPDATE": "1", "JANIS_GGML_GDN_FUSE": "1", "JANIS_GGML_GDN_PROMPT": "1", "JANIS_GGML_FLASH_PROMPT": "1", "JANIS_GGML_GDN_MMA": "1", "JANIS_PASS_MARK": "1", "JANIS_GGML_EMBED_ROWS": "1", "JANIS_GGML_GDN_TILES": "6", "JANIS_GGML_TOPK": "84",
+		"MEMDOORLLM_PARALLEL_SAMPLE": "1", "MEMDOORLLM_GGML_GQA_ROWS": "1", "MEMDOORLLM_FUSE_PROJ": "1", "MEMDOORLLM_GGML_GDN_INPLACE": "1",
+		"MEMDOORLLM_GGML_FEWER_COPIES": "1", "MEMDOORLLM_GGML_CONV_UPDATE": "1", "MEMDOORLLM_GGML_GDN_FUSE": "1", "MEMDOORLLM_GGML_GDN_PROMPT": "1", "MEMDOORLLM_GGML_FLASH_PROMPT": "1", "MEMDOORLLM_GGML_GDN_MMA": "1", "MEMDOORLLM_PASS_MARK": "1", "MEMDOORLLM_GGML_EMBED_ROWS": "1", "MEMDOORLLM_GGML_GDN_TILES": "6", "MEMDOORLLM_GGML_TOPK": "84",
 	}
 	with := func(extra map[string]string) map[string]string {
 		m := map[string]string{}
@@ -39,13 +39,13 @@ func TestTheFastPathsAreOnByDefaultOnlyWhereTheyWereMeasuredBetter(t *testing.T)
 		want     map[string]string
 	}{
 		{true, deltaNet, 1, with(nil)},
-		{true, deltaNet, 2, with(map[string]string{"JANIS_MOVE_ROWS": "1", "JANIS_HOST_MARKS": "1"})},
-		{true, deltaNet, 12, with(map[string]string{"JANIS_PREFILL_ALL": "6", "JANIS_MOVE_ROWS": "1", "JANIS_HOST_MARKS": "1"})},
-		{true, deltaNet, 20, with(map[string]string{"JANIS_PREFILL_ALL": "6", "JANIS_MOVE_ROWS": "1", "JANIS_HOST_MARKS": "1"})},
+		{true, deltaNet, 2, with(map[string]string{"MEMDOORLLM_MOVE_ROWS": "1", "MEMDOORLLM_HOST_MARKS": "1"})},
+		{true, deltaNet, 12, with(map[string]string{"MEMDOORLLM_PREFILL_ALL": "6", "MEMDOORLLM_MOVE_ROWS": "1", "MEMDOORLLM_HOST_MARKS": "1"})},
+		{true, deltaNet, 20, with(map[string]string{"MEMDOORLLM_PREFILL_ALL": "6", "MEMDOORLLM_MOVE_ROWS": "1", "MEMDOORLLM_HOST_MARKS": "1"})},
 		{false, deltaNet, 20, map[string]string{}},
-		{true, inkling, 1, map[string]string{"JANIS_GGML_FLATCONV": "1", "JANIS_GGML_SHORTDOTS": "1", "JANIS_GGML_MXFP8": "q8_0"}},
-		{true, inkling, 40, map[string]string{"JANIS_GGML_FLATCONV": "1", "JANIS_GGML_SHORTDOTS": "1", "JANIS_GGML_MXFP8": "q8_0",
-			"JANIS_INKLING_ROWS": "1", "JANIS_FIXED_ROWS": "1", "JANIS_INKLING_HOST_MARKS": "1", "JANIS_PARALLEL_SAMPLE": "1"}},
+		{true, inkling, 1, map[string]string{"MEMDOORLLM_GGML_FLATCONV": "1", "MEMDOORLLM_GGML_SHORTDOTS": "1", "MEMDOORLLM_GGML_MXFP8": "q8_0"}},
+		{true, inkling, 40, map[string]string{"MEMDOORLLM_GGML_FLATCONV": "1", "MEMDOORLLM_GGML_SHORTDOTS": "1", "MEMDOORLLM_GGML_MXFP8": "q8_0",
+			"MEMDOORLLM_INKLING_ROWS": "1", "MEMDOORLLM_FIXED_ROWS": "1", "MEMDOORLLM_INKLING_HOST_MARKS": "1", "MEMDOORLLM_PARALLEL_SAMPLE": "1"}},
 		{false, inkling, 40, map[string]string{}},
 		{true, dense, 20, map[string]string{}},
 	} {
@@ -55,10 +55,10 @@ func TestTheFastPathsAreOnByDefaultOnlyWhereTheyWereMeasuredBetter(t *testing.T)
 	}
 }
 
-// AN ENV VAR SET DECIDES ITS FAST PATH: JANIS_GGML_TOPK=0 and
-// JANIS_PREFILL_ALL=2 set, their defaults are not applied; the others are.
+// AN ENV VAR SET DECIDES ITS FAST PATH: MEMDOORLLM_GGML_TOPK=0 and
+// MEMDOORLLM_PREFILL_ALL=2 set, their defaults are not applied; the others are.
 func TestAnEnvVarSetDecidesItsFastPath(t *testing.T) {
-	env := map[string]string{"JANIS_GGML_TOPK": "0", "JANIS_PREFILL_ALL": "2"}
+	env := map[string]string{"MEMDOORLLM_GGML_TOPK": "0", "MEMDOORLLM_PREFILL_ALL": "2"}
 	lookup := func(k string) (string, bool) { v, ok := env[k]; return v, ok }
 	got := unsetFastPaths(defaultFastPaths(true, arch{deltaNet: true}, 20), lookup)
 	for k := range env {
@@ -66,7 +66,7 @@ func TestAnEnvVarSetDecidesItsFastPath(t *testing.T) {
 			t.Errorf("%s is set, its default was applied", k)
 		}
 	}
-	if got["JANIS_MOVE_ROWS"] != "1" || got["JANIS_GGML_CONV_UPDATE"] != "1" {
+	if got["MEMDOORLLM_MOVE_ROWS"] != "1" || got["MEMDOORLLM_GGML_CONV_UPDATE"] != "1" {
 		t.Errorf("the defaults of unset vars: %v", got)
 	}
 }

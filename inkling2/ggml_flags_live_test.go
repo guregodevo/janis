@@ -3,8 +3,8 @@
 package inkling2
 
 import (
+	"github.com/guregodevo/memdoorllm/envvar"
 	"math"
-	"os"
 	"path/filepath"
 	"runtime"
 	"testing"
@@ -17,16 +17,16 @@ import (
 // INKLING 2 MINI'S OPT-IN FAST PATHS MOVE THE NEXT TOKEN BY THIS MUCH.
 //
 // The published model on ggml: prompts of 300 and 1,100 tokens prefilled
-// with no flag, then with JANIS_GGML_FLATCONV=1, JANIS_GGML_SHORTDOTS=1 and
+// with no flag, then with MEMDOORLLM_GGML_FLATCONV=1, MEMDOORLLM_GGML_SHORTDOTS=1 and
 // both (read at each call: the same weights), then on weights loaded with
-// JANIS_GGML_MXFP8=q8_0, alone and with the other two. Each against no flag:
+// MEMDOORLLM_GGML_MXFP8=q8_0, alone and with the other two. Each against no flag:
 // the next token's KL and whether its top token stays. A quality figure for
 // each flag's row in docs/flags.md; FLATCONV is meant to be the same bits.
 //
-//	JANIS_INKLING_E2E=1 JANIS_GGML_DEVICE=gpu go test -tags ggml ./inkling2 -run OptInFastPaths -v
+//	MEMDOORLLM_INKLING_E2E=1 MEMDOORLLM_GGML_DEVICE=gpu go test -tags ggml ./inkling2 -run OptInFastPaths -v
 func TestInklingsOptInFastPathsMoveTheNextToken(t *testing.T) {
-	if os.Getenv("JANIS_INKLING_E2E") != "1" {
-		t.Skip("set JANIS_INKLING_E2E=1 to run (loads Inkling 2 Mini)")
+	if envvar.Getenv("MEMDOORLLM_INKLING_E2E") != "1" {
+		t.Skip("set MEMDOORLLM_INKLING_E2E=1 to run (loads Inkling 2 Mini)")
 	}
 	runtime.LockOSThread()
 	t.Cleanup(runtime.UnlockOSThread)
@@ -62,7 +62,7 @@ func TestInklingsOptInFastPathsMoveTheNextToken(t *testing.T) {
 	}
 	got := map[string]map[int][]float32{}
 	for _, mode := range []string{"", "q8_0"} {
-		t.Setenv("JANIS_GGML_MXFP8", mode)
+		t.Setenv("MEMDOORLLM_GGML_MXFP8", mode)
 		b := ggml.New()
 		st, err := safetensors.OpenModel(dirs[0])
 		if err != nil {
@@ -77,8 +77,8 @@ func TestInklingsOptInFastPathsMoveTheNextToken(t *testing.T) {
 			if a.mxfp8 != mode {
 				continue
 			}
-			set("JANIS_GGML_FLATCONV", a.flatConv)
-			set("JANIS_GGML_SHORTDOTS", a.shortDot)
+			set("MEMDOORLLM_GGML_FLATCONV", a.flatConv)
+			set("MEMDOORLLM_GGML_SHORTDOTS", a.shortDot)
 			got[a.name] = map[int][]float32{}
 			for n, ids := range prompts {
 				got[a.name][n] = m.NewSession().Prefill(b, ids, nil)

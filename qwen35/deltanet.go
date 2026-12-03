@@ -7,8 +7,8 @@
 package qwen35
 
 import (
+	"github.com/guregodevo/memdoorllm/envvar"
 	"math"
-	"os"
 
 	"github.com/guregodevo/memdoorllm/engine"
 	"github.com/guregodevo/memdoorllm/qwen"
@@ -67,14 +67,14 @@ type linearMark struct {
 	later bool
 }
 
-// hostMarks (JANIS_HOST_MARKS=1) keeps a recurrent layer's state at a mark
+// hostMarks (MEMDOORLLM_HOST_MARKS=1) keeps a recurrent layer's state at a mark
 // in host memory: the second copy of the state each conversation holds on
 // the device, 150 MiB for the 27B, read back only when a turn returns to
 // the mark.
-var hostMarks = os.Getenv("JANIS_HOST_MARKS") == "1"
+var hostMarks = envvar.Getenv("MEMDOORLLM_HOST_MARKS") == "1"
 
-// SetHostMarks sets JANIS_HOST_MARKS for the marks made from now on: the
-// default janis resolves at start (janis.Open).
+// SetHostMarks sets MEMDOORLLM_HOST_MARKS for the marks made from now on: the
+// default memdoorllm resolves at start (memdoorllm.Open).
 func SetHostMarks(on bool) { hostMarks = on }
 
 // at is the mark's conv tail and state on the device, made again from host
@@ -135,7 +135,7 @@ func (c *LinearCache) Forget(n int) { delete(c.marks, n) }
 func (c *LinearCache) MarkWithin(n int) { c.within = n }
 
 // MarkToHost moves the mark at the current length to host memory, with
-// JANIS_HOST_MARKS=1 (qwen.HostMarker). Its device tensors are the live
+// MEMDOORLLM_HOST_MARKS=1 (qwen.HostMarker). Its device tensors are the live
 // state's, so they are only let go of, not freed.
 func (c *LinearCache) MarkToHost(b engine.Backend) { c.MarkToHostAt(b, c.steps) }
 
@@ -158,14 +158,14 @@ func (c *LinearCache) MarkToHostAt(b engine.Backend, n int) {
 	c.marks[n] = linearMark{hconv: hconv, hstate: hstate}
 }
 
-// hostMarksLater (JANIS_HOST_MARKS_LATER=1, with JANIS_HOST_MARKS=1) leaves
+// hostMarksLater (MEMDOORLLM_HOST_MARKS_LATER=1, with MEMDOORLLM_HOST_MARKS=1) leaves
 // a prompt's marks on the device at the prompt's end and moves them to
 // host memory between the decode steps that follow, a few layers a step
 // (qwen.MarksToHost): the copy, ~20-45 ms of a 27B prompt at 20 streams on
 // an RTX 5090 (r59), is then not before the reply's first token.
-var hostMarksLater = os.Getenv("JANIS_HOST_MARKS_LATER") == "1"
+var hostMarksLater = envvar.Getenv("MEMDOORLLM_HOST_MARKS_LATER") == "1"
 
-// SetHostMarksLater sets JANIS_HOST_MARKS_LATER for the marks made from now
+// SetHostMarksLater sets MEMDOORLLM_HOST_MARKS_LATER for the marks made from now
 // on and returns the value it replaces.
 func SetHostMarksLater(on bool) bool {
 	old := hostMarksLater
@@ -358,7 +358,7 @@ func (d *GatedDeltaNet) Forward(b engine.Backend, x engine.Tensor, cache *Linear
 }
 
 // promptOutputFused reports whether a prompt's layer output takes the fused
-// op: with the prompt op (JANIS_GGML_GDN_PROMPT), on a backend that says so.
+// op: with the prompt op (MEMDOORLLM_GGML_GDN_PROMPT), on a backend that says so.
 func promptOutputFused(b engine.Backend) bool {
 	p, ok := b.(interface{ GDNPromptOn() bool })
 	return ok && p.GDNPromptOn()
@@ -388,7 +388,7 @@ func (d *GatedDeltaNet) ForwardBatch(b engine.Backend, x engine.Tensor, caches [
 }
 
 // project is the layer's input projections for S rows. With the fused
-// projection (JANIS_FUSE_PROJ=1), whole is it, a and b are cut from it, and
+// projection (MEMDOORLLM_FUSE_PROJ=1), whole is it, a and b are cut from it, and
 // qkv and z are nil: they are cut (d.cut) where a path reads them, so a path
 // that reads them where they lie makes no copy of them.
 func (d *GatedDeltaNet) project(b engine.Backend, x engine.Tensor, S int) (qkv, z, aProj, bProj, whole engine.Tensor) {

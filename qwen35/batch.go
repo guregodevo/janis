@@ -221,7 +221,7 @@ func (d *BatchDecoder) replayed(caches [][]qwen.LayerCache, offsets []int, on []
 // StepCandidates is Step reading each row's candidates, its n most likely
 // tokens and their logits, instead of every logit (qwen.CandidateStepper):
 // when the step replays one recorded with at least k a row
-// (JANIS_GGML_TOPK). ok false, nothing run, otherwise.
+// (MEMDOORLLM_GGML_TOPK). ok false, nothing run, otherwise.
 func (d *BatchDecoder) StepCandidates(b engine.Backend, toks []int32, offsets []int, caches [][]qwen.LayerCache, k int) (ids []int32, vals []float32, n int, ok bool) {
 	if d.step == nil || !d.same(caches) || !d.step.FitsRows(offsets) {
 		return nil, nil, 0, false

@@ -1,4 +1,4 @@
-// Package serve is janis as a server: the OpenAI-compatible endpoints a
+// Package serve is memdoorllm as a server: the OpenAI-compatible endpoints a
 // client such as Memdoor, or any OpenAI SDK, speaks to llama.cpp, Ollama or
 // vLLM — GET /v1/models and POST /v1/chat/completions, streamed or not,
 // with tools. One model is loaded at a time; a request naming another
@@ -19,10 +19,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/guregodevo/memdoorllm/envvar"
 	"io"
 	"log"
 	"net/http"
-	"os"
 	"regexp"
 	"runtime"
 	"runtime/debug"
@@ -51,9 +51,9 @@ type Generator interface {
 // llm.Open; tests inject a fake.
 type Loader func(modelDir string) (Generator, error)
 
-// traceTokens (JANIS_TRACE_TOKENS=1) logs every generated token id and its
+// traceTokens (MEMDOORLLM_TRACE_TOKENS=1) logs every generated token id and its
 // text: what a reply that decodes to nothing was made of.
-var traceTokens = os.Getenv("JANIS_TRACE_TOKENS") == "1"
+var traceTokens = envvar.Getenv("MEMDOORLLM_TRACE_TOKENS") == "1"
 
 // Server serves one engine at a time behind the OpenAI endpoints.
 type Server struct {
@@ -61,7 +61,7 @@ type Server struct {
 	// nothing).
 	Version string
 	// Edit serves the weight-edit endpoints (weights.go): GET and POST
-	// /v1/weights. Off unless janis serve --edit.
+	// /v1/weights. Off unless memdoorllm serve --edit.
 	Edit bool
 	// Grants, when set, has model calls answered only to a grant signed by
 	// the endpoint in front of this server (grant.go). nil: no check.
@@ -83,7 +83,7 @@ type Server struct {
 	logf     func(string, ...any)
 
 	// loaded is name for the handlers off the engine thread: GET /v1/models
-	// answers while a long request holds the engine (janis#19).
+	// answers while a long request holds the engine (memdoorllm#19).
 	loadedMu sync.Mutex
 	loaded   string
 
@@ -130,7 +130,7 @@ func (s *Server) onEngine(f func()) { _ = s.onEngineCtx(context.Background(), f)
 
 // onEngineCtx is onEngine for a request: while f waits for the engine
 // thread, a done ctx (the client gone, the server stopping) takes it out of
-// the queue with ctx.Err(), and f never runs (janis#19). Once f runs, it
+// the queue with ctx.Err(), and f never runs (memdoorllm#19). Once f runs, it
 // runs to its end; f reads ctx to stop early.
 //
 // A panic in f (out of device memory) drops what the engine's sessions
@@ -226,7 +226,7 @@ func (s *Server) handleModels(w http.ResponseWriter, _ *http.Request) {
 	}
 	cards := make([]modelCard, 0, len(installed))
 	for _, m := range installed {
-		cards = append(cards, modelCard{ID: m.Name, Object: "model", Created: time.Now().Unix(), OwnedBy: "janis", ContextLength: contextLength(m.Path)})
+		cards = append(cards, modelCard{ID: m.Name, Object: "model", Created: time.Now().Unix(), OwnedBy: "memdoorllm", ContextLength: contextLength(m.Path)})
 	}
 	// The loaded model first: a client that takes the first listed (a probe,
 	// a default) gets the one that answers now, not a swap to another.
@@ -264,7 +264,7 @@ func (s *Server) ensure(name string) error {
 		return err
 	}
 	if len(installed) == 0 {
-		return fmt.Errorf("no model installed: janis serves the mlx-community models in %s", hostfit.CacheDir())
+		return fmt.Errorf("no model installed: memdoorllm serves the mlx-community models in %s", hostfit.CacheDir())
 	}
 	pick := installed[0]
 	if name != "" {
@@ -429,7 +429,7 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 		created := time.Now().Unix()
 		sm := s.sampling
 		if sm == (sampling{}) {
-			sm = janisSampling
+			sm = memdoorllmSampling
 		}
 		opts := llm.Options{Temp: sm.temp, TopP: sm.topP, TopK: sm.topK, RepeatPenalty: sm.repeatPenalty, ToWindow: true}
 		if req.Temperature != nil {
@@ -573,7 +573,7 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 // delta. A client's idle watchdog gave up on a 27B's edit call after a minute
 // (Memdoor, 2026-10-26); a request queued behind another on a CPU's 8B sent
 // not even its headers for over 10 minutes, and Memdoor asked again (pr-triage
-// on janis#25, 2026-11-12). A comment is bytes on the stream and no event to
+// on memdoorllm#25, 2026-11-12). A comment is bytes on the stream and no event to
 // any SSE client.
 type sseStream struct {
 	w       http.ResponseWriter
@@ -906,7 +906,7 @@ func contentText(raw json.RawMessage) string {
 }
 
 // contentImages is the pictures of an OpenAI content field: the image_url
-// parts that carry their bytes (a data: URL, base64). janis fetches
+// parts that carry their bytes (a data: URL, base64). memdoorllm fetches
 // nothing: a part with an address to fetch is an error.
 func contentImages(raw json.RawMessage) ([][]byte, error) {
 	var parts []struct {
@@ -931,7 +931,7 @@ func contentImages(raw json.RawMessage) ([][]byte, error) {
 		}
 		comma := strings.IndexByte(url, ',')
 		if !strings.HasPrefix(url, "data:") || comma < 0 || !strings.Contains(url[:comma], ";base64") {
-			return nil, fmt.Errorf("an image must be a base64 data: URL; janis fetches no address")
+			return nil, fmt.Errorf("an image must be a base64 data: URL; memdoorllm fetches no address")
 		}
 		data, err := base64.StdEncoding.DecodeString(url[comma+1:])
 		if err != nil {
@@ -1067,7 +1067,7 @@ func (s *Server) handleDecide(w http.ResponseWriter, r *http.Request) {
 		qs = append(qs, q)
 	}
 	// A request cancelled while it waits for the engine or between questions
-	// (the client gone, the server stopping) computes nothing more (janis#19).
+	// (the client gone, the server stopping) computes nothing more (memdoorllm#19).
 	ctx := r.Context()
 	err := s.onEngineCtx(ctx, func() {
 		// A decision client names its own model (jev-latest): the loaded model
@@ -1203,7 +1203,7 @@ func writeCancelled(w http.ResponseWriter) {
 }
 
 func cancelledError() map[string]any {
-	return errorBody(http.StatusServiceUnavailable, "cancelled: janis is stopping or the client left")
+	return errorBody(http.StatusServiceUnavailable, "cancelled: memdoorllm is stopping or the client left")
 }
 
 // chatErrorCode is the status a failed chat is answered with: 503 for a

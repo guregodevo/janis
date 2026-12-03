@@ -38,7 +38,7 @@ type BatchDecoder struct {
 }
 
 // PoolsRows reports whether a batch's rows are pooled
-// (JANIS_INKLING_ROWS=1 on a backend that pools them): its decoder then
+// (MEMDOORLLM_INKLING_ROWS=1 on a backend that pools them): its decoder then
 // keeps a batch's rows while replies come and go (StepOn, fixed rows).
 func (m *Model) PoolsRows() bool { return m.c.rows != nil }
 

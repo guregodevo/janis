@@ -12,7 +12,7 @@ import (
 // is recorded on them at once. Built inside the step, every row was held
 // twice until the step's graph had run (its own copy beside its row of the
 // stack or pool), with the step's new states beside both: 16 conversations
-// of the 27B on a 32 GB card ran out of memory there (janis#95). A layer
+// of the 27B on a 32 GB card ran out of memory there (memdoorllm#95). A layer
 // whose rows are already stacked or pooled in this order is left as it is.
 func (d *BatchDecoder) joinAhead(b engine.Backend, caches [][]qwen.LayerCache, offsets []int) {
 	sw, ok := b.(engine.Sweeper)

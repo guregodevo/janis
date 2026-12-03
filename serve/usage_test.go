@@ -107,12 +107,12 @@ func TestAGrantedCallReportsTheUsageItsReplyCarried(t *testing.T) {
 }
 
 // A REPORT WAITS ON DISK WHILE THE ENDPOINT IS DOWN, across a restart of
-// janis, and is posted once when the endpoint is back.
+// memdoorllm, and is posted once when the endpoint is back.
 func TestAReportSurvivesTheEndpointDownAndARestart(t *testing.T) {
 	in := &intake{secret: []byte("host-secret"), down: true}
 	endpoint := httptest.NewServer(in)
 	defer endpoint.Close()
-	spool := filepath.Join(t.TempDir(), "janis", "spool.jsonl")
+	spool := filepath.Join(t.TempDir(), "memdoorllm", "spool.jsonl")
 
 	first, err := NewReporter(endpoint.URL, in.secret, spool, t.Logf)
 	if err != nil {
@@ -126,7 +126,7 @@ func TestAReportSurvivesTheEndpointDownAndARestart(t *testing.T) {
 		t.Fatalf("with the endpoint down: %d accepted, %d waiting", len(in.reports()), first.Pending())
 	}
 
-	// janis restarts: a new reporter on the same spool. (The first is left
+	// memdoorllm restarts: a new reporter on the same spool. (The first is left
 	// to its retries, as a killed process is not.)
 	first.mu.Lock()
 	first.pending = nil

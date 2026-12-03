@@ -2,15 +2,15 @@ package llm
 
 import (
 	"fmt"
+	"github.com/guregodevo/memdoorllm/envvar"
 	"log"
-	"os"
 	"sort"
 	"strings"
 	"time"
 )
 
 // batchStats is where the batched replies' time goes, logged every
-// statsEvery with JANIS_BATCH_STATS=1: each phase's count and time, the
+// statsEvery with MEMDOORLLM_BATCH_STATS=1: each phase's count and time, the
 // tokens prefilled and decoded, and the steps by how they ran (replay,
 // record, plain) and by batch size. Off, nothing is timed.
 type batchStats struct {
@@ -29,7 +29,7 @@ type phaseStat struct {
 
 const statsEvery = 10 * time.Second
 
-var batchStatsOn = os.Getenv("JANIS_BATCH_STATS") == "1"
+var batchStatsOn = envvar.Getenv("MEMDOORLLM_BATCH_STATS") == "1"
 
 func newBatchStats() *batchStats {
 	if !batchStatsOn {

@@ -1,6 +1,6 @@
 //go:build ggml
 
-// Package ggml is janis's third backend: the engine's tensor interface on
+// Package ggml is memdoorllm's third backend: the engine's tensor interface on
 // ggml, llama.cpp's tensor library, linked from its prebuilt releases
 // (scripts/fetch-ggml.sh). It is what makes a CUDA flavor possible: the same
 // Go code runs on ggml's CPU backend here, and on Metal or CUDA by loading
@@ -34,14 +34,14 @@ package ggml
 #include "ggml-backend.h"
 #include "ggml-cpu.h"
 
-static struct ggml_context * janis_ctx(size_t mem) {
+static struct ggml_context * memdoorllm_ctx(size_t mem) {
 	struct ggml_init_params p = { mem, NULL, true };
 	return ggml_init(p);
 }
-// janis_repack_buft is the CPU backend's weight-repacking buffer type
+// memdoorllm_repack_buft is the CPU backend's weight-repacking buffer type
 // (CPU_REPACK), or NULL: a weight placed in it is laid out once, when it is
 // set, for the tiled int8 matmul kernels of this CPU.
-static ggml_backend_buffer_type_t janis_repack_buft(ggml_backend_t be) {
+static ggml_backend_buffer_type_t memdoorllm_repack_buft(ggml_backend_t be) {
 	ggml_backend_dev_t dev = ggml_backend_get_device(be);
 	if (dev == NULL) return NULL;
 	ggml_backend_reg_t reg = ggml_backend_dev_backend_reg(dev);
@@ -52,28 +52,28 @@ static ggml_backend_buffer_type_t janis_repack_buft(ggml_backend_t be) {
 	}
 	return NULL;
 }
-// janis_dev_free is the free memory of be's device, 0 when it has none to name.
-static int64_t janis_dev_free(ggml_backend_t be) {
+// memdoorllm_dev_free is the free memory of be's device, 0 when it has none to name.
+static int64_t memdoorllm_dev_free(ggml_backend_t be) {
 	ggml_backend_dev_t dev = ggml_backend_get_device(be);
 	if (dev == NULL) return 0;
 	size_t free = 0, total = 0;
 	ggml_backend_dev_memory(dev, &free, &total);
 	return (int64_t) free;
 }
-// janis_dev_total is the memory of be's device, 0 when it has none to name.
-static int64_t janis_dev_total(ggml_backend_t be) {
+// memdoorllm_dev_total is the memory of be's device, 0 when it has none to name.
+static int64_t memdoorllm_dev_total(ggml_backend_t be) {
 	ggml_backend_dev_t dev = ggml_backend_get_device(be);
 	if (dev == NULL) return 0;
 	size_t free = 0, total = 0;
 	ggml_backend_dev_memory(dev, &free, &total);
 	return (int64_t) total;
 }
-static void janis_dequant_q4k(const void * x, float * y, int64_t k) {
+static void memdoorllm_dequant_q4k(const void * x, float * y, int64_t k) {
 	ggml_get_type_traits(GGML_TYPE_Q4_K)->to_float(x, y, k);
 }
-// janis_op_hist writes the graph's node count per op, most frequent first
-// ("MUL_MAT 520 ADD 410 ..."), for JANIS_GGML_TIMING.
-static void janis_op_hist(struct ggml_cgraph * g, char * out, size_t cap) {
+// memdoorllm_op_hist writes the graph's node count per op, most frequent first
+// ("MUL_MAT 520 ADD 410 ..."), for MEMDOORLLM_GGML_TIMING.
+static void memdoorllm_op_hist(struct ggml_cgraph * g, char * out, size_t cap) {
 	int n[GGML_OP_COUNT] = {0};
 	for (int i = 0; i < ggml_graph_n_nodes(g); i++) n[ggml_graph_node(g, i)->op]++;
 	size_t at = 0; out[0] = 0;
@@ -85,17 +85,17 @@ static void janis_op_hist(struct ggml_cgraph * g, char * out, size_t cap) {
 		n[best] = 0;
 	}
 }
-// janis_keep marks t as a result that outlives its graph. A view has no
+// memdoorllm_keep marks t as a result that outlives its graph. A view has no
 // memory of its own: the allocator frees its source once the view's last
 // reader in the graph has run, unless the source is marked too.
-static void janis_keep(struct ggml_tensor * t) {
+static void memdoorllm_keep(struct ggml_tensor * t) {
 	for (; t != NULL; t = t->view_src) ggml_set_output(t);
 }
-// janis_copy_hist writes, for the graph's copy nodes (CPY, CONT), how many
+// memdoorllm_copy_hist writes, for the graph's copy nodes (CPY, CONT), how many
 // there are of each kind: the op, the op of what it copies, the two types
 // and the shape ("CONT<PERMUTE f32>f32 128x16x1x1 48; ..."), for
-// JANIS_GGML_TIMING.
-static void janis_copy_hist(struct ggml_cgraph * g, char * out, size_t cap) {
+// MEMDOORLLM_GGML_TIMING.
+static void memdoorllm_copy_hist(struct ggml_cgraph * g, char * out, size_t cap) {
 	enum { K = 96 };
 	static char key[K][96]; int n[K]; int used = 0;
 	for (int i = 0; i < ggml_graph_n_nodes(g); i++) {
@@ -119,23 +119,23 @@ static void janis_copy_hist(struct ggml_cgraph * g, char * out, size_t cap) {
 		n[best] = 0;
 	}
 }
-static struct ggml_tensor * janis_new(struct ggml_context * c, enum ggml_type t, int64_t ne0, int64_t ne1, int64_t ne2, int64_t ne3) {
+static struct ggml_tensor * memdoorllm_new(struct ggml_context * c, enum ggml_type t, int64_t ne0, int64_t ne1, int64_t ne2, int64_t ne3) {
 	return ggml_new_tensor_4d(c, t, ne0, ne1, ne2, ne3);
 }
-// janis_group_sums is the sums of x (ne in, ...) over each group of gs
+// memdoorllm_group_sums is the sums of x (ne in, ...) over each group of gs
 // inputs: ne (in/gs, ...).
-static struct ggml_tensor * janis_group_sums(struct ggml_context * c, struct ggml_tensor * x, int64_t gs) {
+static struct ggml_tensor * memdoorllm_group_sums(struct ggml_context * c, struct ggml_tensor * x, int64_t gs) {
 	if (!ggml_is_contiguous(x)) x = ggml_cont(c, x);
 	int64_t in = x->ne[0], rest = ggml_nelements(x) / in;
 	struct ggml_tensor * sums = ggml_sum_rows(c, ggml_reshape_3d(c, x, gs, in / gs, rest));
 	return ggml_reshape_4d(c, sums, in / gs, x->ne[1], x->ne[2], x->ne[3]);
 }
-// janis_affine8_input is x (ne in, ...) followed by spread times its group
+// memdoorllm_affine8_input is x (ne in, ...) followed by spread times its group
 // sums: what an 8-bit affine weight's code columns and offset columns
 // multiply (affine8). spread is F32, ne (in/gs, extra).
-static struct ggml_tensor * janis_affine8_input(struct ggml_context * c, struct ggml_tensor * x, struct ggml_tensor * spread, int64_t gs) {
+static struct ggml_tensor * memdoorllm_affine8_input(struct ggml_context * c, struct ggml_tensor * x, struct ggml_tensor * spread, int64_t gs) {
 	if (!ggml_is_contiguous(x)) x = ggml_cont(c, x);
-	return ggml_concat(c, x, ggml_mul_mat(c, spread, janis_group_sums(c, x, gs)), 0);
+	return ggml_concat(c, x, ggml_mul_mat(c, spread, memdoorllm_group_sums(c, x, gs)), 0);
 }
 */
 import "C"
@@ -143,6 +143,7 @@ import "C"
 import (
 	"encoding/binary"
 	"fmt"
+	"github.com/guregodevo/memdoorllm/envvar"
 	"math"
 	"os"
 	"path/filepath"
@@ -159,7 +160,7 @@ import (
 	"github.com/guregodevo/memdoorllm/engine"
 )
 
-// Backend is one ggml backend (CPU, or the device JANIS_GGML_DEVICE names)
+// Backend is one ggml backend (CPU, or the device MEMDOORLLM_GGML_DEVICE names)
 // behind the engine's interface. One generation at a time, as the others.
 type Backend struct {
 	// spreads are affine8's spread matrices, by the number of groups.
@@ -188,13 +189,13 @@ type Backend struct {
 	// ops (scripts/ggml-patches/gdn-decode.py).
 	gdnFuseOnce      sync.Once
 	gdnFusePatched   bool
-	gdnFuseHolds     bool // the patch takes the rows on and held (janis_gdn_decode_v2)
+	gdnFuseHolds     bool // the patch takes the rows on and held (memdoorllm_gdn_decode_v2)
 	gdnPromptPatched bool // scripts/ggml-patches/gdn-prompt.py is in
 	gdnMMAPatched    bool // scripts/ggml-patches/gdn-mma.py is in
 	rowsHeld         int  // WriteRowsTogether: row writes wait for one flush
-	convSkips        bool // the patch skips rows (janis_conv_update_v2)
+	convSkips        bool // the patch skips rows (memdoorllm_conv_update_v2)
 	gdnInPlaceOK     bool
-	// kvQ8 is JANIS_KV=q8_0, read at New: the caches that can be are Q8_0
+	// kvQ8 is MEMDOORLLM_KV=q8_0, read at New: the caches that can be are Q8_0
 	// (cacheType).
 	kvQ8 bool
 	// reserved is the positions a cache is made for (ReserveCache).
@@ -260,10 +261,10 @@ type Backend struct {
 // step is one graph, and a graph is one blocking compute with the GPU idle
 // while the next is recorded. At 512 a step of the Qwen3.8-27B hybrid
 // (about 2,600 results, 5,200 nodes) was six graphs: 13.5 tok/s steady on an
-// A6000, 17.5 as one graph (2026-11-24). JANIS_GGML_FLUSH overrides, for
+// A6000, 17.5 as one graph (2026-11-24). MEMDOORLLM_GGML_FLUSH overrides, for
 // measuring.
 var flushEvery = func() int {
-	if n, err := strconv.Atoi(os.Getenv("JANIS_GGML_FLUSH")); err == nil && n > 0 {
+	if n, err := strconv.Atoi(envvar.Getenv("MEMDOORLLM_GGML_FLUSH")); err == nil && n > 0 {
 		return n
 	}
 	return 4096
@@ -288,21 +289,21 @@ func (b *Backend) newRec() {
 	if rs := b.rec0; rs != nil && rs.offs != nil {
 		n = batchNodes
 	}
-	b.rec = C.janis_ctx(C.size_t(C.ggml_tensor_overhead())*C.size_t(n) + C.ggml_graph_overhead_custom(C.size_t(n), false))
+	b.rec = C.memdoorllm_ctx(C.size_t(C.ggml_tensor_overhead())*C.size_t(n) + C.ggml_graph_overhead_custom(C.size_t(n), false))
 	b.recCap = n
 }
 
 // New opens a GPU backend when a device library is found and a device
 // answers, else the CPU one. The library is looked for beside the binary or
-// in ../lib/janis (the CUDA release, as extracted or as install.sh places
+// in ../lib/memdoorllm (the CUDA release, as extracted or as install.sh places
 // it), else next to the CPU one in the source tree (a build from source).
-// With JANIS_GGML_DEVICE unset that is CUDA's (libggml-cuda): every fast
+// With MEMDOORLLM_GGML_DEVICE unset that is CUDA's (libggml-cuda): every fast
 // path's default was measured on an NVIDIA GPU, and a user who sets nothing
-// on one gets it (it was the CPU, 2026-12-03). JANIS_GGML_DEVICE=gpu also
+// on one gets it (it was the CPU, 2026-12-03). MEMDOORLLM_GGML_DEVICE=gpu also
 // tries Metal (libggml-metal, unmeasured); =cpu keeps the CPU.
 func New() *Backend {
 	b := &Backend{kvQ8: kvSetting()}
-	if libs := deviceLibs(os.Getenv("JANIS_GGML_DEVICE")); len(libs) > 0 {
+	if libs := deviceLibs(envvar.Getenv("MEMDOORLLM_GGML_DEVICE")); len(libs) > 0 {
 		for _, lib := range libs {
 			if path := deviceLib(lib); path != "" {
 				p := C.CString(path)
@@ -318,12 +319,12 @@ func New() *Backend {
 		b.cpu = true
 		b.flash = flashOnCPU()
 		threads := runtime.NumCPU()
-		if n, err := strconv.Atoi(os.Getenv("JANIS_GGML_THREADS")); err == nil && n > 0 {
+		if n, err := strconv.Atoi(envvar.Getenv("MEMDOORLLM_GGML_THREADS")); err == nil && n > 0 {
 			threads = n
 		}
 		C.ggml_backend_cpu_set_n_threads(b.be, C.int(threads))
-		if os.Getenv("JANIS_GGML_REPACK") != "0" {
-			b.repack = C.janis_repack_buft(b.be)
+		if envvar.Getenv("MEMDOORLLM_GGML_REPACK") != "0" {
+			b.repack = C.memdoorllm_repack_buft(b.be)
 		}
 	}
 	b.buft = C.ggml_backend_get_default_buffer_type(b.be)
@@ -335,7 +336,7 @@ func New() *Backend {
 }
 
 // deviceLib is the first place a device library is found, "" when nowhere.
-// deviceLibs are the device libraries New loads for a JANIS_GGML_DEVICE
+// deviceLibs are the device libraries New loads for a MEMDOORLLM_GGML_DEVICE
 // value: CUDA's when unset, Metal's as well for gpu, none for cpu.
 func deviceLibs(device string) []string {
 	switch strings.ToLower(device) {
@@ -358,12 +359,12 @@ func deviceLib(lib string) string {
 }
 
 // releaseLibDirs are where a release keeps the libraries of the binary in
-// exe: beside it, then ../lib/janis.
+// exe: beside it, then ../lib/memdoorllm.
 func releaseLibDirs(exe string) []string {
 	if exe == "" {
 		return nil
 	}
-	return []string{exe, filepath.Join(exe, "..", "lib", "janis")}
+	return []string{exe, filepath.Join(exe, "..", "lib", "memdoorllm")}
 }
 
 func firstFile(name string, dirs []string, last string) string {
@@ -412,7 +413,7 @@ func (b *Backend) Close() {
 
 // ---- tensors ----
 
-// tensor is one ggml tensor in its own buffer. shape is janis's row-major
+// tensor is one ggml tensor in its own buffer. shape is memdoorllm's row-major
 // shape; ggml's ne is the same list reversed (ne0 innermost).
 type tensor struct {
 	t    *C.struct_ggml_tensor
@@ -629,16 +630,16 @@ type pendingRef struct {
 	wp     weak.Pointer[tensor]
 	strong *tensor
 	bytes  C.size_t
-	site   string // JANIS_GGML_PROF: the backend method that recorded it
+	site   string // MEMDOORLLM_GGML_PROF: the backend method that recorded it
 }
 
 // reuseAbove is the batch size, in bytes, from which a flush asks the
 // collector which results are still held before laying the batch out: a
 // collection costs a millisecond, which a decode step's small batch does
 // not pay and a prefill chunk's hundreds of megabytes do
-// (JANIS_GGML_REUSE_ABOVE, in MiB, overrides).
+// (MEMDOORLLM_GGML_REUSE_ABOVE, in MiB, overrides).
 var reuseAbove = func() C.size_t {
-	if n, err := strconv.Atoi(os.Getenv("JANIS_GGML_REUSE_ABOVE")); err == nil && n >= 0 {
+	if n, err := strconv.Atoi(envvar.Getenv("MEMDOORLLM_GGML_REUSE_ABOVE")); err == nil && n >= 0 {
 		return C.size_t(n) << 20
 	}
 	return 64 << 20
@@ -724,8 +725,8 @@ func numel(shape []int) int {
 	return n
 }
 
-// ne is ggml's dimension list for a janis shape: the same list reversed
-// (ne0 innermost). ggml has four dimensions; a janis shape with more (the
+// ne is ggml's dimension list for a memdoorllm shape: the same list reversed
+// (ne0 innermost). ggml has four dimensions; a memdoorllm shape with more (the
 // MoE gather's [lead…, K, 1, out]) folds its leading dims into ne3, which
 // is right for every elementwise op and reshape, the only ops such tensors
 // meet.
@@ -763,9 +764,9 @@ const ctxMem = 64 * 1024 // tensors and graph metadata, no data (no_alloc)
 
 // newFrom allocates a tensor of dt/shape in its own buffer and fills it.
 func (b *Backend) newFrom(dt engine.DType, shape []int, raw unsafe.Pointer, size int) *tensor {
-	ctx := C.janis_ctx(ctxMem)
+	ctx := C.memdoorllm_ctx(ctxMem)
 	n := ne(shape)
-	t := C.janis_new(ctx, ggmlType(dt), n[0], n[1], n[2], n[3])
+	t := C.memdoorllm_new(ctx, ggmlType(dt), n[0], n[1], n[2], n[3])
 	buf := C.ggml_backend_alloc_ctx_tensors(ctx, b.be)
 	if buf == nil {
 		C.ggml_free(ctx)
@@ -797,9 +798,9 @@ func (b *Backend) Zeros(dt engine.DType, shape ...int) engine.Tensor {
 // newWeight is a pinned weight of a ggml type (a repacked quantized one),
 // filled from raw.
 func (b *Backend) newWeight(typ C.enum_ggml_type, shape []int, raw []byte, what string) *tensor {
-	ctx := C.janis_ctx(ctxMem)
+	ctx := C.memdoorllm_ctx(ctxMem)
 	n := ne(shape)
-	t := C.janis_new(ctx, typ, n[0], n[1], n[2], n[3])
+	t := C.memdoorllm_new(ctx, typ, n[0], n[1], n[2], n[3])
 	buf := C.ggml_backend_alloc_ctx_tensors(ctx, b.be)
 	if buf == nil {
 		C.ggml_free(ctx)
@@ -1343,7 +1344,7 @@ func (b *Backend) flushHeld() {
 }
 
 // dumpQuantCall writes a NaN-producing QuantMatmul's input and weight
-// (x, words, scales, biases, shapes) under /tmp/janis-nan, for
+// (x, words, scales, biases, shapes) under /tmp/memdoorllm-nan, for
 // TestDumpedQuantMatmul to replay on each backend.
 func (b *Backend) dumpQuantCall(p *tensor) {
 	if len(p.deps) < 5 {
@@ -1354,7 +1355,7 @@ func (b *Backend) dumpQuantCall(p *tensor) {
 		fmt.Fprintln(os.Stderr, "ggml check: the weight's words were dropped; no dump")
 		return
 	}
-	dir := "/tmp/janis-nan"
+	dir := "/tmp/memdoorllm-nan"
 	_ = os.MkdirAll(dir, 0o755)
 	write := func(name string, v any) {
 		f, err := os.Create(dir + "/" + name)
@@ -1381,28 +1382,28 @@ func jsonInts(v []int) string {
 	return "[" + strings.Join(parts, ",") + "]"
 }
 
-// trace (JANIS_GGML_TRACE=1) prints every op as it is recorded; timing
-// (JANIS_GGML_TIMING=1) prints what each flush cost.
+// trace (MEMDOORLLM_GGML_TRACE=1) prints every op as it is recorded; timing
+// (MEMDOORLLM_GGML_TIMING=1) prints what each flush cost.
 var (
-	trace  = os.Getenv("JANIS_GGML_TRACE") == "1"
-	timing = os.Getenv("JANIS_GGML_TIMING") == "1"
+	trace  = envvar.Getenv("MEMDOORLLM_GGML_TRACE") == "1"
+	timing = envvar.Getenv("MEMDOORLLM_GGML_TIMING") == "1"
 	// histSeen is the graph sizes whose op counts timing already printed.
 	histSeen = map[int]bool{}
-	// check (JANIS_GGML_CHECK=1) reads every result back after each flush
+	// check (MEMDOORLLM_GGML_CHECK=1) reads every result back after each flush
 	// and stops at the first NaN or Inf, naming the op that made it.
-	check = os.Getenv("JANIS_GGML_CHECK") == "1"
+	check = envvar.Getenv("MEMDOORLLM_GGML_CHECK") == "1"
 )
 
 // devFree is the free memory of the backend's device in bytes, 0 when it
 // names none.
-func (b *Backend) devFree() int64 { return int64(C.janis_dev_free(b.be)) }
+func (b *Backend) devFree() int64 { return int64(C.memdoorllm_dev_free(b.be)) }
 
 // DeviceTotal is the device's memory in bytes, -1 on the CPU.
 func (b *Backend) DeviceTotal() int64 {
 	if b.cpu {
 		return -1
 	}
-	return int64(C.janis_dev_total(b.be))
+	return int64(C.memdoorllm_dev_total(b.be))
 }
 
 // f32 is x as an F32 node in ctx (a cast when it is not).
@@ -1427,14 +1428,14 @@ func f32(ctx *C.struct_ggml_context, x *tensor) *C.struct_ggml_tensor {
 }
 
 // keep marks t, and what it is a view of, as outliving its graph.
-func keep(t *C.struct_ggml_tensor) { C.janis_keep(t) }
+func keep(t *C.struct_ggml_tensor) { C.memdoorllm_keep(t) }
 
 // opHist is the graph's node count per op, most frequent first.
 func opHist(g *C.struct_ggml_cgraph) string {
 	var buf [4096]C.char
-	C.janis_op_hist(g, &buf[0], 4096)
+	C.memdoorllm_op_hist(g, &buf[0], 4096)
 	ops := C.GoString(&buf[0])
-	C.janis_copy_hist(g, &buf[0], 4096)
+	C.memdoorllm_copy_hist(g, &buf[0], 4096)
 	return ops + "\n  copies: " + C.GoString(&buf[0])
 }
 
@@ -1494,13 +1495,13 @@ func (b *Backend) own(x *tensor) {
 }
 
 // ownPending gives a result not computed yet its own buffer now and records
-// the copy into it, to run first in the next flush (JANIS_MOVE_ROWS=1).
+// the copy into it, to run first in the next flush (MEMDOORLLM_MOVE_ROWS=1).
 // The result leaves the batch's results: its node is a temporary of the
 // flush, read once by the copy, so the batch does not hold it. Rows taken
 // back from a batch's stacks (qwen.Release) were otherwise held three
 // times at once: in the stacks, in one batch of every row, and in the
 // buffers own copied them to (14 rows of the 27B: 3.1 GB each, a 32 GB
-// RTX 5090 out of memory at 16 streams, janis#95). False, with nothing
+// RTX 5090 out of memory at 16 streams, memdoorllm#95). False, with nothing
 // changed, when the result is not pending here or there is no room.
 // Called with b.mu held.
 func (b *Backend) ownPending(x *tensor) bool {
@@ -1511,9 +1512,9 @@ func (b *Backend) ownPending(x *tensor) bool {
 	if i < 0 {
 		return false
 	}
-	ctx := C.janis_ctx(ctxMem)
+	ctx := C.memdoorllm_ctx(ctxMem)
 	n := ne(x.shape)
-	t := C.janis_new(ctx, x.t._type, n[0], n[1], n[2], n[3])
+	t := C.memdoorllm_new(ctx, x.t._type, n[0], n[1], n[2], n[3])
 	size := C.ggml_backend_buft_get_alloc_size(b.buft, t)
 	memMu.Lock()
 	buf := b.takeOwned(b.buft, size)
@@ -1547,9 +1548,9 @@ func (b *Backend) ownLocked(x *tensor) {
 	if x.grp == nil || x.t == nil || x.grp.base != nil {
 		return // a leaf, or a cache view: both already own their memory
 	}
-	ctx := C.janis_ctx(ctxMem)
+	ctx := C.memdoorllm_ctx(ctxMem)
 	n := ne(x.shape)
-	t := C.janis_new(ctx, x.t._type, n[0], n[1], n[2], n[3])
+	t := C.memdoorllm_new(ctx, x.t._type, n[0], n[1], n[2], n[3])
 	size := C.ggml_backend_buft_get_alloc_size(b.buft, t)
 	memMu.Lock()
 	buf := b.takeOwned(b.buft, size)
@@ -1719,7 +1720,7 @@ func (b *Backend) binary(a, bb engine.Tensor, fn func(ctx *C.struct_ggml_context
 			} else {
 				// Neither side has the full shape: repeat the first up to it.
 				n := ne(shape)
-				x = C.ggml_repeat(ctx, x, C.janis_new(ctx, C.GGML_TYPE_F32, n[0], n[1], n[2], n[3]))
+				x = C.ggml_repeat(ctx, x, C.memdoorllm_new(ctx, C.GGML_TYPE_F32, n[0], n[1], n[2], n[3]))
 			}
 		}
 		return fn(ctx, x, y)
@@ -1904,7 +1905,7 @@ func (b *Backend) Transpose(x engine.Tensor, axes ...int) engine.Tensor {
 		}
 		return b.Reshape(b.Transpose(b.Reshape(x, dims...), order...), shape...)
 	}
-	// ggml axis of janis axis i is nd-1-i. Source ggml axis s = nd-1-axes[j]
+	// ggml axis of memdoorllm axis i is nd-1-i. Source ggml axis s = nd-1-axes[j]
 	// goes to destination ggml axis nd-1-j.
 	dst := [4]C.int{0, 1, 2, 3}
 	for j, a := range axes {
@@ -1960,7 +1961,7 @@ func (b *Backend) Concat(a, bb engine.Tensor, axis int) engine.Tensor {
 }
 
 // appendCache is Concat for the f16 KV cache along its token axis (kept
-// Q8_0 under JANIS_KV=q8_0 where it can be, cacheType), in
+// Q8_0 under MEMDOORLLM_KV=q8_0 where it can be, cacheType), in
 // place: the cache lives in a buffer with spare room (cacheGrow tokens
 // beyond what is used), the new keys or values are copied into that room
 // by a node the next flush runs first, and the result is a view of the
@@ -2013,7 +2014,7 @@ func (b *Backend) appendCache(ta, tb *tensor, axis int, vt bool) engine.Tensor {
 func (b *Backend) newCacheBuffer(shape []int, axis int, vt bool, off int) *batch {
 	// The room is counted at f16's bytes a token whatever the type: a
 	// layer's keys and values must get the same room, and under
-	// JANIS_KV=q8_0 without flash attention the keys are Q8_0 and the
+	// MEMDOORLLM_KV=q8_0 without flash attention the keys are Q8_0 and the
 	// values f16 (TestALayersKeysAndValuesGetTheSameRoom).
 	need := shape[axis]
 	return b.newCacheBufferSpare(shape, axis, vt, off, reservedSpare(need, b.reserved, numel(shape)/need*2, b.reservedFree))
@@ -2030,12 +2031,12 @@ func (b *Backend) newCacheBufferSpare(shape []int, axis int, vt bool, off, spare
 	// life (one a step, up to spare of them, two tensors each for a
 	// transposed value cache): it must outlive the recording contexts
 	// those steps flush.
-	ctx := C.janis_ctx(ctxMem + C.size_t(C.ggml_tensor_overhead())*C.size_t(2*(spare+64)))
+	ctx := C.memdoorllm_ctx(ctxMem + C.size_t(C.ggml_tensor_overhead())*C.size_t(2*(spare+64)))
 	cne := ne(capShape)
 	if vt {
 		cne[0], cne[1] = cne[1], cne[0]
 	}
-	base := C.janis_new(ctx, typ, cne[0], cne[1], cne[2], cne[3])
+	base := C.memdoorllm_new(ctx, typ, cne[0], cne[1], cne[2], cne[3])
 	buf := C.ggml_backend_alloc_ctx_tensors(ctx, b.be)
 	if buf == nil {
 		C.ggml_free(ctx)
@@ -2052,12 +2053,12 @@ func (b *Backend) newCacheBufferSpare(shape []int, axis int, vt bool, off, spare
 // poolBuffer is a cleared cache buffer of shape [B, H, room, D], of type
 // typ, and a view of the whole of it, which holds it.
 func (b *Backend) poolBuffer(shape []int, vt bool, typ C.enum_ggml_type) *tensor {
-	ctx := C.janis_ctx(ctxMem + C.size_t(C.ggml_tensor_overhead())*64)
+	ctx := C.memdoorllm_ctx(ctxMem + C.size_t(C.ggml_tensor_overhead())*64)
 	cne := ne(shape)
 	if vt {
 		cne[0], cne[1] = cne[1], cne[0]
 	}
-	base := C.janis_new(ctx, typ, cne[0], cne[1], cne[2], cne[3])
+	base := C.memdoorllm_new(ctx, typ, cne[0], cne[1], cne[2], cne[3])
 	buf := C.ggml_backend_alloc_ctx_tensors(ctx, b.be)
 	if buf == nil {
 		C.ggml_free(ctx)
@@ -2127,19 +2128,19 @@ func (b *Backend) AppendValues(cache, x engine.Tensor) engine.Tensor {
 	return b.appendCache(ta, tb, 2, true)
 }
 
-// flashOnGPU is whether a GPU backend uses flash attention: JANIS_GGML_FLASH=1
+// flashOnGPU is whether a GPU backend uses flash attention: MEMDOORLLM_GGML_FLASH=1
 // turns it on, off otherwise until measured on a GPU. With it the value
-// cache is kept as the keys are, tokens outermost, so JANIS_KV=q8_0 makes
+// cache is kept as the keys are, tokens outermost, so MEMDOORLLM_KV=q8_0 makes
 // the values Q8_0 too: the cache a token is about half of f16's, where the
 // transposed value cache keeps the values f16.
-func flashOnGPU() bool { return os.Getenv("JANIS_GGML_FLASH") == "1" }
+func flashOnGPU() bool { return envvar.Getenv("MEMDOORLLM_GGML_FLASH") == "1" }
 
-// fewerCopies (JANIS_GGML_FEWER_COPIES=1) gives the gated delta scan q, k
+// fewerCopies (MEMDOORLLM_GGML_FEWER_COPIES=1) gives the gated delta scan q, k
 // and v as views of the conv's output instead of copies: the kernel reads
 // them by their strides. Copies were 11% of the 27B's prefill on an RTX 5090.
-var fewerCopies = os.Getenv("JANIS_GGML_FEWER_COPIES") == "1"
+var fewerCopies = envvar.Getenv("MEMDOORLLM_GGML_FEWER_COPIES") == "1"
 
-// SetFewerCopies sets JANIS_GGML_FEWER_COPIES for the graphs built from now
+// SetFewerCopies sets MEMDOORLLM_GGML_FEWER_COPIES for the graphs built from now
 // on and returns the value it replaces: for tests.
 func SetFewerCopies(on bool) bool {
 	old := fewerCopies
@@ -2148,11 +2149,11 @@ func SetFewerCopies(on bool) bool {
 }
 
 // flashOnCPU is whether the CPU backend uses flash attention:
-// JANIS_GGML_FLASH=1 or 0, else on x86 (prefill 14.9 → 19.1 tok/s on four
+// MEMDOORLLM_GGML_FLASH=1 or 0, else on x86 (prefill 14.9 → 19.1 tok/s on four
 // Xeon cores) and off on ARM, where llama.cpp's prompt reading is faster
 // without it (223.6 vs 174.8 tok/s on an M4's ten cores).
 func flashOnCPU() bool {
-	switch os.Getenv("JANIS_GGML_FLASH") {
+	switch envvar.Getenv("MEMDOORLLM_GGML_FLASH") {
 	case "1":
 		return true
 	case "0":
@@ -2170,20 +2171,20 @@ func cacheSpare(need int) int {
 }
 
 // gcEvery is how many flushes pass between collections (see flushLocked);
-// JANIS_GGML_GC overrides (0 turns it off), JANIS_GGML_GCSYNC=1 collects
+// MEMDOORLLM_GGML_GC overrides (0 turns it off), MEMDOORLLM_GGML_GCSYNC=1 collects
 // on the flushing goroutine itself. Both for measuring.
 var (
 	gcEvery = func() int {
-		if v, err := strconv.Atoi(os.Getenv("JANIS_GGML_GC")); err == nil && v >= 0 {
+		if v, err := strconv.Atoi(envvar.Getenv("MEMDOORLLM_GGML_GC")); err == nil && v >= 0 {
 			return v
 		}
 		return 4
 	}()
-	gcSync  = os.Getenv("JANIS_GGML_GCSYNC") == "1"
-	freeLog = os.Getenv("JANIS_GGML_FREELOG") == "1"
-	// memLog (JANIS_GGML_MEMLOG=1) prints every device allocation the
+	gcSync  = envvar.Getenv("MEMDOORLLM_GGML_GCSYNC") == "1"
+	freeLog = envvar.Getenv("MEMDOORLLM_GGML_FREELOG") == "1"
+	// memLog (MEMDOORLLM_GGML_MEMLOG=1) prints every device allocation the
 	// backend makes, with its size and what it is for.
-	memLog = os.Getenv("JANIS_GGML_MEMLOG") == "1"
+	memLog = envvar.Getenv("MEMDOORLLM_GGML_MEMLOG") == "1"
 )
 
 func logAlloc(what string, bytes C.size_t, shape []int) {
@@ -2550,7 +2551,7 @@ func (b *Backend) ropeAt(tx *tensor, dims int, traditional bool, base, scale flo
 	}
 	return b.op(engine.F32, tx.shape, []*tensor{tx, tpos, freqs}, func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor {
 		x := f32(ctx, tx)
-		// janis [B,H,L,D] is ne (D,L,H,B); rope wants (D,H,L,B). With one
+		// memdoorllm [B,H,L,D] is ne (D,L,H,B); rope wants (D,H,L,B). With one
 		// token or one head the two are the same memory: a reshape each
 		// way, where the permuted copies were four nodes a layer of a
 		// decode step.
@@ -2653,7 +2654,7 @@ func (b *Backend) SDPA(q, k, v engine.Tensor, scale float32, causal bool) engine
 		if Hk := tk.shape[1]; gqaRows && Lq == 1 && Hk > 0 && H%Hk == 0 && H > Hk {
 			// One query row: the heads that share a key head are the rows
 			// of one matmul against it, as a pool's attention reads them
-			// (JANIS_GGML_GQA_ROWS=1), so a conversation decoded alone and
+			// (MEMDOORLLM_GGML_GQA_ROWS=1), so a conversation decoded alone and
 			// in a batch take the same kernels.
 			rep := H / Hk
 			qq = C.ggml_reshape_4d(ctx, contig(ctx, qq), C.int64_t(tq.shape[3]), C.int64_t(rep), C.int64_t(Hk), C.int64_t(B))
@@ -2673,16 +2674,16 @@ func (b *Backend) SDPA(q, k, v engine.Tensor, scale float32, causal bool) engine
 	})
 }
 
-// freshFlash is JANIS_GGML_FLASH_PROMPT=1: a prompt chunk on a GPU attends
+// freshFlash is MEMDOORLLM_GGML_FLASH_PROMPT=1: a prompt chunk on a GPU attends
 // over the cache and its own keys and values with ggml's flash attention
 // kernel, not the three ops, the value cache copied back from its
 // transposed layout for the kernel: on an RTX 5090 a 1,113-token prompt of
 // the 27B spent ~14 ms in its attention's softmax, converts and GEMMs where
 // vLLM's flash attention took 2.5 (r69). Decode steps are as before. On by
-// default for the Qwen3.5 family on CUDA (janis.defaultFastPaths).
-var freshFlash = os.Getenv("JANIS_GGML_FLASH_PROMPT") == "1"
+// default for the Qwen3.5 family on CUDA (memdoorllm.defaultFastPaths).
+var freshFlash = envvar.Getenv("MEMDOORLLM_GGML_FLASH_PROMPT") == "1"
 
-// SetFreshFlash sets JANIS_GGML_FLASH_PROMPT for the graphs built from now
+// SetFreshFlash sets MEMDOORLLM_GGML_FLASH_PROMPT for the graphs built from now
 // on and returns the value it replaces: for tests and measurements.
 func SetFreshFlash(on bool) bool {
 	old := freshFlash
@@ -2849,7 +2850,7 @@ func (b *Backend) Dequantize(w, scales, biases engine.Tensor, groupSize, bits in
 	return b.FromFloats(out, shape...)
 }
 
-// embedRowsWanted (JANIS_GGML_EMBED_ROWS=1) looks tokens up in the
+// embedRowsWanted (MEMDOORLLM_GGML_EMBED_ROWS=1) looks tokens up in the
 // embedding on the device, as llama.cpp does: ggml_get_rows on the table's
 // Q4_1 repack (the same d*q + m, the same bits), a prompt's rows and a
 // recorded step's alike (the step's ids are its input). Before, each
@@ -2858,9 +2859,9 @@ func (b *Backend) Dequantize(w, scales, biases engine.Tensor, groupSize, bits in
 // The packed table is freed once the repack holds it: the 27B's output
 // head is its own weight, so its embedding is the repack alone; a tied
 // one's repack is the output head's.
-var embedRowsWanted = os.Getenv("JANIS_GGML_EMBED_ROWS") == "1"
+var embedRowsWanted = envvar.Getenv("MEMDOORLLM_GGML_EMBED_ROWS") == "1"
 
-// SetEmbedRows sets JANIS_GGML_EMBED_ROWS and returns the value it replaces.
+// SetEmbedRows sets MEMDOORLLM_GGML_EMBED_ROWS and returns the value it replaces.
 func SetEmbedRows(on bool) bool {
 	old := embedRowsWanted
 	embedRowsWanted = on
@@ -2901,7 +2902,7 @@ func (b *Backend) dropTable(tw, ts, tb *tensor) {
 	b.dropPacked(tw, ts, tb)
 }
 
-// rangeCheck (under JANIS_GGML_CHECK) reports affine parameters f16 cannot
+// rangeCheck (under MEMDOORLLM_GGML_CHECK) reports affine parameters f16 cannot
 // hold: a NaN, an infinity, or a magnitude past 65504 becomes Inf in a
 // Q4_1 block and NaN in the matmul.
 func rangeCheck(what string, shape []int, vals []float32) {
@@ -2959,10 +2960,10 @@ func (b *Backend) packed(x, tw, ts, tb *tensor, groupSize, bits int) *tensor {
 
 // q8Threshold is the input magnitude past which a weight is kept as Q8_0:
 // half of where the q8_1 block sum overflows, with room for later tokens.
-// JANIS_GGML_Q8=1 keeps every dense weight as Q8_0 (for measuring).
+// MEMDOORLLM_GGML_Q8=1 keeps every dense weight as Q8_0 (for measuring).
 const q8Threshold = 1024
 
-var forceQ8 = os.Getenv("JANIS_GGML_Q8") == "1"
+var forceQ8 = envvar.Getenv("MEMDOORLLM_GGML_Q8") == "1"
 
 // q8_0 repacks an affine 4-bit weight into ggml's Q8_0 (blocks of 32: f16
 // scale d, 32 int8): each value q*scale+bias rounded to d = max|v|/127,
@@ -3018,9 +3019,9 @@ func (b *Backend) q8_0(tw, ts, tb *tensor, groupSize, bits int) *tensor {
 	wg.Wait()
 	shape := append([]int(nil), tw.shape...)
 	shape[len(shape)-1] = in
-	ctx := C.janis_ctx(ctxMem)
+	ctx := C.memdoorllm_ctx(ctxMem)
 	n := ne(shape)
-	t := C.janis_new(ctx, C.GGML_TYPE_Q8_0, n[0], n[1], n[2], n[3])
+	t := C.memdoorllm_new(ctx, C.GGML_TYPE_Q8_0, n[0], n[1], n[2], n[3])
 	buf := C.ggml_backend_alloc_ctx_tensors(ctx, b.be)
 	b.noteBuf(buf, heldWeights)
 	logAlloc("Q8_0 weight", C.ggml_nbytes(t), shape)
@@ -3119,9 +3120,9 @@ func (b *Backend) q4_1(tw, ts, tb *tensor, groupSize, bits int) *tensor {
 	}
 	shape := append([]int(nil), tw.shape...)
 	shape[len(shape)-1] = in
-	ctx := C.janis_ctx(ctxMem)
+	ctx := C.memdoorllm_ctx(ctxMem)
 	n := ne(shape)
-	t := C.janis_new(ctx, C.GGML_TYPE_Q4_1, n[0], n[1], n[2], n[3])
+	t := C.memdoorllm_new(ctx, C.GGML_TYPE_Q4_1, n[0], n[1], n[2], n[3])
 	buf := C.ggml_backend_alloc_ctx_tensors(ctx, b.be)
 	b.noteBuf(buf, heldWeights)
 	logAlloc("Q4_1 weight", C.ggml_nbytes(t), shape)
@@ -3179,9 +3180,9 @@ func (b *Backend) q4K(tw, ts, tb *tensor, groupSize, bits int) *tensor {
 	}
 	wg.Wait()
 	shape := []int{rows, in}
-	ctx := C.janis_ctx(ctxMem)
+	ctx := C.memdoorllm_ctx(ctxMem)
 	n := ne(shape)
-	t := C.janis_new(ctx, C.GGML_TYPE_Q4_K, n[0], n[1], n[2], n[3])
+	t := C.memdoorllm_new(ctx, C.GGML_TYPE_Q4_K, n[0], n[1], n[2], n[3])
 	buf := C.ggml_backend_alloc_ctx_tensors_from_buft(ctx, b.repack)
 	if buf != nil && t.extra == nil {
 		// No kernel for this weight on this CPU (an ARM build without
@@ -3286,13 +3287,13 @@ func packQ4KRow(words []int32, sc, bi []float32, groupSize int, out []byte) {
 // tests: cgo is not allowed in a test file).
 func unpackQ4K(raw []byte, n int) []float32 {
 	out := make([]float32, n)
-	C.janis_dequant_q4k(unsafe.Pointer(&raw[0]), (*C.float)(unsafe.Pointer(&out[0])), C.int64_t(n))
+	C.memdoorllm_dequant_q4k(unsafe.Pointer(&raw[0]), (*C.float)(unsafe.Pointer(&out[0])), C.int64_t(n))
 	return out
 }
 
 // affine8On keeps an 8-bit weight as 8 bits on the device (affine8).
-// JANIS_GGML_AFFINE8=0 keeps it as f16, as before.
-var affine8On = os.Getenv("JANIS_GGML_AFFINE8") != "0"
+// MEMDOORLLM_GGML_AFFINE8=0 keeps it as f16, as before.
+var affine8On = envvar.Getenv("MEMDOORLLM_GGML_AFFINE8") != "0"
 
 // affine8 is the device form of an 8-bit affine weight [out, in]: one ggml
 // Q8_0 matrix (blocks of 32: f16 scale d, 32 int8) of its codes and, after
@@ -3374,9 +3375,9 @@ func (b *Backend) affine8(tw, ts, tb *tensor, groupSize int) *tensor {
 	wg.Wait()
 	shape := append([]int(nil), tw.shape...)
 	shape[len(shape)-1] = cols
-	ctx := C.janis_ctx(ctxMem)
+	ctx := C.memdoorllm_ctx(ctxMem)
 	n := ne(shape)
-	t := C.janis_new(ctx, C.GGML_TYPE_Q8_0, n[0], n[1], n[2], n[3])
+	t := C.memdoorllm_new(ctx, C.GGML_TYPE_Q8_0, n[0], n[1], n[2], n[3])
 	buf := C.ggml_backend_alloc_ctx_tensors(ctx, b.be)
 	if buf == nil {
 		C.ggml_free(ctx)
@@ -3444,7 +3445,7 @@ func (b *Backend) affine8Input(x *tensor, gs int) *tensor {
 	shape := append([]int(nil), x.shape...)
 	shape[len(shape)-1] = in + extra
 	s := b.op(engine.F32, shape, []*tensor{x, spread}, func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor {
-		return C.janis_affine8_input(ctx, f32(ctx, x), spread.t, C.int64_t(gs))
+		return C.memdoorllm_affine8_input(ctx, f32(ctx, x), spread.t, C.int64_t(gs))
 	})
 	x.sums, x.sumsGS = s, gs
 	return s
@@ -3555,7 +3556,7 @@ func (b *Backend) Conv1dDepthwise(x, w engine.Tensor) engine.Tensor {
 }
 
 // Conv1dDepthwiseOver is Conv1dDepthwise over [tail ++ y[..., start:start+width]]
-// (engine.CutConvolver), with JANIS_GGML_FEWER_COPIES=1: the tail and the cut
+// (engine.CutConvolver), with MEMDOORLLM_GGML_FEWER_COPIES=1: the tail and the cut
 // are joined already transposed, by one concat reading the cut by its
 // strides, where cutting, joining and transposing were three copies. nil
 // without the flag.
@@ -3578,7 +3579,7 @@ func (b *Backend) Conv1dDepthwiseOver(tail, y engine.Tensor, start, width int, w
 }
 
 // SiLUMulCut is silu(y[..., start:start+width]) * x in one ggml_swiglu_split
-// node (engine.CutSiLUMuler), with JANIS_GGML_FEWER_COPIES=1: the cut is read
+// node (engine.CutSiLUMuler), with MEMDOORLLM_GGML_FEWER_COPIES=1: the cut is read
 // by its row stride. x has the cut's rows. nil without the flag.
 func (b *Backend) SiLUMulCut(y engine.Tensor, start, width int, x engine.Tensor) engine.Tensor {
 	if !fewerCopies {

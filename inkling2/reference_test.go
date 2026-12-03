@@ -131,7 +131,7 @@ func TestStepsGiveTheLogitsOfOnePass(t *testing.T) {
 
 // THE SESSION GENERATES WHAT THE REFERENCE GENERATES.
 //
-// Greedy, from the first 8 tokens, through janis's own generate loop: the
+// Greedy, from the first 8 tokens, through memdoorllm's own generate loop: the
 // prefill, the sweep of each step's intermediates and the caches it pins.
 func TestTheSessionGeneratesTheReferenceTokens(t *testing.T) {
 	b, m, want := tiny(t, "f32")
