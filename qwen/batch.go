@@ -884,7 +884,8 @@ var launched = map[BatchStepper]*inFlight{}
 // launched, reading the tokens the step before drew on the device, then
 // the step before is collected and committed, while the next one runs. A
 // first step is launched with the host's tokens and settings and nothing
-// committed. false: nothing done, the replies step as before.
+// committed; a step in flight that the next cannot follow is collected and
+// committed alone. false: nothing done, the replies step as before.
 func stepPiped(b engine.Backend, st BatchStepper, gens []*Gen) bool {
 	ps, ok := st.(PipeStepper)
 	if !ok {
@@ -903,8 +904,14 @@ func stepPiped(b engine.Backend, st BatchStepper, gens []*Gen) bool {
 				return true
 			}
 		}
+		// Another set of replies, or a step that cannot be launched: the
+		// one in flight is this call's step. A reply it ended goes back to
+		// the caller first, which finishes it and settles its row; a step
+		// here over the replies left would take the row out of the batch
+		// behind the engine's back (r93: a row settled after, on a pool
+		// already freed).
 		DrainSteps(b, st)
-		live = liveGens(gens)
+		return true
 	}
 	if len(live) == 0 {
 		return false
