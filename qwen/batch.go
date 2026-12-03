@@ -182,7 +182,7 @@ func StepBatch(b engine.Backend, st BatchStepper, gens []*Gen) {
 	if cands != nil {
 		for j, g := range live {
 			g.valid++ // seen: no logits hook (candidatesFor)
-			g.tok = sampleCandidates(cands[j*n:(j+1)*n], vals[j*n:(j+1)*n], g.p, g.rng, g.gen)
+			g.tok = sampleCandidates(cands[j*n:(j+1)*n], vals[j*n:(j+1)*n], g.p, g.gen)
 			g.commit()
 		}
 		return
@@ -369,7 +369,7 @@ func StepRows(b engine.Backend, st RowStepper, sessions []*Session, gens []*Gen)
 						continue
 					}
 					g.valid++ // seen: no logits hook (candidatesFor)
-					g.tok = sampleCandidates(cands[i*m:(i+1)*m], vals[i*m:(i+1)*m], g.p, g.rng, g.gen)
+					g.tok = sampleCandidates(cands[i*m:(i+1)*m], vals[i*m:(i+1)*m], g.p, g.gen)
 					g.commit()
 				}
 				return
