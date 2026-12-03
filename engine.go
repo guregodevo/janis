@@ -142,6 +142,9 @@ type Engine struct {
 	slots       []*qwen.Session
 	slotBusy    []bool
 	slotUsed    []int
+	// slotTokens is what each busy slot holds against tokenBudget: its
+	// prompt and the most its reply may add.
+	slotTokens []int
 	slotClock   int
 	slotPacks   int // replies moved to a free slot before them (packSlots)
 	poolGrows   int // times the pools were given more room (growPools)
@@ -184,6 +187,7 @@ func Open(modelDir string) (*Engine, error) {
 	b := e.bk
 	a := archOf(cfg, inkling2.Handles(cfg.ModelType))
 	resolveStreams(b, a, modelDir)
+	resolveTokenBudget(b, a, cfg, modelDir)
 	resolveFastPaths(b, a, cfg.ModelType)
 
 	st, err := safetensors.OpenModel(modelDir)

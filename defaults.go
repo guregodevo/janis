@@ -229,3 +229,52 @@ func resolveStreams(b engine.Backend, a arch, modelDir string) {
 			n, float64(device)/1e9, float64(weights)/1e9)
 	}
 }
+
+// tokenBudget is the most tokens the replies decoding together may hold, a
+// prompt and the most its reply may add each (Engine.BeginChat), 0 for no
+// bound: a request past it waits for a reply to end. Set when a model opens
+// (resolveTokenBudget), JANIS_TOKEN_BUDGET=N sets it, 0 turns it off.
+var tokenBudget int
+
+// workingBytes is the device memory a step and a prompt's chunk take beside
+// the weights and the caches: a step after a row joins asked for up to 3.2
+// GB of results at 8 agents of the 27B (r90).
+const workingBytes = 4e9
+
+// defaultTokenBudget is the tokens the device holds for a model of
+// architecture a beside its weights and workingBytes: a token's keys and
+// values in the full attention layers, twice (a conversation's caches and
+// the batch's pools they are stacked into). The 27B on an RTX 5090: 104k.
+// 8 agents of conversations of 10k to 26k tokens, at 8 and 6 streams, held
+// more and failed a step (14 and 5 errors), at 4 held at most ~104k and
+// failed none (r90). 0 where it was not measured: other architectures, the
+// CPU.
+func defaultTokenBudget(a arch, cfg qwen.Config, device, weights int64) int {
+	if !a.deltaNet || device <= 0 || cfg.FullAttnInterval <= 0 || cfg.NKVHeads <= 0 || cfg.HeadDim <= 0 {
+		return 0
+	}
+	full := int64(cfg.Layers / cfg.FullAttnInterval)
+	perToken := full * 2 * int64(cfg.NKVHeads) * int64(cfg.HeadDim) * 2 // f16 keys and values
+	left := device - weights - int64(workingBytes)
+	if perToken <= 0 || left <= 0 {
+		return 0
+	}
+	return int(left / (2 * perToken))
+}
+
+// resolveTokenBudget sets tokenBudget when a model opens, unless
+// JANIS_TOKEN_BUDGET sets it, and prints it.
+func resolveTokenBudget(b engine.Backend, a arch, cfg qwen.Config, modelDir string) {
+	if v, set := os.LookupEnv("JANIS_TOKEN_BUDGET"); set {
+		tokenBudget, _ = strconv.Atoi(v)
+		return
+	}
+	d, ok := b.(interface{ DeviceTotal() int64 })
+	if !ok {
+		return
+	}
+	if n := defaultTokenBudget(a, cfg, d.DeviceTotal(), weightBytes(modelDir)); n > 0 {
+		tokenBudget = n
+		fmt.Fprintf(os.Stderr, "janis: the replies decoding together hold up to %d tokens, a prompt and its reply's room each (JANIS_TOKEN_BUDGET=N sets it, 0 turns it off)\n", n)
+	}
+}
