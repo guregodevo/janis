@@ -926,6 +926,15 @@ func stepPiped(b engine.Backend, st BatchStepper, gens []*Gen) bool {
 			if ps.StepLaunch(b, next, gensCaches(live), candidatesFor(live), nil, nil, nil) {
 				commitLaunched(f.gens, ps.StepCollect())
 				f.offsets = next
+				if anyDone(f.gens) {
+					// A reply ended: the step launched behind it is collected
+					// now, so the caller finishes the reply and settles its
+					// row with nothing in flight, as without launching ahead
+					// (r95e: rows finished beside a step in flight parted from
+					// the host's from the next step on).
+					logPipe("drain: a reply ended", f.gens)
+					DrainSteps(b, st)
+				}
 				return true
 			}
 			logPipe("drain: the next step does not launch", f.gens)
@@ -991,6 +1000,15 @@ func commitLaunched(gens []*Gen, toks []int32) {
 		g.tok = toks[j]
 		g.commit()
 	}
+}
+
+func anyDone(gens []*Gen) bool {
+	for _, g := range gens {
+		if g.done {
+			return true
+		}
+	}
+	return false
 }
 
 func liveGens(gens []*Gen) []*Gen {
