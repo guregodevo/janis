@@ -320,7 +320,7 @@ With these also set, memdoorllm tells the endpoint what each granted call cost:
 | `MEMDOORLLM_USAGE_KEY` | this host's usage key (`hyperscalr usage key HOST`), or a file that holds it |
 | `MEMDOORLLM_USAGE_SPOOL` | where reports wait (default `memdoorllm/usage-PORT.jsonl` in the user's cache folder) |
 
-After each answered granted call memdoorllm posts one JSON report: `id` (the completion's id), `kid`, `run`, `model`, `host`, `prompt_tokens`, `completion_tokens` (the reply's own `usage`, streamed or not), `finish_reason`, `started`, `seconds`. The header `X-Janis-Signature` is `sha256=` and the hex HMAC-SHA256 of the body with the usage key. A report is written to the spool before it is posted and removed when the endpoint answers 2xx; until then it is posted again, 1 s to 60 s apart, across a restart of memdoorllm. A call that failed or that the client left is not reported.
+After each answered granted call memdoorllm posts one JSON report: `id` (the completion's id), `kid`, `run`, `model`, `host`, `prompt_tokens`, `completion_tokens` (the reply's own `usage`, streamed or not), `finish_reason`, `started`, `seconds`. The header `X-Memdoorllm-Signature` is `sha256=` and the hex HMAC-SHA256 of the body with the usage key. A report is written to the spool before it is posted and removed when the endpoint answers 2xx; until then it is posted again, 1 s to 60 s apart, across a restart of memdoorllm. A call that failed or that the client left is not reported.
 
 A grant is `base64url(JSON) "." base64url(signature)`, no padding; the signature is over the first part as sent. The JSON has `kid` (the API key's id), `model`, `run`, `host`, `exp` (Unix seconds) and `max_tokens`. The query string is not logged.
 
