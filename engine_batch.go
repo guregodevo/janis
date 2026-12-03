@@ -429,6 +429,16 @@ func (e *Engine) StepChats(rs []Reply) {
 // stepChats is StepChats with the engine's lock held: a prefill in slices
 // calls it between two slices (stepBetween).
 func (e *Engine) stepChats(rs []Reply) {
+	for _, r := range rs {
+		if r.Done() {
+			// A step launched ahead (engine.GPUPipe), collected by another
+			// call, ended this reply: the caller finishes it, and settles its
+			// row, before the batch steps again. A step over the replies
+			// left would take the row out of the stacks behind the engine,
+			// and the finish would then read freed stacks (r93b).
+			return
+		}
+	}
 	e.stepReplies = rs
 	gens := make([]*qwen.Gen, 0, len(rs))
 	set := make([]int, 0, len(rs))
