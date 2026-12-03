@@ -2817,6 +2817,58 @@ func (b *Backend) Dequantize(w, scales, biases engine.Tensor, groupSize, bits in
 	return b.FromFloats(out, shape...)
 }
 
+// embedRowsWanted (JANIS_GGML_EMBED_ROWS=1) looks tokens up in the
+// embedding on the device, as llama.cpp does: ggml_get_rows on the table's
+// Q4_1 repack (the same d*q + m, the same bits), a prompt's rows and a
+// recorded step's alike (the step's ids are its input). Before, each
+// token's row was read to the host, three reads a token, dequantized there
+// and sent back: 1,118 tokens of the 27B, 46 ms of the forward's 53 (r77).
+// The packed table is freed once the repack holds it: the 27B's output
+// head is its own weight, so its embedding is the repack alone; a tied
+// one's repack is the output head's.
+var embedRowsWanted = os.Getenv("JANIS_GGML_EMBED_ROWS") == "1"
+
+// SetEmbedRows sets JANIS_GGML_EMBED_ROWS and returns the value it replaces.
+func SetEmbedRows(on bool) bool {
+	old := embedRowsWanted
+	embedRowsWanted = on
+	return old
+}
+
+// EmbedRows is the embedding's rows at ids gathered on the device from its
+// repack (engine.EmbedRower), nil where the host path stays: the flag off,
+// the CPU, a table not 4-bit in groups of 32. A table whose packed form was
+// freed takes this path whatever the flag.
+func (b *Backend) EmbedRows(w, scales, biases, ids engine.Tensor, groupSize, bits int) engine.Tensor {
+	tw, ts, tb, ti := as(w), as(scales), as(biases), as(ids)
+	if !tw.dropped && (!embedRowsWanted || b.cpu || bits != 4 || groupSize%32 != 0 || len(tw.shape) != 2) {
+		return nil
+	}
+	q := tw.q4
+	if q == nil {
+		q = b.q4_1(tw, ts, tb, groupSize, bits)
+	}
+	if q == nil || len(q.shape) != 2 {
+		return nil
+	}
+	if !check {
+		b.dropTable(tw, ts, tb)
+	}
+	n := numel(ti.shape)
+	return b.op(engine.F32, []int{n, q.shape[1]}, []*tensor{q, ti}, func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor {
+		return C.ggml_get_rows(ctx, q.t, C.ggml_reshape_1d(ctx, ti.t, C.int64_t(n)))
+	})
+}
+
+// dropTable frees an embedding's packed words, scales and zero points once
+// its repack holds it and its rows are read from the repack (EmbedRows).
+func (b *Backend) dropTable(tw, ts, tb *tensor) {
+	for _, t := range []*tensor{tw, ts, tb} {
+		t.gathered = false
+	}
+	b.dropPacked(tw, ts, tb)
+}
+
 // rangeCheck (under JANIS_GGML_CHECK) reports affine parameters f16 cannot
 // hold: a NaN, an infinity, or a magnitude past 65504 becomes Inf in a
 // Q4_1 block and NaN in the matmul.

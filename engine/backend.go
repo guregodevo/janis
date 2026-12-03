@@ -304,6 +304,15 @@ type DeltaConvScanner interface {
 // the tail and transposed, it was three copies of the conv's input a layer of
 // a prefill. nil when the backend does not take this path (then cut, join
 // and convolve as before). The result is [B, K-1+S-K+1, width], the conv's.
+// EmbedRower is a backend that looks rows of an affine-quantized embedding
+// up on the device, as llama.cpp does: [numel(ids), in] in f32, the rows
+// the host would dequantize. nil where it does not (then the rows are
+// gathered and dequantized as before).
+type EmbedRower interface {
+	EmbedRows(w, scales, biases, ids Tensor, groupSize, bits int) Tensor
+}
+
+// CutConvolver is the backend side of the conv over a cut (see above).
 type CutConvolver interface {
 	Conv1dDepthwiseOver(tail, y Tensor, start, width int, w Tensor) Tensor
 }
