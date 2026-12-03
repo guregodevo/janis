@@ -172,8 +172,6 @@ type Backend struct {
 	repack C.ggml_backend_buffer_type_t
 	// cpu is whether the backend runs on the cores.
 	cpu bool
-	// pins is the pinned host memory the marks' copies are queued into (hostcopy.go).
-	pins *pinnedPool
 	// recCap is the node capacity rec was made with (newRec).
 	recCap int
 	// flash is whether attention is ggml's fused flash attention (SDPA);
