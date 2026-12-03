@@ -51,7 +51,7 @@ import (
 	"math"
 	"os"
 
-	"github.com/guregodevo/janis/engine"
+	"github.com/guregodevo/memdoorllm/engine"
 )
 
 // The modes of an RMS_NORM node's op_params[1]

@@ -14,16 +14,16 @@ import (
 	"sync"
 	"time"
 
-	"github.com/guregodevo/janis/chat"
-	"github.com/guregodevo/janis/engine"
-	"github.com/guregodevo/janis/gemma"
-	"github.com/guregodevo/janis/grammar"
-	"github.com/guregodevo/janis/hostfit"
-	"github.com/guregodevo/janis/inkling2"
-	"github.com/guregodevo/janis/qwen"
-	"github.com/guregodevo/janis/qwen35"
-	"github.com/guregodevo/janis/safetensors"
-	"github.com/guregodevo/janis/tokenizer"
+	"github.com/guregodevo/memdoorllm/chat"
+	"github.com/guregodevo/memdoorllm/engine"
+	"github.com/guregodevo/memdoorllm/gemma"
+	"github.com/guregodevo/memdoorllm/grammar"
+	"github.com/guregodevo/memdoorllm/hostfit"
+	"github.com/guregodevo/memdoorllm/inkling2"
+	"github.com/guregodevo/memdoorllm/qwen"
+	"github.com/guregodevo/memdoorllm/qwen35"
+	"github.com/guregodevo/memdoorllm/safetensors"
+	"github.com/guregodevo/memdoorllm/tokenizer"
 )
 
 // Repetition-penalty defaults for local decoding, tunable via env. 1.1 over the

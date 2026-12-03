@@ -9,8 +9,8 @@ import (
 	"math/rand"
 	"testing"
 
-	"github.com/guregodevo/janis/cpu"
-	"github.com/guregodevo/janis/engine"
+	"github.com/guregodevo/memdoorllm/cpu"
+	"github.com/guregodevo/memdoorllm/engine"
 )
 
 // The CPU backend is the oracle (it is proven against MLX by

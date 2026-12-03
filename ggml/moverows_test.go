@@ -5,7 +5,7 @@ package ggml
 import (
 	"testing"
 
-	"github.com/guregodevo/janis/engine"
+	"github.com/guregodevo/memdoorllm/engine"
 )
 
 // takeRowsBack slices every row of a computed, pinned stack and pins each

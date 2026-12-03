@@ -6,7 +6,7 @@ import (
 	"io"
 	"net/http"
 
-	llm "github.com/guregodevo/janis"
+	llm "github.com/guregodevo/memdoorllm"
 )
 
 // Editor is a Generator whose weights a request may read and replace

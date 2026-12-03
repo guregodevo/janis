@@ -6,8 +6,8 @@ package qwen
 import (
 	"fmt"
 
-	"github.com/guregodevo/janis/engine"
-	"github.com/guregodevo/janis/safetensors"
+	"github.com/guregodevo/memdoorllm/engine"
+	"github.com/guregodevo/memdoorllm/safetensors"
 )
 
 // stDType maps a safetensors dtype string to an engine.DType.

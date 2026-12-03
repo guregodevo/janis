@@ -21,7 +21,7 @@ import (
 	"sync"
 	"unsafe"
 
-	"github.com/guregodevo/janis/engine"
+	"github.com/guregodevo/memdoorllm/engine"
 )
 
 // tensor wraps an mlx_array handle. shape is tracked Go-side; pinned protects it

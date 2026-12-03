@@ -6,8 +6,8 @@ import (
 	"os"
 	"strconv"
 
-	"github.com/guregodevo/janis/engine"
-	"github.com/guregodevo/janis/qwen"
+	"github.com/guregodevo/memdoorllm/engine"
+	"github.com/guregodevo/memdoorllm/qwen"
 )
 
 // A batched step on a backend that pools rows (engine.RelRows) reads the B

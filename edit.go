@@ -9,9 +9,9 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/guregodevo/janis/engine"
-	"github.com/guregodevo/janis/qwen"
-	"github.com/guregodevo/janis/safetensors"
+	"github.com/guregodevo/memdoorllm/engine"
+	"github.com/guregodevo/memdoorllm/qwen"
+	"github.com/guregodevo/memdoorllm/safetensors"
 )
 
 // editsFormat names a file SaveEdits writes, in its metadata.

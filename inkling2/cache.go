@@ -3,8 +3,8 @@ package inkling2
 import (
 	"os"
 
-	"github.com/guregodevo/janis/engine"
-	"github.com/guregodevo/janis/qwen"
+	"github.com/guregodevo/memdoorllm/engine"
+	"github.com/guregodevo/memdoorllm/qwen"
 )
 
 // convSlots is the number of short convolutions in a layer: the keys', the

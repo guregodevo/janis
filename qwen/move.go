@@ -1,6 +1,6 @@
 package qwen
 
-import "github.com/guregodevo/janis/engine"
+import "github.com/guregodevo/memdoorllm/engine"
 
 // MoveChunk is how many elements of a batch's rows are moved (stacked,
 // pooled or taken back) before their copies run and what they were copied

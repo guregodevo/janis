@@ -12,7 +12,7 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/guregodevo/janis/hostfit"
+	"github.com/guregodevo/memdoorllm/hostfit"
 )
 
 // detachServe is `serve --detach`, for a CI job or a script: the model named,

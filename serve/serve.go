@@ -33,8 +33,8 @@ import (
 	"time"
 	"unicode/utf8"
 
-	llm "github.com/guregodevo/janis"
-	"github.com/guregodevo/janis/hostfit"
+	llm "github.com/guregodevo/memdoorllm"
+	"github.com/guregodevo/memdoorllm/hostfit"
 )
 
 // Generator is what the server needs from a loaded model: the engine, or a

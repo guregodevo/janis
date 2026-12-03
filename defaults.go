@@ -8,10 +8,10 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/guregodevo/janis/engine"
-	"github.com/guregodevo/janis/inkling2"
-	"github.com/guregodevo/janis/qwen"
-	"github.com/guregodevo/janis/qwen35"
+	"github.com/guregodevo/memdoorllm/engine"
+	"github.com/guregodevo/memdoorllm/inkling2"
+	"github.com/guregodevo/memdoorllm/qwen"
+	"github.com/guregodevo/memdoorllm/qwen35"
 )
 
 // ggmlFastPath sets a switch the ggml package reads (ggml.SetFastPath); nil

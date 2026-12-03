@@ -12,11 +12,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/guregodevo/janis/engine"
-	"github.com/guregodevo/janis/ggml"
-	"github.com/guregodevo/janis/hostfit"
-	"github.com/guregodevo/janis/qwen"
-	"github.com/guregodevo/janis/safetensors"
+	"github.com/guregodevo/memdoorllm/engine"
+	"github.com/guregodevo/memdoorllm/ggml"
+	"github.com/guregodevo/memdoorllm/hostfit"
+	"github.com/guregodevo/memdoorllm/qwen"
+	"github.com/guregodevo/memdoorllm/safetensors"
 )
 
 // ggmlModel loads JANIS_BATCH_MODEL (default Qwen3.5-0.8B-MLX-4bit) on the

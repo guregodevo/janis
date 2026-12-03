@@ -6,9 +6,9 @@ import (
 	"math"
 	"testing"
 
-	"github.com/guregodevo/janis/engine"
-	"github.com/guregodevo/janis/ggml"
-	"github.com/guregodevo/janis/qwen"
+	"github.com/guregodevo/memdoorllm/engine"
+	"github.com/guregodevo/memdoorllm/ggml"
+	"github.com/guregodevo/memdoorllm/qwen"
 )
 
 // BATCHED STEPS WITH THE CONV UPDATE ARE THE STEPS WITHOUT IT, BIT FOR BIT

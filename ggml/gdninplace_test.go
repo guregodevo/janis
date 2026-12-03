@@ -5,7 +5,7 @@ package ggml
 import (
 	"testing"
 
-	"github.com/guregodevo/janis/engine"
+	"github.com/guregodevo/memdoorllm/engine"
 )
 
 // recordedScan records a batched step of the gated delta net over a carried

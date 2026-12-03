@@ -14,7 +14,7 @@ import (
 )
 
 // releases is where janis's releases are. A var: a test serves its own.
-var releases = "https://github.com/guregodevo/janis/releases"
+var releases = "https://github.com/guregodevo/memdoorllm/releases"
 
 // latestRelease is the tag of the newest release: where releases/latest
 // redirects. No API call, so no rate limit and no token.

@@ -11,7 +11,7 @@ import (
 	"os"
 	"strconv"
 
-	"github.com/guregodevo/janis/engine"
+	"github.com/guregodevo/memdoorllm/engine"
 )
 
 // gdnInPlaceWanted is JANIS_GGML_GDN_INPLACE=1: a recorded batched step's

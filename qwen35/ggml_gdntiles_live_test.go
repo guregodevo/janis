@@ -10,9 +10,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/guregodevo/janis/ggml"
-	"github.com/guregodevo/janis/hostfit"
-	"github.com/guregodevo/janis/tokenizer"
+	"github.com/guregodevo/memdoorllm/ggml"
+	"github.com/guregodevo/memdoorllm/hostfit"
+	"github.com/guregodevo/memdoorllm/tokenizer"
 )
 
 // gdnPair is the two layouts JANIS_GDN_CMP names ("0,6" by default): the

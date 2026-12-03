@@ -7,7 +7,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/guregodevo/janis/safetensors"
+	"github.com/guregodevo/memdoorllm/safetensors"
 )
 
 // The container tests run against a real model stored in TWO containers, so the

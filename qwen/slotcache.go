@@ -7,7 +7,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/guregodevo/janis/engine"
+	"github.com/guregodevo/memdoorllm/engine"
 )
 
 // slotCacheEnabled gates the decode-path expert slot cache — on by default

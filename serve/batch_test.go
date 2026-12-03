@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	llm "github.com/guregodevo/janis"
+	llm "github.com/guregodevo/memdoorllm"
 )
 
 // fakeBatcher decodes "reply to <last message>" a word per step, with every

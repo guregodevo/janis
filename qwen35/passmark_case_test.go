@@ -5,8 +5,8 @@ import (
 	"math"
 	"testing"
 
-	"github.com/guregodevo/janis/engine"
-	"github.com/guregodevo/janis/qwen"
+	"github.com/guregodevo/memdoorllm/engine"
+	"github.com/guregodevo/memdoorllm/qwen"
 )
 
 // passMarkTurns is a conversation's first turn, then a second prompt that

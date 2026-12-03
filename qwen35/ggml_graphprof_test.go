@@ -9,8 +9,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/guregodevo/janis/engine"
-	"github.com/guregodevo/janis/qwen"
+	"github.com/guregodevo/memdoorllm/engine"
+	"github.com/guregodevo/memdoorllm/qwen"
 )
 
 // WHERE A PROMPT'S HOST TIME GOES, on ggml: 30 prompts of ~1,100 tokens

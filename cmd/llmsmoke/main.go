@@ -15,8 +15,8 @@ import (
 	"strconv"
 	"time"
 
-	"github.com/guregodevo/janis"
-	"github.com/guregodevo/janis/hostfit"
+	"github.com/guregodevo/memdoorllm"
+	"github.com/guregodevo/memdoorllm/hostfit"
 )
 
 func main() {

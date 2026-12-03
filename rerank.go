@@ -4,10 +4,10 @@ import (
 	"os"
 	"strconv"
 
-	"github.com/guregodevo/janis/engine"
-	"github.com/guregodevo/janis/reranker"
-	"github.com/guregodevo/janis/safetensors"
-	"github.com/guregodevo/janis/tokenizer"
+	"github.com/guregodevo/memdoorllm/engine"
+	"github.com/guregodevo/memdoorllm/reranker"
+	"github.com/guregodevo/memdoorllm/safetensors"
+	"github.com/guregodevo/memdoorllm/tokenizer"
 )
 
 // XLM-RoBERTa special token ids (shared by bge-m3 and bge-reranker).

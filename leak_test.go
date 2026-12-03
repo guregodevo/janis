@@ -11,7 +11,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/guregodevo/janis/mlxc"
+	"github.com/guregodevo/memdoorllm/mlxc"
 )
 
 // TestEmbedMemoryGrowth probes whether MLX's buffer-reuse cache grows unbounded

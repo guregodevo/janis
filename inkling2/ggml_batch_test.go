@@ -6,8 +6,8 @@ import (
 	"fmt"
 	"testing"
 
-	"github.com/guregodevo/janis/ggml"
-	"github.com/guregodevo/janis/qwen"
+	"github.com/guregodevo/memdoorllm/ggml"
+	"github.com/guregodevo/memdoorllm/qwen"
 )
 
 // A BATCHED STEP ON GGML GIVES EACH CONVERSATION THE LOGITS OF ITS STEP

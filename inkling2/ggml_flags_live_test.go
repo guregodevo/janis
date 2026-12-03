@@ -9,9 +9,9 @@ import (
 	"runtime"
 	"testing"
 
-	"github.com/guregodevo/janis/ggml"
-	"github.com/guregodevo/janis/hostfit"
-	"github.com/guregodevo/janis/safetensors"
+	"github.com/guregodevo/memdoorllm/ggml"
+	"github.com/guregodevo/memdoorllm/hostfit"
+	"github.com/guregodevo/memdoorllm/safetensors"
 )
 
 // INKLING 2 MINI'S OPT-IN FAST PATHS MOVE THE NEXT TOKEN BY THIS MUCH.

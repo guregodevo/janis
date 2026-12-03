@@ -12,9 +12,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/guregodevo/janis/ggml"
-	"github.com/guregodevo/janis/qwen"
-	"github.com/guregodevo/janis/safetensors"
+	"github.com/guregodevo/memdoorllm/ggml"
+	"github.com/guregodevo/memdoorllm/qwen"
+	"github.com/guregodevo/memdoorllm/safetensors"
 )
 
 // WHAT A BATCHED STEP OF THE REAL MODEL COSTS, BY THE NUMBER OF ROWS.

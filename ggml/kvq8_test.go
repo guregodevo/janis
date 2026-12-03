@@ -8,8 +8,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/guregodevo/janis/cpu"
-	"github.com/guregodevo/janis/engine"
+	"github.com/guregodevo/memdoorllm/cpu"
+	"github.com/guregodevo/memdoorllm/engine"
 )
 
 // JANIS_KV takes f16 (the default) and q8_0, in either case; anything else

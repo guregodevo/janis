@@ -15,7 +15,7 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/guregodevo/janis/evals"
+	"github.com/guregodevo/memdoorllm/evals"
 )
 
 const defaultURL = "http://127.0.0.1:8090"

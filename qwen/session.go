@@ -10,7 +10,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/guregodevo/janis/engine"
+	"github.com/guregodevo/memdoorllm/engine"
 )
 
 // debugPrefill logs the prefix-reuse split per generation (MLX_DEBUG_PREFILL=1)

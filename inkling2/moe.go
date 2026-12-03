@@ -7,8 +7,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/guregodevo/janis/engine"
-	"github.com/guregodevo/janis/safetensors"
+	"github.com/guregodevo/memdoorllm/engine"
+	"github.com/guregodevo/memdoorllm/safetensors"
 )
 
 // nvfp4Unit is what MLX divides an nvfp4 global scale by: the largest

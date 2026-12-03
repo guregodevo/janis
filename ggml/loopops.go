@@ -15,7 +15,7 @@ import (
 	"runtime"
 	"sync"
 
-	"github.com/guregodevo/janis/engine"
+	"github.com/guregodevo/memdoorllm/engine"
 )
 
 // The operations of engine.LoopOps (Inkling 2), on the nodes llama.cpp's

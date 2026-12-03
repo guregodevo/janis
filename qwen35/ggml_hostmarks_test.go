@@ -7,7 +7,7 @@ import (
 	"math"
 	"testing"
 
-	"github.com/guregodevo/janis/qwen"
+	"github.com/guregodevo/memdoorllm/qwen"
 )
 
 // JANIS_HOST_MARKS=1: A MARK KEPT IN HOST MEMORY GIVES THE NEXT TURN'S LOGITS,

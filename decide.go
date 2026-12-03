@@ -7,8 +7,8 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/guregodevo/janis/chat"
-	"github.com/guregodevo/janis/qwen"
+	"github.com/guregodevo/memdoorllm/chat"
+	"github.com/guregodevo/memdoorllm/qwen"
 )
 
 // Decide is the engine's decision primitive: typed questions about one piece

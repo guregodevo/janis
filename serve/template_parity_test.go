@@ -6,7 +6,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/guregodevo/janis/chat"
+	"github.com/guregodevo/memdoorllm/chat"
 )
 
 // The prompt janis writes for a Qwen3.5-family model is the one the model's

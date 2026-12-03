@@ -5,7 +5,7 @@ package qwen35
 import (
 	"testing"
 
-	"github.com/guregodevo/janis/ggml"
+	"github.com/guregodevo/memdoorllm/ggml"
 )
 
 // A PROMPT READ WITH FEWER COPIES GIVES THE SAME LOGITS (JANIS_GGML_FEWER_COPIES=1),

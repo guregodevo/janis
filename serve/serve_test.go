@@ -16,7 +16,7 @@ import (
 	"testing"
 	"time"
 
-	llm "github.com/guregodevo/janis"
+	llm "github.com/guregodevo/memdoorllm"
 )
 
 // fakeEngine answers with a script and records the rendered prompt.

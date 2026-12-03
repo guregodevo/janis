@@ -6,7 +6,7 @@ import (
 	"math"
 	"testing"
 
-	"github.com/guregodevo/janis/ggml"
+	"github.com/guregodevo/memdoorllm/ggml"
 )
 
 // 8-BIT FLOAT EXPERTS AS Q8_0 TAKE HALF THE MEMORY AND KEEP THE LOGITS.

@@ -13,7 +13,7 @@ import "C"
 
 import (
 	"fmt"
-	"github.com/guregodevo/janis/engine"
+	"github.com/guregodevo/memdoorllm/engine"
 	"math"
 	"os"
 	"strconv"

@@ -7,8 +7,8 @@ import (
 	"sort"
 	"strconv"
 
-	"github.com/guregodevo/janis/engine"
-	"github.com/guregodevo/janis/safetensors"
+	"github.com/guregodevo/memdoorllm/engine"
+	"github.com/guregodevo/memdoorllm/safetensors"
 )
 
 // SampleParams controls token sampling. Temp <= 0 means greedy.

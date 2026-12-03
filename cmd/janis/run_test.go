@@ -13,8 +13,8 @@ import (
 	"testing"
 	"time"
 
-	llm "github.com/guregodevo/janis"
-	"github.com/guregodevo/janis/serve"
+	llm "github.com/guregodevo/memdoorllm"
+	"github.com/guregodevo/memdoorllm/serve"
 )
 
 // A server's state file is its own: a server that stops late never removes
