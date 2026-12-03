@@ -15,6 +15,7 @@ Prefill reads a prompt in a few large forwards. It sets the time to first token 
 | 5.7 | Larger prefill chunks are faster until memory: 2,048 / 512 / 256 tokens gave 407 / 428 / 457 ms for the 27B. | r14/r15 in #113 |
 | 5.8 | Read data where it lies, and keep state in the layout its reader wants. A view the consumer reads by its strides removes a copy; a strided join where the copy was costs about the same (concat 1.4 → 5.6 ms while copies fell 17.6 → 8.3). The lasting fix is the layout: the conv tail stored as the conv reads it. | findings 52, 63 |
 | 5.9 | Count copies by call site after each change: the 27B's prompt copies moved from the delta net (its paths now read in place) to attention (64% of 38.2 GB for 6 prompts). | finding 64 (`JANIS_GGML_COPYLOG=1`) |
+| 5.10 | A state kept inside a prompt is a cut in the recurrent layers' scan, not a forward of its own: the weights are read once either way. Judge the rounding it brings against the floor, the same prompt read in other chunks, not against bits. | finding 101 (`JANIS_PASS_MARK=1`) |
 
 ## The 27B's prefill, one ~1,150-token prompt (nsys, RTX 5090)
 

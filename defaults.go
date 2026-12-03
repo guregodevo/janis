@@ -34,7 +34,7 @@ func defaultFastPaths(cuda bool, modelType string, parallel int) map[string]stri
 		return d
 	}
 	for _, k := range []string{"JANIS_PARALLEL_SAMPLE", "JANIS_GGML_GQA_ROWS", "JANIS_FUSE_PROJ", "JANIS_GGML_GDN_INPLACE",
-		"JANIS_GGML_FEWER_COPIES", "JANIS_GGML_CONV_UPDATE", "JANIS_GGML_GDN_FUSE", "JANIS_GGML_GDN_PROMPT", "JANIS_GGML_FLASH_PROMPT", "JANIS_GGML_GDN_MMA"} {
+		"JANIS_GGML_FEWER_COPIES", "JANIS_GGML_CONV_UPDATE", "JANIS_GGML_GDN_FUSE", "JANIS_GGML_GDN_PROMPT", "JANIS_GGML_FLASH_PROMPT", "JANIS_GGML_GDN_MMA", "JANIS_PASS_MARK"} {
 		d[k] = "1"
 	}
 	d["JANIS_GGML_GDN_TILES"] = "6"
@@ -91,6 +91,8 @@ func resolveFastPaths(b engine.Backend, modelType string) {
 			engine.MoveRows = true
 		case "JANIS_HOST_MARKS":
 			qwen35.SetHostMarks(true)
+		case "JANIS_PASS_MARK":
+			qwen.SetPassMark(true)
 		case "JANIS_PREFILL_ALL":
 			defaultPrefillAll = n
 		}

@@ -28,6 +28,12 @@ type LinearCache struct {
 
 	marks map[int]linearMark // by length
 
+	// within is a length inside the next forward's rows to mark at
+	// (qwen.PassMarker), 0 for none; tail is set while the scan runs the
+	// rows after it.
+	within int
+	tail   bool
+
 	// lent is set while the conversation decodes in a batch: its tail and
 	// state are row row of the batch's stacked tensors, and Conv and State
 	// are nil. The next batched step with the same conversations in the
@@ -124,25 +130,32 @@ func (c *LinearCache) Mark() {
 
 func (c *LinearCache) Forget(n int) { delete(c.marks, n) }
 
+// MarkWithin marks the state at length n while the next forward's rows run
+// through it (qwen.PassMarker): the scan is cut in two there.
+func (c *LinearCache) MarkWithin(n int) { c.within = n }
+
 // MarkToHost moves the mark at the current length to host memory, with
 // JANIS_HOST_MARKS=1 (qwen.HostMarker). Its device tensors are the live
 // state's, so they are only let go of, not freed.
-func (c *LinearCache) MarkToHost(b engine.Backend) {
-	m, ok := c.marks[c.steps]
+func (c *LinearCache) MarkToHost(b engine.Backend) { c.MarkToHostAt(b, c.steps) }
+
+// MarkToHostAt is MarkToHost for the mark at n (qwen.PassMarker).
+func (c *LinearCache) MarkToHostAt(b engine.Backend, n int) {
+	m, ok := c.marks[n]
 	hk, isKeeper := b.(engine.HostKeeper)
 	if !hostMarks || !ok || !isKeeper || m.state == nil || m.conv == nil {
 		return
 	}
 	if hostMarksLater {
 		m.later = true
-		c.marks[c.steps] = m
+		c.marks[n] = m
 		return
 	}
 	hconv, hstate := hk.ToHost(m.conv), hk.ToHost(m.state)
 	if hconv == nil || hstate == nil {
 		return
 	}
-	c.marks[c.steps] = linearMark{hconv: hconv, hstate: hstate}
+	c.marks[n] = linearMark{hconv: hconv, hstate: hstate}
 }
 
 // hostMarksLater (JANIS_HOST_MARKS_LATER=1, with JANIS_HOST_MARKS=1) leaves
@@ -413,6 +426,27 @@ func (d *GatedDeltaNet) cut(b engine.Backend, whole engine.Tensor, i int) engine
 // shifted in place (engine.ConvUpdater).
 func (d *GatedDeltaNet) scan(b engine.Backend, qkv, aProj, bProj engine.Tensor, caches []*LinearCache, S int, held *rowsOn, whole engine.Tensor) engine.Tensor {
 	B := len(caches)
+	if B == 1 && caches[0] != nil && caches[0].within > 0 {
+		// A mark inside these rows (qwen.PassMarker): the rows before it,
+		// the mark, then the rest from it. The projections stay one pass.
+		c := caches[0]
+		m := c.within - c.steps
+		c.within = 0
+		if m > 0 && m < S {
+			rows := func(t engine.Tensor, from, to int) engine.Tensor {
+				if t == nil {
+					return nil
+				}
+				return b.Slice(t, 1, from, to)
+			}
+			y0 := d.scan(b, rows(qkv, 0, m), rows(aProj, 0, m), rows(bProj, 0, m), caches, m, held, rows(whole, 0, m))
+			c.Mark()
+			c.tail = true
+			y1 := d.scan(b, rows(qkv, m, S), rows(aProj, m, S), rows(bProj, m, S), caches, S-m, held, rows(whole, m, S))
+			c.tail = false
+			return b.Concat(y0, y1, 1)
+		}
+	}
 	convDim := 2*d.KHeads*d.KDim + d.VHeads*d.VDim
 	keyDim := d.KHeads * d.KDim
 	if B > 1 {
@@ -459,7 +493,7 @@ func (d *GatedDeltaNet) scan(b engine.Backend, qkv, aProj, bProj engine.Tensor, 
 	var newTails, convOut engine.Tensor
 	// A prompt's conv, SiLU, q and k norm, gates and scan in one kernel and
 	// the scan, as vLLM's gdn_prefill_conv runs them (engine.GatedDeltaPrompter).
-	if gp, ok := b.(engine.GatedDeltaPrompter); ok && whole != nil && B == 1 && S > 1 && lent == nil && d.ConvK == 4 && d.KDim == d.VDim {
+	if gp, ok := b.(engine.GatedDeltaPrompter); ok && whole != nil && B == 1 && (S > 1 || caches[0].tail) && lent == nil && d.ConvK == 4 && d.KDim == d.VDim {
 		nt := engine.Zeros(b, 1, d.ConvK-1, convDim)
 		offA := d.inRows[0] + d.inRows[1]
 		if y, st, ok := gp.GatedDeltaPrompt(whole, tails, nt, d.ConvW, offA, offA+d.inRows[2], d.dtBias32, d.NegA, d.stackStates(b, caches), d.KHeads, d.VHeads, d.KDim); ok {
