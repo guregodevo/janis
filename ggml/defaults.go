@@ -2,7 +2,11 @@
 
 package ggml
 
-import "strings"
+import (
+	"strings"
+
+	"github.com/guregodevo/memdoorllm/engine"
+)
 
 // IsCUDA reports whether the backend runs on an NVIDIA GPU (ggml-cuda), where
 // memdoorllm's fast paths were measured.
@@ -29,6 +33,8 @@ func SetFastPath(name string, on bool, n int) {
 		gdnFuseWanted = on
 	case "MEMDOORLLM_GGML_GDN_MMA":
 		gdnMMAWanted = on
+	case "MEMDOORLLM_GGML_GPU_SAMPLE":
+		engine.GPUSample = on
 	case "MEMDOORLLM_GGML_EMBED_ROWS":
 		embedRowsWanted = on
 	case "MEMDOORLLM_GGML_GDN_PROMPT":

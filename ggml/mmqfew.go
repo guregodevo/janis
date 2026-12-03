@@ -29,6 +29,11 @@ static int memdoorllm_mmq_few_patched(void) {
 	return f != NULL ? f() : 0;
 }
 
+static int memdoorllm_mmq_only_switch(int on) {
+	int (*f)(int) = (int (*)(int)) memdoorllm_mmq_few_sym("memdoorllm_mmq_only_set");
+	return f != NULL ? f(on) : -1;
+}
+
 static int memdoorllm_mmq_few_switch(int on) {
 	int (*f)(int) = (int (*)(int)) memdoorllm_mmq_few_sym("memdoorllm_mmq_few_set");
 	return f != NULL ? f(on) : -1;
@@ -50,4 +55,16 @@ func SetMMQFew(on bool) bool {
 		v = 1
 	}
 	return C.memdoorllm_mmq_few_switch(C.int(v)) == 1
+}
+
+// SetMMQOnly gives every quantized matmul to MMQ at any number of rows
+// (true) or lets ggml pick by rows (false), and returns what it was: a row's
+// result then does not depend on the rows beside it, as vLLM's
+// VLLM_BATCH_INVARIANT. For tests; false and nothing changed without the patch.
+func SetMMQOnly(on bool) bool {
+	v := 0
+	if on {
+		v = 1
+	}
+	return C.memdoorllm_mmq_only_switch(C.int(v)) == 1
 }
