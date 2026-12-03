@@ -29,7 +29,8 @@ if [ "$(uname -s)" = Linux ]; then
 	# each a script editing the source; the tag names them, so a change
 	# rebuilds): gdn-inplace, the gated delta net's state written in place.
 	patches=(); [ -n "$cuda" ] && patches=("$ROOT"/scripts/ggml-patches/*.py)
-	flavor=cpu; [ -n "$cuda" ] && flavor=cuda-$(cat "${patches[@]}" | cksum | cut -d' ' -f1); [ -n "$static" ] && flavor=cpu-static
+	# The flavor hashes the scripts and the files they copy in (ggml-patches/<name>/), so a change to either rebuilds.
+	flavor=cpu; [ -n "$cuda" ] && flavor=cuda-$(cat "${patches[@]}" $(find "$ROOT"/scripts/ggml-patches -mindepth 2 -type f | sort) | cksum | cut -d' ' -f1); [ -n "$static" ] && flavor=cpu-static
 	if [ -f "$DEST/.tag" ] && [ "$(cat "$DEST/.tag")" = "$TAG-$flavor" ]; then
 		exit 0
 	fi
