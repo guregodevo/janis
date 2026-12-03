@@ -9,9 +9,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/guregodevo/janis/engine"
-	"github.com/guregodevo/janis/qwen"
-	"github.com/guregodevo/janis/qwen35"
+	"github.com/guregodevo/memdoorllm/engine"
+	"github.com/guregodevo/memdoorllm/qwen"
+	"github.com/guregodevo/memdoorllm/qwen35"
 )
 
 // parallel is how many replies a server decodes together (JANIS_PARALLEL).

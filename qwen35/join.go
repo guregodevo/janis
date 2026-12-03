@@ -1,8 +1,8 @@
 package qwen35
 
 import (
-	"github.com/guregodevo/janis/engine"
-	"github.com/guregodevo/janis/qwen"
+	"github.com/guregodevo/memdoorllm/engine"
+	"github.com/guregodevo/memdoorllm/qwen"
 )
 
 // joinAhead stacks the conversations' recurrent states and pools their keys

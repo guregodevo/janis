@@ -4,7 +4,7 @@ import (
 	"fmt"
 	"net/http"
 
-	llm "github.com/guregodevo/janis"
+	llm "github.com/guregodevo/memdoorllm"
 )
 
 // HiddenReader is a Generator whose residual stream a request may read

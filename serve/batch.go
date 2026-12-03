@@ -11,7 +11,7 @@ import (
 	"sync"
 	"time"
 
-	llm "github.com/guregodevo/janis"
+	llm "github.com/guregodevo/memdoorllm"
 )
 
 // Batcher is a Generator that decodes several replies together

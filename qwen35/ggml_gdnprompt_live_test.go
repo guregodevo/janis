@@ -6,8 +6,8 @@ import (
 	"math"
 	"testing"
 
-	"github.com/guregodevo/janis/ggml"
-	"github.com/guregodevo/janis/qwen"
+	"github.com/guregodevo/memdoorllm/ggml"
+	"github.com/guregodevo/memdoorllm/qwen"
 )
 
 // A PROMPT THROUGH VLLM'S PREFILL CONV GIVES THE NEXT TOKEN, THE TAILS AND THE

@@ -7,8 +7,8 @@ import (
 	"math"
 	"testing"
 
-	"github.com/guregodevo/janis/ggml"
-	"github.com/guregodevo/janis/qwen"
+	"github.com/guregodevo/memdoorllm/ggml"
+	"github.com/guregodevo/memdoorllm/qwen"
 )
 
 // JANIS_GGML_EMBED_ROWS=1: A PROMPT'S TOKENS LOOKED UP ON THE DEVICE GIVE

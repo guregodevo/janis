@@ -19,7 +19,7 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/guregodevo/janis/serve"
+	"github.com/guregodevo/memdoorllm/serve"
 )
 
 // A server's lifecycle (janis#18): every `janis serve`, in the foreground or

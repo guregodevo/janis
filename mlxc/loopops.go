@@ -12,7 +12,7 @@ import "C"
 import (
 	"unsafe"
 
-	"github.com/guregodevo/janis/engine"
+	"github.com/guregodevo/memdoorllm/engine"
 )
 
 // The operations of engine.LoopOps.

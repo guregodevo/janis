@@ -8,8 +8,8 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/guregodevo/janis/engine"
-	"github.com/guregodevo/janis/safetensors"
+	"github.com/guregodevo/memdoorllm/engine"
+	"github.com/guregodevo/memdoorllm/safetensors"
 )
 
 // moeReadConcurrency bounds in-flight expert-row preads per store. Apple SSDs

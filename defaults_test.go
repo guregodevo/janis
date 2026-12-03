@@ -5,8 +5,8 @@ import (
 	"reflect"
 	"testing"
 
-	"github.com/guregodevo/janis/hostfit"
-	"github.com/guregodevo/janis/qwen"
+	"github.com/guregodevo/memdoorllm/hostfit"
+	"github.com/guregodevo/memdoorllm/qwen"
 )
 
 // THE FAST PATHS ARE ON BY DEFAULT ONLY WHERE THEY WERE MEASURED BETTER

@@ -156,7 +156,7 @@ import (
 	"unsafe"
 	"weak"
 
-	"github.com/guregodevo/janis/engine"
+	"github.com/guregodevo/memdoorllm/engine"
 )
 
 // Backend is one ggml backend (CPU, or the device JANIS_GGML_DEVICE names)

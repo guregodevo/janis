@@ -6,7 +6,7 @@ import (
 	"math"
 	"testing"
 
-	"github.com/guregodevo/janis/ggml"
+	"github.com/guregodevo/memdoorllm/ggml"
 )
 
 // A PROMPT THROUGH LLAMA.CPP'S CHUNKED GATED DELTA NET GIVES THE KERNEL'S NEXT

@@ -6,7 +6,7 @@ import (
 	"math"
 	"testing"
 
-	"github.com/guregodevo/janis/engine"
+	"github.com/guregodevo/memdoorllm/engine"
 )
 
 // THE PROMPT OP IS THE CONV, SILU, GATES AND SCAN OF THE SEPARATE OPS.

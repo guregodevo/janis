@@ -12,7 +12,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/guregodevo/janis/mlxc"
+	"github.com/guregodevo/memdoorllm/mlxc"
 )
 
 // TestGatewayMemoryProfile reproduces the gateway's exact MLX workload in

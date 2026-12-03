@@ -11,8 +11,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/guregodevo/janis/cpu"
-	"github.com/guregodevo/janis/engine"
+	"github.com/guregodevo/memdoorllm/cpu"
+	"github.com/guregodevo/memdoorllm/engine"
 )
 
 // The q_proj of Qwen3-0.6B: [2048, 1024] affine 4-bit against 13 tokens in

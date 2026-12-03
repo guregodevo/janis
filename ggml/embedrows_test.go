@@ -8,7 +8,7 @@ import (
 	"math/rand"
 	"testing"
 
-	"github.com/guregodevo/janis/engine"
+	"github.com/guregodevo/memdoorllm/engine"
 )
 
 // THE EMBEDDING LOOKED UP ON THE DEVICE GIVES THE HOST'S ROWS

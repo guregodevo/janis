@@ -1,6 +1,6 @@
 package qwen
 
-import "github.com/guregodevo/janis/engine"
+import "github.com/guregodevo/memdoorllm/engine"
 
 // Param is one weight an edit may replace, by its checkpoint name: Quant is
 // set for an affine-quantized matrix (named by its ".weight"), Plain for a

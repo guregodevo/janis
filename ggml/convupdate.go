@@ -37,7 +37,7 @@ import "C"
 import (
 	"os"
 
-	"github.com/guregodevo/janis/engine"
+	"github.com/guregodevo/memdoorllm/engine"
 )
 
 // convUpdateOp is op_params[0] of an SSM_CONV node in update mode

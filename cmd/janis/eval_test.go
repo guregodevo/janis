@@ -11,7 +11,7 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/guregodevo/janis/evals"
+	"github.com/guregodevo/memdoorllm/evals"
 )
 
 // weightsServer stands in for janis serve --edit: two weights, edits kept

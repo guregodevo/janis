@@ -5,7 +5,7 @@ package qwen35
 import (
 	"testing"
 
-	"github.com/guregodevo/janis/ggml"
+	"github.com/guregodevo/memdoorllm/ggml"
 )
 
 // JANIS_PASS_MARK=1: THE MARK ONE TOKEN SHORT OF A PROMPT'S END, KEPT INSIDE

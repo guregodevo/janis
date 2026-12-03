@@ -10,7 +10,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/guregodevo/janis/hostfit"
+	"github.com/guregodevo/memdoorllm/hostfit"
 )
 
 // pull downloads an mlx-community model into the HuggingFace cache layout

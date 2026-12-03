@@ -6,7 +6,7 @@ import (
 	"math"
 	"testing"
 
-	"github.com/guregodevo/janis/ggml"
+	"github.com/guregodevo/memdoorllm/ggml"
 )
 
 // A PROMPT'S ATTENTION IN THE FLASH KERNEL GIVES THE NEXT TOKEN OF THE THREE

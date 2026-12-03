@@ -10,8 +10,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/guregodevo/janis/engine"
-	"github.com/guregodevo/janis/hostfit"
+	"github.com/guregodevo/memdoorllm/engine"
+	"github.com/guregodevo/memdoorllm/hostfit"
 )
 
 // batchEngine opens JANIS_BATCH_MODEL (Qwen3.5-0.8B-MLX-4bit by default)

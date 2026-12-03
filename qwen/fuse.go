@@ -5,8 +5,8 @@ import (
 	"os"
 	"slices"
 
-	"github.com/guregodevo/janis/engine"
-	"github.com/guregodevo/janis/safetensors"
+	"github.com/guregodevo/memdoorllm/engine"
+	"github.com/guregodevo/memdoorllm/safetensors"
 )
 
 // FuseProjections is JANIS_FUSE_PROJ=1: the projections of one input are

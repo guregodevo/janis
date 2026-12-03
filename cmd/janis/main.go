@@ -25,7 +25,7 @@ import (
 	"fmt"
 	"os"
 
-	"github.com/guregodevo/janis/hostfit"
+	"github.com/guregodevo/memdoorllm/hostfit"
 )
 
 func main() {

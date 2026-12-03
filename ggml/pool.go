@@ -12,7 +12,7 @@ import "C"
 import (
 	"os"
 
-	"github.com/guregodevo/janis/engine"
+	"github.com/guregodevo/memdoorllm/engine"
 )
 
 // A batched decode step's attention read each conversation's own cache:

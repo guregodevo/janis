@@ -6,7 +6,7 @@ import (
 	"math"
 	"testing"
 
-	"github.com/guregodevo/janis/engine"
+	"github.com/guregodevo/memdoorllm/engine"
 )
 
 // A DECODE TOKEN'S CONV UPDATE IS THE JOINED CONV'S BITS, AND SHIFTS THE

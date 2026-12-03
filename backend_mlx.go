@@ -5,9 +5,9 @@ package llm
 import (
 	"os"
 
-	"github.com/guregodevo/janis/cpu"
-	"github.com/guregodevo/janis/engine"
-	"github.com/guregodevo/janis/mlxc"
+	"github.com/guregodevo/memdoorllm/cpu"
+	"github.com/guregodevo/memdoorllm/engine"
+	"github.com/guregodevo/memdoorllm/mlxc"
 )
 
 // newBackend returns the Apple-Silicon MLX backend by default. Setting

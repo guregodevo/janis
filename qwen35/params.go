@@ -4,7 +4,7 @@ import (
 	"fmt"
 	"slices"
 
-	"github.com/guregodevo/janis/qwen"
+	"github.com/guregodevo/memdoorllm/qwen"
 )
 
 // Params lists the weights an edit may replace, by checkpoint name. The

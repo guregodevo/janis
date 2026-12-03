@@ -11,8 +11,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/guregodevo/janis/ggml"
-	"github.com/guregodevo/janis/qwen"
+	"github.com/guregodevo/memdoorllm/ggml"
+	"github.com/guregodevo/memdoorllm/qwen"
 )
 
 // WHAT THE DEVICE HOLDS, LOADED AND PER STREAM.

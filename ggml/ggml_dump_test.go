@@ -9,8 +9,8 @@ import (
 	"os"
 	"testing"
 
-	"github.com/guregodevo/janis/cpu"
-	"github.com/guregodevo/janis/engine"
+	"github.com/guregodevo/memdoorllm/cpu"
+	"github.com/guregodevo/memdoorllm/engine"
 )
 
 // TestDumpedQuantMatmul replays a QuantMatmul the check dumped under
