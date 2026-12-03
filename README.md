@@ -219,10 +219,9 @@ JANIS_PARALLEL=12 JANIS_GGML_DEVICE=gpu janis serve --model Qwen3.8-27B-4bit
 # Qwen3.8-27B: 20 streams. The measured fast paths are on by default on an
 # NVIDIA GPU (docs/flags.md); janis prints them, and JANIS_<NAME>=0 turns one off.
 JANIS_PARALLEL=20 JANIS_GGML_DEVICE=gpu janis serve --model Qwen3.8-27B-4bit
-# Inkling 2 Mini: the row above, its settings opt-in
-JANIS_PARALLEL=40 JANIS_GGML_DEVICE=gpu JANIS_INKLING_ROWS=1 JANIS_FIXED_ROWS=1 \
-  JANIS_INKLING_HOST_MARKS=1 JANIS_GGML_FLATCONV=1 JANIS_PARALLEL_SAMPLE=1 \
-  JANIS_GGML_MXFP8=q8_0 JANIS_GGML_SHORTDOTS=1 janis serve --model Inkling-2-Mini-4bit
+# Inkling 2 Mini: 40 streams. Its fast paths are on by default on an NVIDIA GPU
+# (finding 103), as the 27B's are.
+JANIS_PARALLEL=40 JANIS_GGML_DEVICE=gpu janis serve --model Inkling-2-Mini-4bit
 ```
 
 ### Decisions (a local Jev)

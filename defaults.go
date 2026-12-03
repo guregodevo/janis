@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/guregodevo/janis/engine"
+	"github.com/guregodevo/janis/inkling2"
 	"github.com/guregodevo/janis/qwen"
 	"github.com/guregodevo/janis/qwen35"
 )
@@ -16,35 +17,87 @@ import (
 // in a build without ggml.
 var ggmlFastPath func(name string, on bool, n int)
 
-// defaultFastPaths is the value each measured fast path takes when its env
-// var is not set, for a model of modelType on a backend (cuda: ggml on an
-// NVIDIA GPU) decoding up to parallel replies together (docs/flags.md). Each
-// is on only where a GPU run measured it better: the Qwen3.5 family on CUDA
-// (Qwen3.8-27B 4-bit on RTX 5090 hosts, 2026-11-29 to 2026-12-02). Rows kept
-// stacked across joins, which the conv update needs, did 1.0 to 3.6% more
-// at 2, 6 and 12 streams (r58): on whenever replies decode together. Prompt
-// marks in host memory are what let 16 and more short conversations fit on
-// a 32 GB card, and four of ~19k tokens (up to four marks a conversation,
-// 150 MiB each on the 27B, #141); they add 25-30 ms to a prompt and take
-// no tok/s (r58): on whenever replies decode together. Elsewhere (Metal, the
-// CPU, other families) nothing was measured and nothing changes.
-func defaultFastPaths(cuda bool, modelType string, parallel int) map[string]string {
+// arch is what a model is made of, read from its config when it opens. A
+// fast path acts on a part of a model, not on a family's name: a model of
+// the same architecture gets the same defaults.
+type arch struct {
+	// deltaNet: gated delta net (linear attention) layers between full
+	// attention ones, Qwen3.5 and Qwen3.8 (full_attention_interval,
+	// linear_num_value_heads).
+	deltaNet bool
+	// relAttn: Inkling 2's relative attention over sliding windows and its
+	// depth visits, with routed experts.
+	relAttn bool
+}
+
+// archOf is the architecture of a model whose shared config is cfg;
+// inkling says its config is Inkling 2's own.
+func archOf(cfg qwen.Config, inkling bool) arch {
+	return arch{deltaNet: cfg.FullAttnInterval > 0 && cfg.LinearVHeads > 0, relAttn: inkling}
+}
+
+// fastPath is a measured fast path: the value its env var takes when not
+// set, where on says (the model's architecture, an NVIDIA GPU, the replies
+// decoded together).
+type fastPath struct {
+	env, value string
+	on         func(a arch, cuda bool, parallel int) bool
+}
+
+// fastPaths is each fast path and where a GPU run measured it better
+// (docs/flags.md, AGENTS.md rule 9). The delta net architecture: Qwen3.8-27B
+// 4-bit on RTX 5090 hosts, 2026-11-29 to 2026-12-03. Rows kept stacked
+// across joins, which the conv update needs, did 1.0 to 3.6% more at 2, 6
+// and 12 streams (r58); prompt marks in host memory let 16 and more short
+// conversations fit on a 32 GB card, and four of ~19k tokens (#141), for
+// 25-30 ms a prompt and no tok/s (r58): both whenever replies decode
+// together. Inkling 2's: Inkling 2 Mini, 40 streams on an RTX 5090 (r78):
+// the set 475.4 / 473.2 tok/s in a burst, none 56.6 and out of memory;
+// without the flat conv 419.1, without short dots 424.3, without parallel
+// sampling 344.8; without Q8_0 experts, fixed rows with their marks in host
+// memory or pooled rows, out of memory or errors. Elsewhere (Metal, the CPU,
+// other architectures) nothing was measured and nothing changes.
+var fastPaths = func() []fastPath {
+	deltaNet := func(a arch, cuda bool, _ int) bool { return cuda && a.deltaNet }
+	deltaNetFrom := func(n int) func(arch, bool, int) bool {
+		return func(a arch, cuda bool, parallel int) bool { return cuda && a.deltaNet && parallel >= n }
+	}
+	relAttn := func(a arch, cuda bool, _ int) bool { return cuda && a.relAttn }
+	relAttnFrom2 := func(a arch, cuda bool, parallel int) bool { return cuda && a.relAttn && parallel >= 2 }
+	var out []fastPath
+	for _, k := range []string{"JANIS_GGML_GQA_ROWS", "JANIS_FUSE_PROJ", "JANIS_GGML_GDN_INPLACE", "JANIS_GGML_FEWER_COPIES",
+		"JANIS_GGML_CONV_UPDATE", "JANIS_GGML_GDN_FUSE", "JANIS_GGML_GDN_PROMPT", "JANIS_GGML_FLASH_PROMPT", "JANIS_GGML_GDN_MMA",
+		"JANIS_PASS_MARK", "JANIS_GGML_EMBED_ROWS"} {
+		out = append(out, fastPath{k, "1", deltaNet})
+	}
+	out = append(out,
+		fastPath{"JANIS_GGML_GDN_TILES", "6", deltaNet},
+		fastPath{"JANIS_GGML_TOPK", "84", deltaNet},
+		fastPath{"JANIS_PREFILL_ALL", "6", deltaNetFrom(6)},
+		fastPath{"JANIS_MOVE_ROWS", "1", deltaNetFrom(2)},
+		fastPath{"JANIS_HOST_MARKS", "1", deltaNetFrom(2)},
+		fastPath{"JANIS_PARALLEL_SAMPLE", "1", func(a arch, cuda bool, parallel int) bool {
+			return deltaNet(a, cuda, parallel) || relAttnFrom2(a, cuda, parallel)
+		}},
+		fastPath{"JANIS_GGML_FLATCONV", "1", relAttn},
+		fastPath{"JANIS_GGML_SHORTDOTS", "1", relAttn},
+		fastPath{"JANIS_GGML_MXFP8", "q8_0", relAttn},
+		fastPath{"JANIS_INKLING_ROWS", "1", relAttnFrom2},
+		fastPath{"JANIS_FIXED_ROWS", "1", relAttnFrom2},
+		fastPath{"JANIS_INKLING_HOST_MARKS", "1", relAttnFrom2},
+	)
+	return out
+}()
+
+// defaultFastPaths is the value each fast path takes when its env var is
+// not set, for a model of architecture a on a backend (cuda: ggml on an
+// NVIDIA GPU) decoding up to parallel replies together.
+func defaultFastPaths(cuda bool, a arch, parallel int) map[string]string {
 	d := map[string]string{}
-	if !cuda || modelType != "qwen3_5" {
-		return d
-	}
-	for _, k := range []string{"JANIS_PARALLEL_SAMPLE", "JANIS_GGML_GQA_ROWS", "JANIS_FUSE_PROJ", "JANIS_GGML_GDN_INPLACE",
-		"JANIS_GGML_FEWER_COPIES", "JANIS_GGML_CONV_UPDATE", "JANIS_GGML_GDN_FUSE", "JANIS_GGML_GDN_PROMPT", "JANIS_GGML_FLASH_PROMPT", "JANIS_GGML_GDN_MMA", "JANIS_PASS_MARK", "JANIS_GGML_EMBED_ROWS"} {
-		d[k] = "1"
-	}
-	d["JANIS_GGML_GDN_TILES"] = "6"
-	d["JANIS_GGML_TOPK"] = "84"
-	if parallel >= 6 {
-		d["JANIS_PREFILL_ALL"] = "6"
-	}
-	if parallel >= 2 {
-		d["JANIS_MOVE_ROWS"] = "1"
-		d["JANIS_HOST_MARKS"] = "1"
+	for _, f := range fastPaths {
+		if f.on(a, cuda, parallel) {
+			d[f.env] = f.value
+		}
 	}
 	return d
 }
@@ -74,13 +127,13 @@ func unsetFastPaths(d map[string]string, lookup func(string) (string, bool)) map
 // measured better for this backend and model, each one whose env var is
 // not set (an env var set, to 0 among others, decides it). It prints what
 // it turned on.
-func resolveFastPaths(b engine.Backend, modelType string) {
+func resolveFastPaths(b engine.Backend, a arch, modelType string) {
 	cuda := false
 	if c, ok := b.(interface{ IsCUDA() bool }); ok {
 		cuda = c.IsCUDA()
 	}
 	var on []string
-	for k, v := range unsetFastPaths(defaultFastPaths(cuda, modelType, parallel), os.LookupEnv) {
+	for k, v := range unsetFastPaths(defaultFastPaths(cuda, a, parallel), os.LookupEnv) {
 		n, _ := strconv.Atoi(v)
 		switch k {
 		case "JANIS_PARALLEL_SAMPLE":
@@ -91,6 +144,13 @@ func resolveFastPaths(b engine.Backend, modelType string) {
 			engine.MoveRows = true
 		case "JANIS_HOST_MARKS":
 			qwen35.SetHostMarks(true)
+		case "JANIS_FIXED_ROWS":
+			fixedRows = true
+		case "JANIS_INKLING_HOST_MARKS":
+			inkling2.SetHostMarks(true)
+		case "JANIS_GGML_FLATCONV", "JANIS_GGML_SHORTDOTS", "JANIS_GGML_MXFP8", "JANIS_INKLING_ROWS":
+			// Read where they act, at each call.
+			os.Setenv(k, v)
 		case "JANIS_PASS_MARK":
 			qwen.SetPassMark(true)
 		case "JANIS_PREFILL_ALL":
