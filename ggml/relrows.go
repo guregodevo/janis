@@ -315,11 +315,11 @@ type rowInput struct {
 	floats func([]int) []float32
 }
 
-func (in rowInput) fill(offs []int) {
+func (in rowInput) fill(rs *recording, offs []int) {
 	if in.ints != nil {
-		setInt32(in.t, in.ints(offs))
+		rs.setI(in.t, in.ints(offs))
 	} else {
-		setFloat32(in.t, in.floats(offs))
+		rs.setF(in.t, in.floats(offs))
 	}
 }
 

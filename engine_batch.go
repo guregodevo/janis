@@ -109,6 +109,16 @@ type slotDecoder interface {
 	Ran() string
 }
 
+// drainSteps collects the batched step launched ahead, if any
+// (qwen.DrainSteps, engine.GPUPipe): every entry to the engine but
+// StepChats calls it under mlxComputeMu, before it reads or changes a
+// session, a row or a cache.
+func (e *Engine) drainSteps() {
+	if e.slotDecoder != nil {
+		qwen.DrainSteps(e.bk, e.slotDecoder)
+	}
+}
+
 // fixedRowsOn is whether the slots decode as fixed rows (JANIS_FIXED_ROWS):
 // on a Qwen3.5 model, and on Inkling 2 when its rows are pooled
 // (JANIS_INKLING_ROWS=1 on ggml). Inkling 2's per-conversation batch holds
@@ -291,6 +301,7 @@ func (e *Engine) BeginChat(msgs []Message, opts Options, onDelta func(string)) (
 
 	mlxComputeMu.Lock()
 	defer mlxComputeMu.Unlock()
+	e.drainSteps()
 	e.slotSessions()
 	e.slotStats.add("encode", encoded)
 	slot := e.pickSlot(ids)
@@ -426,6 +437,9 @@ func (e *Engine) stepChats(rs []Reply) {
 		gens = append(gens, c.g)
 		set = append(set, c.slot)
 	}
+	if !slices.Equal(set, e.slotStep) || e.fixedRowsOn() {
+		e.drainSteps() // another set of rows: the step in flight is taken in first
+	}
 	if t := time.Now(); qwen.MarksToHost(e.bk, e.slots, false) > 0 {
 		e.slotStats.add("marks to host", time.Since(t))
 	}
@@ -542,6 +556,7 @@ func (e *Engine) packSlots(rs []Reply) {
 func (e *Engine) ResetSessions() {
 	mlxComputeMu.Lock()
 	defer mlxComputeMu.Unlock()
+	e.drainSteps()
 	if a, ok := e.bk.(interface{ AbortStep() }); ok {
 		a.AbortStep()
 	}
@@ -573,6 +588,7 @@ func (e *Engine) FinishChat(r Reply) string {
 func (e *Engine) finishSlot(c *chatGen) []int32 {
 	mlxComputeMu.Lock()
 	defer mlxComputeMu.Unlock()
+	e.drainSteps()
 	if e.moveRowsOn() {
 		t := time.Now()
 		e.settleStep(c.slot) // the batch loses this row; the others stay stacked

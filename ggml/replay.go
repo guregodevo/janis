@@ -14,6 +14,7 @@ import (
 	"math"
 	"os"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -156,6 +157,11 @@ func replayOnCPUNow() bool { return replayOnCPU || os.Getenv("JANIS_GGML_REPLAY"
 
 // recording is the state of a step being recorded.
 type recording struct {
+	// be is the backend the step runs on; pipe, when a run is launched
+	// ahead (LaunchRows), stages the inputs' writes in pinned memory and
+	// queues them on its stream rather than waiting for each.
+	be     C.ggml_backend_t
+	pipe   *stepPipe
 	offset int
 	ok     bool // false once the step cannot be replayed
 	pos    *tensor
@@ -263,6 +269,103 @@ func (b *Backend) replayInput(dt engine.DType, shape ...int) *tensor {
 	return t
 }
 
+// setI and setF write a replayed step's input: staged in pinned memory and
+// queued on the step's stream while a run is being launched ahead
+// (stepPipe), else written and waited for (setInt32, setFloat32).
+func (rs *recording) setI(t *tensor, v []int32) {
+	if p := rs.pipe; p != nil && p.staging && len(v) > 0 {
+		if at := p.stage(unsafe.Pointer(&v[0]), 4*len(v)); at != nil {
+			C.ggml_backend_tensor_set_async(rs.be, t.t, at, 0, C.size_t(4*len(v)))
+			return
+		}
+	}
+	setInt32(t, v)
+}
+
+func (rs *recording) setF(t *tensor, v []float32) {
+	if p := rs.pipe; p != nil && p.staging && len(v) > 0 {
+		if at := p.stage(unsafe.Pointer(&v[0]), 4*len(v)); at != nil {
+			C.ggml_backend_tensor_set_async(rs.be, t.t, at, 0, C.size_t(4*len(v)))
+			return
+		}
+	}
+	setFloat32(t, v)
+}
+
+// stepPipe is what a step launched ahead needs (engine.PipeStep): two
+// slots of pinned host memory, each a run's staged input writes and its
+// tokens read back, and an event a slot that says when that run is done.
+// A slot is filled again only once its run was collected.
+type stepPipe struct {
+	buf     [2]C.ggml_backend_buffer_t
+	base    [2]unsafe.Pointer
+	ev      [2]C.ggml_backend_event_t
+	size    int
+	head    int   // the tokens' bytes at the front of a slot
+	used    int   // bytes staged in the slot being filled
+	slot    int   // the slot the next launch fills
+	queue   []int // slots launched and not collected, oldest first
+	staging bool
+}
+
+// pipeSlot is a slot's pinned bytes: a run's inputs are a few hundred
+// kilobytes at 20 rows (masks by bucket); a write past them is written and
+// waited for.
+const pipeSlot = 4 << 20
+
+// stage copies n bytes into the slot being filled, nil when it is full.
+func (p *stepPipe) stage(src unsafe.Pointer, n int) unsafe.Pointer {
+	at := (p.used + 255) &^ 255
+	if at+n > p.size {
+		return nil
+	}
+	dst := unsafe.Add(p.base[p.slot], at)
+	copy(unsafe.Slice((*byte)(dst), n), unsafe.Slice((*byte)(src), n))
+	p.used = at + n
+	return dst
+}
+
+// newPipe is a stepPipe on b's device, nil where it has no pinned host
+// memory or no events.
+func (b *Backend) newPipe(rows int) *stepPipe {
+	if b.cpu {
+		return nil
+	}
+	dev := C.ggml_backend_get_device(b.be)
+	if dev == nil {
+		return nil
+	}
+	buft := C.ggml_backend_dev_host_buffer_type(dev)
+	if buft == nil {
+		return nil
+	}
+	p := &stepPipe{size: pipeSlot, head: (4*rows + 255) &^ 255}
+	for i := range p.buf {
+		p.buf[i] = C.ggml_backend_buft_alloc_buffer(buft, C.size_t(p.size))
+		p.ev[i] = C.ggml_backend_event_new(dev)
+		if p.buf[i] == nil || p.ev[i] == nil {
+			p.free()
+			return nil
+		}
+		p.base[i] = C.ggml_backend_buffer_get_base(p.buf[i])
+	}
+	return p
+}
+
+func (p *stepPipe) free() {
+	for i := range p.buf {
+		if p.ev[i] != nil {
+			C.ggml_backend_event_synchronize(p.ev[i])
+			C.ggml_backend_event_free(p.ev[i])
+			p.ev[i] = nil
+		}
+		if p.buf[i] != nil {
+			C.ggml_backend_buffer_free(p.buf[i])
+			p.buf[i] = nil
+		}
+	}
+}
+
 func setInt32(t *tensor, v []int32) {
 	C.ggml_backend_tensor_set(t.t, unsafe.Pointer(&v[0]), 0, C.size_t(4*len(v)))
 }
@@ -278,7 +381,7 @@ func (b *Backend) BeginStep(offset int, carry []engine.Tensor) []engine.Tensor {
 	}
 	b.flush()
 	b.gdnInPlace() // before the recording: its check flushes
-	rs := &recording{offset: offset, ok: true, cols: map[[3]int]*tensor{}, masks: map[int]*tensor{}, limit: math.MaxInt}
+	rs := &recording{be: b.be, offset: offset, ok: true, cols: map[[3]int]*tensor{}, masks: map[int]*tensor{}, limit: math.MaxInt}
 	rs.pos = b.replayInput(engine.I32, 1)
 	rs.row = b.replayInput(engine.I32, 1)
 	moved := make([]engine.Tensor, len(carry))
@@ -426,7 +529,7 @@ func (b *Backend) BeginBatchStep(offsets []int, carry []engine.Tensor) []engine.
 	b.flush()
 	b.gdnInPlace() // before the recording: its check flushes
 	B := len(offsets)
-	rs := &recording{offset: -1, ok: true, cols: map[[3]int]*tensor{}, masks: map[int]*tensor{}, limit: math.MaxInt,
+	rs := &recording{be: b.be, offset: -1, ok: true, cols: map[[3]int]*tensor{}, masks: map[int]*tensor{}, limit: math.MaxInt,
 		offs: append([]int(nil), offsets...), colsB: map[[3]int]*tensor{}, masksB: map[[2]int]*tensor{}, limits: make([]int, B),
 		poolCols: map[[2]int]*tensor{}, poolMasks: map[int]*tensor{}}
 	rs.pos = b.replayInput(engine.I32, 1)
@@ -528,32 +631,32 @@ func (rs *recording) fillRows(offs []int) {
 	p := make([]int32, len(offs))
 	for j, o := range offs {
 		p[j] = int32(o)
-		setInt32(rs.rowsB[j], []int32{int32(o)})
+		rs.setI(rs.rowsB[j], []int32{int32(o)})
 	}
-	setInt32(rs.posB, p)
+	rs.setI(rs.posB, p)
 	for k, t := range rs.colsB {
-		setInt32(t, colsAt(offs[k[0]], k[1], k[2]))
+		rs.setI(t, colsAt(offs[k[0]], k[1], k[2]))
 	}
 	for k, t := range rs.masksB {
-		setFloat32(t, maskAt(offs[k[0]], k[1]))
+		rs.setF(t, maskAt(offs[k[0]], k[1]))
 	}
 	for k, t := range rs.poolCols {
-		setInt32(t, poolColsAt(offs, k[0], k[1]))
+		rs.setI(t, poolColsAt(offs, k[0], k[1]))
 	}
 	lens := make([]int, len(offs))
 	for j, o := range offs {
 		lens[j] = o + 1
 	}
 	for n, t := range rs.poolMasks {
-		setFloat32(t, poolMaskAt(lens, n))
+		rs.setF(t, poolMaskAt(lens, n))
 	}
 	if rs.onB != nil {
 		on, off := rowsOnAt(rs.on)
-		setFloat32(rs.onB, on)
-		setFloat32(rs.offB, off)
+		rs.setF(rs.onB, on)
+		rs.setF(rs.offB, off)
 	}
 	for _, in := range rs.rowIns {
-		in.fill(rs.offs)
+		in.fill(rs, rs.offs)
 	}
 }
 
@@ -1031,6 +1134,75 @@ func (s *step) RunRowsSampled(toks []int32, offs []int, set, ring []int32) ([]in
 	return s.tokens, true
 }
 
+// Piped is whether the step can be launched ahead (engine.PipeStep): it
+// draws its tokens on the device, reads its embeddings there, and its
+// device has pinned memory and events.
+func (s *step) Piped() bool {
+	if s.sampled == nil || len(s.rs.embeds) > 0 {
+		return false
+	}
+	if s.rs.pipe == nil {
+		s.rs.pipe = s.b.newPipe(int(C.ggml_nelements(s.sampled)))
+	}
+	return s.rs.pipe != nil
+}
+
+// LaunchRows launches a run without waiting for it (engine.PipeStep): the
+// rows at offs, their tokens toks (nil: the ones the run before drew, on
+// the device), their settings set and ring (nil: as the runs before left
+// them, on the device). The inputs are staged and queued on the step's
+// stream, the tokens queued back to pinned memory. false, nothing
+// launched, when both slots wait to be collected.
+func (s *step) LaunchRows(offs []int, toks, set, ring []int32) bool {
+	p := s.rs.pipe
+	if p == nil || len(p.queue) == len(p.buf) || slices.Contains(p.queue, p.slot) {
+		return false
+	}
+	rows := int(C.ggml_nelements(s.sampled))
+	p.used, p.staging = p.head, true
+	if toks != nil {
+		s.rs.setI(s.ids, toks)
+		s.ids.host = append(s.ids.host[:0], toks...)
+	}
+	if set != nil {
+		s.rs.setI(s.sampleSet, set)
+		s.rs.setI(s.sampleRing, ring)
+	}
+	s.rs.fillRows(offs)
+	p.staging = false
+	if st := C.ggml_backend_graph_compute_async(s.b.be, s.g); st != C.GGML_STATUS_SUCCESS {
+		panic("ggml: a recorded decode step failed")
+	}
+	C.ggml_backend_tensor_get_async(s.b.be, s.sampled, p.base[p.slot], 0, C.size_t(4*rows))
+	C.ggml_backend_event_record(p.ev[p.slot], s.b.be)
+	p.queue = append(p.queue, p.slot)
+	p.slot ^= 1
+	sampledSteps++
+	return true
+}
+
+// Collect waits for the oldest run launched and not collected and returns
+// its tokens (engine.PipeStep), nil when none is.
+func (s *step) Collect() []int32 {
+	p := s.rs.pipe
+	if p == nil || len(p.queue) == 0 {
+		return nil
+	}
+	slot := p.queue[0]
+	p.queue = p.queue[1:]
+	C.ggml_backend_event_synchronize(p.ev[slot])
+	rows := int(C.ggml_nelements(s.sampled))
+	return append([]int32(nil), unsafe.Slice((*int32)(p.base[slot]), rows)...)
+}
+
+// Launched is how many runs wait to be collected (engine.PipeStep).
+func (s *step) Launched() int {
+	if s.rs.pipe == nil {
+		return 0
+	}
+	return len(s.rs.pipe.queue)
+}
+
 // sampledSteps counts the steps whose tokens were drawn on the device.
 var sampledSteps int
 
@@ -1141,6 +1313,10 @@ func (s *step) Run(tok int32, offset int) []float32 {
 }
 
 func (s *step) Close() {
+	if p := s.rs.pipe; p != nil {
+		p.free() // waits for a run still on the device
+		s.rs.pipe = nil
+	}
 	if s.sampleSet != nil {
 		s.sampleSet.pin, s.sampleRing.pin = false, false
 		s.sampleSet.free()

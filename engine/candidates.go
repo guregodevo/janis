@@ -39,3 +39,23 @@ const SampleWindow = 64
 // GPUSample is JANIS_GGML_GPU_SAMPLE=1 as the ggml backend reads it: a
 // recorded batched step draws its rows' tokens on the device.
 var GPUSample = os.Getenv("JANIS_GGML_GPU_SAMPLE") == "1"
+
+// PipeStep is a SampleStep that can be launched ahead (vLLM's asynchronous
+// scheduling): LaunchRows queues a run without waiting for it, its tokens
+// drawn and fed to the run after it on the device; Collect waits for the
+// oldest run launched and returns its tokens. The host reads one step's
+// tokens while the next one runs.
+type PipeStep interface {
+	SampleStep
+	// Piped is whether this step can be launched ahead.
+	Piped() bool
+	// LaunchRows launches a run of the rows at offs: toks and set, ring nil
+	// take what the run before left on the device. false: nothing launched.
+	LaunchRows(offs []int, toks, set, ring []int32) bool
+	Collect() []int32
+	Launched() int
+}
+
+// GPUPipe is JANIS_GPU_PIPE=1: a batched step whose tokens are drawn on the
+// device (GPUSample) is launched before the one before it is read.
+var GPUPipe = os.Getenv("JANIS_GPU_PIPE") == "1"

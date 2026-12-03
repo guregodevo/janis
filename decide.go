@@ -268,6 +268,7 @@ func (e *Engine) DecideContext(ctx context.Context, state string, qs []Question)
 	out := make([]Decision, 0, len(qs))
 	mlxComputeMu.Lock()
 	defer mlxComputeMu.Unlock()
+	e.drainSteps()
 	for _, q := range qs {
 		if err := ctx.Err(); err != nil {
 			return nil, err

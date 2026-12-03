@@ -5,6 +5,7 @@ package llm
 import (
 	"testing"
 
+	"github.com/guregodevo/janis/engine"
 	"github.com/guregodevo/janis/ggml"
 )
 
@@ -28,26 +29,43 @@ func TestRepliesDrawnOnTheDeviceAreTheRepliesDrawnOnTheHost(t *testing.T) {
 		userPrompt("Tell a very short story about a cat and a clock."),
 	}
 	opts := Options{Temp: 1, TopP: 0.95, TopK: 20, MaxTokens: 48, Seed: 42}
-	out := map[bool][]string{}
-	steps := 0
-	for _, on := range []bool{false, true} {
-		t.Run(map[bool]string{false: "host", true: "device"}[on], func(t *testing.T) {
-			defer ggml.SetGPUSample(ggml.SetGPUSample(on))
+	arms := []struct {
+		name         string
+		sample, pipe bool
+	}{{"host", false, false}, {"device", true, false}, {"device, launched ahead", true, true}}
+	out := map[string][]string{}
+	steps := map[string]int{}
+	for _, a := range arms {
+		t.Run(a.name, func(t *testing.T) {
+			defer ggml.SetGPUSample(ggml.SetGPUSample(a.sample))
+			old := engine.GPUPipe
+			engine.GPUPipe = a.pipe
+			defer func() { engine.GPUPipe = old }()
 			before := ggml.SampledSteps()
 			e := batchEngine(t, len(prompts))
-			out[on] = decodeTogether(t, e, prompts, opts)
-			if on {
-				steps = ggml.SampledSteps() - before
+			out[a.name] = decodeTogether(t, e, prompts, opts)
+			steps[a.name] = ggml.SampledSteps() - before
+			// A session holds in its caches its tokens, or all but the
+			// last when no step read it: never more.
+			for i, s := range e.slots {
+				if s == nil || len(s.Caches) == 0 {
+					continue
+				}
+				if n, ids := s.Caches[0].Len(), len(s.IDs); n > ids || n < ids-1 {
+					t.Errorf("slot %d holds %d tokens in its caches for %d tokens", i, n, ids)
+				}
 			}
 		})
 	}
-	if steps == 0 {
-		t.Fatalf("no step drew on the device: the patch is not in, or the steps were not replayed")
-	}
-	for i := range prompts {
-		if out[false][i] != out[true][i] {
-			t.Errorf("prompt %d: on the device %q, on the host %q", i, out[true][i], out[false][i])
+	for _, a := range arms[1:] {
+		if steps[a.name] == 0 {
+			t.Fatalf("%s: no step drew on the device: the patch is not in, or the steps were not replayed", a.name)
+		}
+		for i := range prompts {
+			if out[a.name][i] != out["host"][i] {
+				t.Errorf("prompt %d: %s %q, on the host %q", i, a.name, out[a.name][i], out["host"][i])
+			}
 		}
 	}
-	t.Logf("%d steps drew on the device; prompt 0: %q", steps, out[true][0])
+	t.Logf("steps drawn on the device %v; prompt 0: %q", steps, out["device, launched ahead"][0])
 }

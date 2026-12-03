@@ -36,6 +36,12 @@ type Gen struct {
 	// late: tok is the prompt's last token, read by the first step, whose
 	// logits give the reply's first token (BeginLate).
 	late bool
+	// stop is the stop token the reply ended on, and fed whether a step
+	// launched ahead read it (or the reply's last token) into the caches
+	// after the reply ended (engine.GPUPipe): Finish then counts it.
+	stop    int32
+	stopped bool
+	fed     bool
 }
 
 // Begin prefills newIDs into the session, as Generate does, and samples the
@@ -109,7 +115,7 @@ func (g *Gen) firstToken(floats []float32) int32 {
 // token, the token budget or Cancel: Generate's loop head.
 func (g *Gen) commit() {
 	if g.p.Stop[g.tok] {
-		g.done = true
+		g.done, g.stop, g.stopped = true, g.tok, true
 		return
 	}
 	g.gen = append(g.gen, g.tok)
@@ -131,6 +137,11 @@ func (g *Gen) Done() bool { return g.done }
 // next prompt's prefix reuse, and returns the reply.
 func (g *Gen) Finish() []int32 {
 	g.S.IDs = append(append([]int32(nil), g.newIDs...), g.gen...)
+	if g.fed && g.stopped {
+		// A step launched ahead read the stop token into the caches: the
+		// session's tokens are what they hold.
+		g.S.IDs = append(g.S.IDs, g.stop)
+	}
 	return g.gen
 }
 
@@ -139,6 +150,9 @@ func (g *Gen) Finish() []int32 {
 // is the batch's row order: a stable order lets the model keep the batch's
 // stacked state between steps.
 func StepBatch(b engine.Backend, st BatchStepper, gens []*Gen) {
+	if engine.GPUPipe && stepPiped(b, st, gens) {
+		return
+	}
 	var live []*Gen
 	for _, g := range gens {
 		if !g.done {
@@ -844,4 +858,129 @@ func (c *KVCache) Join(_ engine.Backend, sib LayerCache, j int) {
 		p.(engine.PoolRowWriter).SetRow(j, c.K, c.V)
 	}
 	c.Lend(p, j, n)
+}
+
+// PipeStepper is a BatchStepper whose replayed steps can be launched ahead
+// (qwen35.BatchDecoder with engine.GPUPipe): StepLaunch queues the next step
+// of the same rows, StepCollect waits for the oldest launched and returns
+// its tokens.
+type PipeStepper interface {
+	StepLaunch(b engine.Backend, offsets []int, caches [][]LayerCache, k int, toks, set, ring []int32) bool
+	StepCollect() []int32
+}
+
+// inFlight is a step launched and not yet collected: its replies in row
+// order, and the offsets it read at.
+type inFlight struct {
+	gens    []*Gen
+	offsets []int
+}
+
+// launched is each stepper's step in flight (engine.GPUPipe).
+var launched = map[BatchStepper]*inFlight{}
+
+// stepPiped is StepBatch launching ahead (engine.GPUPipe), as vLLM's
+// asynchronous scheduling runs: the next step of the same replies is
+// launched, reading the tokens the step before drew on the device, then
+// the step before is collected and committed, while the next one runs. A
+// first step is launched with the host's tokens and settings and nothing
+// committed. false: nothing done, the replies step as before.
+func stepPiped(b engine.Backend, st BatchStepper, gens []*Gen) bool {
+	ps, ok := st.(PipeStepper)
+	if !ok {
+		return false
+	}
+	live := liveGens(gens)
+	if f := launched[st]; f != nil {
+		if sameGens(f.gens, live) {
+			next := make([]int, len(f.offsets))
+			for j, o := range f.offsets {
+				next[j] = o + 1
+			}
+			if ps.StepLaunch(b, next, gensCaches(live), candidatesFor(live), nil, nil, nil) {
+				commitLaunched(f.gens, ps.StepCollect())
+				f.offsets = next
+				return true
+			}
+		}
+		DrainSteps(b, st)
+		live = liveGens(gens)
+	}
+	if len(live) == 0 {
+		return false
+	}
+	k := candidatesFor(live)
+	if k == 0 || !sampleWindowFits(live) {
+		return false
+	}
+	ids, offsets := make([]int32, len(live)), make([]int, len(live))
+	for j, g := range live {
+		ids[j], offsets[j] = g.tok, g.valid
+	}
+	set, ring := sampleRows(live)
+	if !ps.StepLaunch(b, offsets, gensCaches(live), k, ids, set, ring) {
+		return false
+	}
+	launched[st] = &inFlight{gens: live, offsets: offsets}
+	return true
+}
+
+// DrainSteps collects and commits the step st launched ahead, if any: before
+// anything else reads or changes the replies, their rows or their caches.
+func DrainSteps(b engine.Backend, st BatchStepper) {
+	f := launched[st]
+	if f == nil {
+		return
+	}
+	delete(launched, st)
+	if ps, ok := st.(PipeStepper); ok {
+		if toks := ps.StepCollect(); toks != nil {
+			commitLaunched(f.gens, toks)
+		}
+	}
+}
+
+// commitLaunched takes a collected step's tokens into its replies. A reply
+// that ended while the step ran had its last token, or its stop token,
+// read into its caches by it: counted, and the token drawn dropped.
+func commitLaunched(gens []*Gen, toks []int32) {
+	for j, g := range gens {
+		g.valid++
+		if g.done {
+			g.fed = true
+			continue
+		}
+		g.tok = toks[j]
+		g.commit()
+	}
+}
+
+func liveGens(gens []*Gen) []*Gen {
+	var live []*Gen
+	for _, g := range gens {
+		if !g.done {
+			live = append(live, g)
+		}
+	}
+	return live
+}
+
+func sameGens(a, b []*Gen) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func gensCaches(gens []*Gen) [][]LayerCache {
+	out := make([][]LayerCache, len(gens))
+	for j, g := range gens {
+		out[j] = g.S.Caches
+	}
+	return out
 }
