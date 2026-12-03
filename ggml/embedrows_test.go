@@ -48,19 +48,24 @@ func TestTheEmbeddingLookedUpOnTheDeviceGivesTheHostsRows(t *testing.T) {
 		ids[i] = int32(r.Intn(V))
 	}
 	ids[3], ids[17], ids[39] = ids[0], 0, V-1
-	rows := func(on bool) []float32 {
-		defer SetEmbedRows(SetEmbedRows(on))
-		idT := b.FromInt32(ids, len(ids))
-		return b.Floats(b.Dequantize(b.TakeAxis(w, idT, 0), b.TakeAxis(s, idT, 0), b.TakeAxis(bi, idT, 0), group, 4))
+	idT := b.FromInt32(ids, len(ids))
+	host := b.Floats(b.Dequantize(b.TakeAxis(w, idT, 0), b.TakeAxis(s, idT, 0), b.TakeAxis(bi, idT, 0), group, 4))
+	defer SetEmbedRows(SetEmbedRows(true))
+	dev := b.Floats(b.EmbedRows(w, s, bi, idT, group, 4))
+	// The packed table is freed: the rows are read from the repack even with
+	// the flag off.
+	SetEmbedRows(false)
+	again := b.Floats(b.EmbedRows(w, s, bi, b.FromInt32(ids, len(ids)), group, 4))
+	if !as(w).dropped {
+		t.Fatal("the packed table is still held beside its repack")
 	}
-	host, dev, host2 := rows(false), rows(true), rows(false)
 	if len(dev) != len(host) {
 		t.Fatalf("%d values on the device, %d on the host", len(dev), len(host))
 	}
 	worst, same := 0.0, 0
 	for i := range host {
-		if host[i] != host2[i] {
-			t.Fatalf("the host's rows changed after the device's lookup at %d", i)
+		if again[i] != dev[i] {
+			t.Fatalf("the rows read again from the repack differ at %d", i)
 		}
 		d := math.Abs(float64(dev[i] - host[i]))
 		worst = math.Max(worst, d/math.Max(1e-3, math.Abs(float64(host[i]))))

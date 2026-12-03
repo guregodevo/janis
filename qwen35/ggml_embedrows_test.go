@@ -3,10 +3,12 @@
 package qwen35
 
 import (
+	"fmt"
 	"math"
 	"testing"
 
 	"github.com/guregodevo/janis/ggml"
+	"github.com/guregodevo/janis/qwen"
 )
 
 // JANIS_GGML_EMBED_ROWS=1: A PROMPT'S TOKENS LOOKED UP ON THE DEVICE GIVE
@@ -17,16 +19,27 @@ import (
 func TestAPromptsTokensLookedUpOnTheDeviceGiveTheNextToken(t *testing.T) {
 	b, m := ggmlModel(t)
 	defer b.Close()
-	for _, n := range []int{20, 300, 1100} {
+	sizes := []int{20, 300, 1100}
+	prompt := func(n int) []int32 {
 		ids := make([]int32, n)
 		for i := range ids {
 			ids[i] = int32(1000 + (i*37)%5000)
 		}
-		run := func(on bool) []float32 {
-			defer ggml.SetEmbedRows(ggml.SetEmbedRows(on))
-			return m.NewSession().Prefill(b, ids, nil)
+		return ids
+	}
+	// The host's rows first: the lookup on the device frees the packed table.
+	run := func(on bool) (logits map[int][]float32, reply []int32) {
+		defer ggml.SetEmbedRows(ggml.SetEmbedRows(on))
+		logits = map[int][]float32{}
+		for _, n := range sizes {
+			logits[n] = m.NewSession().Prefill(b, prompt(n), nil)
 		}
-		off, on := run(false), run(true)
+		return logits, m.NewSession().Generate(b, prompt(300), 12, qwen.SampleParams{})
+	}
+	offLogits, offReply := run(false)
+	onLogits, onReply := run(true)
+	for _, n := range sizes {
+		off, on := offLogits[n], onLogits[n]
 		kl, worst := embedRowsKL(off, on), 0.0
 		for i := range off {
 			worst = math.Max(worst, math.Abs(float64(on[i]-off[i])))
@@ -37,8 +50,11 @@ func TestAPromptsTokensLookedUpOnTheDeviceGiveTheNextToken(t *testing.T) {
 		}
 		t.Logf("%d tokens: KL %.3g, logits apart by up to %.3g, top %d", n, kl, worst, top)
 	}
+	if fmt.Sprint(onReply) != fmt.Sprint(offReply) {
+		t.Fatalf("the reply's steps with the rows on the device %v, from the host's %v", onReply, offReply)
+	}
 	sh := m.Embed.Weight.Shape()
-	t.Logf("the table %v, tied to the output: %v; its Q4_1 repack %.0f MiB", sh, m.Cfg.TieWordEmbeddings, float64(sh[0]*sh[1]*8/32*20)/(1<<20))
+	t.Logf("the reply %v the same; the table %v, tied to the output: %v; its Q4_1 repack %.0f MiB, the packed table freed", onReply, sh, m.Cfg.TieWordEmbeddings, float64(sh[0]*sh[1]*8/32*20)/(1<<20))
 }
 
 func embedRowsKL(p, q []float32) float64 {

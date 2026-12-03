@@ -2788,9 +2788,6 @@ func (b *Backend) maskFor(Lq, Lk, Lkp int) *tensor {
 func (b *Backend) Dequantize(w, scales, biases engine.Tensor, groupSize, bits int) engine.Tensor {
 	tw := as(w)
 	if gw, gs, gb := tw.gather, as(scales).gather, as(biases).gather; gw != nil && gs != nil && gb != nil && gw.ids == gs.ids && gs.ids == gb.ids {
-		if out := b.embedRows(gw, gs, gb, groupSize, bits); out != nil {
-			return out
-		}
 		// Rows of the embedding at known ids: read from the weight, with
 		// no readback of the graph (a flush in every decode step).
 		shape := append([]int(nil), tw.shape...)
@@ -2820,10 +2817,15 @@ func (b *Backend) Dequantize(w, scales, biases engine.Tensor, groupSize, bits in
 	return b.FromFloats(out, shape...)
 }
 
-// embedRowsWanted (JANIS_GGML_EMBED_ROWS=1) looks a prompt's tokens up in
-// the embedding on the device, as llama.cpp does: ggml_get_rows on the
-// table's Q4_1 repack (the same d*q + m), where the rows were read to the
-// host one at a time, three reads a token, dequantized there and sent back.
+// embedRowsWanted (JANIS_GGML_EMBED_ROWS=1) looks tokens up in the
+// embedding on the device, as llama.cpp does: ggml_get_rows on the table's
+// Q4_1 repack (the same d*q + m, the same bits), a prompt's rows and a
+// recorded step's alike (the step's ids are its input). Before, each
+// token's row was read to the host, three reads a token, dequantized there
+// and sent back: 1,118 tokens of the 27B, 46 ms of the forward's 53 (r77).
+// The packed table is freed once the repack holds it: the 27B's output
+// head is its own weight, so its embedding is the repack alone; a tied
+// one's repack is the output head's.
 var embedRowsWanted = os.Getenv("JANIS_GGML_EMBED_ROWS") == "1"
 
 // SetEmbedRows sets JANIS_GGML_EMBED_ROWS and returns the value it replaces.
@@ -2833,25 +2835,38 @@ func SetEmbedRows(on bool) bool {
 	return old
 }
 
-// embedRows is the embedding's rows at gw's ids gathered on the device from
-// its repack, nil where the host path stays: one token (a decode step, which
-// a replay records), the CPU, or a table that is not 4-bit in groups of 32.
-func (b *Backend) embedRows(gw, gs, gb *gatherRef, groupSize, bits int) *tensor {
-	ids := gw.ids
-	if !embedRowsWanted || b.cpu || len(ids.host) < 2 || bits != 4 || groupSize%32 != 0 {
+// EmbedRows is the embedding's rows at ids gathered on the device from its
+// repack (engine.EmbedRower), nil where the host path stays: the flag off,
+// the CPU, a table not 4-bit in groups of 32. A table whose packed form was
+// freed takes this path whatever the flag.
+func (b *Backend) EmbedRows(w, scales, biases, ids engine.Tensor, groupSize, bits int) engine.Tensor {
+	tw, ts, tb, ti := as(w), as(scales), as(biases), as(ids)
+	if !tw.dropped && (!embedRowsWanted || b.cpu || bits != 4 || groupSize%32 != 0 || len(tw.shape) != 2) {
 		return nil
 	}
-	q := gw.src.q4
+	q := tw.q4
 	if q == nil {
-		q = b.q4_1(gw.src, gs.src, gb.src, groupSize, bits)
+		q = b.q4_1(tw, ts, tb, groupSize, bits)
 	}
 	if q == nil || len(q.shape) != 2 {
 		return nil
 	}
-	n, in := len(ids.host), q.shape[1]
-	return b.op(engine.F32, []int{n, in}, []*tensor{q, ids}, func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor {
-		return C.ggml_get_rows(ctx, q.t, C.ggml_reshape_1d(ctx, ids.t, C.int64_t(n)))
+	if !check {
+		b.dropTable(tw, ts, tb)
+	}
+	n := numel(ti.shape)
+	return b.op(engine.F32, []int{n, q.shape[1]}, []*tensor{q, ti}, func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor {
+		return C.ggml_get_rows(ctx, q.t, C.ggml_reshape_1d(ctx, ti.t, C.int64_t(n)))
 	})
+}
+
+// dropTable frees an embedding's packed words, scales and zero points once
+// its repack holds it and its rows are read from the repack (EmbedRows).
+func (b *Backend) dropTable(tw, ts, tb *tensor) {
+	for _, t := range []*tensor{tw, ts, tb} {
+		t.gathered = false
+	}
+	b.dropPacked(tw, ts, tb)
 }
 
 // rangeCheck (under JANIS_GGML_CHECK) reports affine parameters f16 cannot
