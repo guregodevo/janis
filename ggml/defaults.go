@@ -29,6 +29,8 @@ func SetFastPath(name string, on bool, n int) {
 		gdnFuseWanted = on
 	case "JANIS_GGML_GDN_MMA":
 		gdnMMAWanted = on
+	case "JANIS_GGML_ASYNC_INPUTS":
+		asyncInputs = on
 	case "JANIS_GGML_EMBED_ROWS":
 		embedRowsWanted = on
 	case "JANIS_GGML_GDN_PROMPT":

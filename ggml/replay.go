@@ -156,6 +156,9 @@ func replayOnCPUNow() bool { return replayOnCPU || os.Getenv("JANIS_GGML_REPLAY"
 
 // recording is the state of a step being recorded.
 type recording struct {
+	// be is the backend a replay writes the inputs on, queued on its stream
+	// ahead of the graph (asyncInputs); nil writes each one and waits.
+	be     C.ggml_backend_t
 	offset int
 	ok     bool // false once the step cannot be replayed
 	pos    *tensor
@@ -263,6 +266,39 @@ func (b *Backend) replayInput(dt engine.DType, shape ...int) *tensor {
 	return t
 }
 
+// asyncInputs (JANIS_GGML_ASYNC_INPUTS=1) queues a replayed step's input
+// writes on the device's stream ahead of its graph, where each was a copy
+// and a wait for the device: ~25 waits a 20-row step of the 27B, the
+// engine's thread asleep and woken each time, 1.2-1.4 ms of the 1.5-1.8 ms
+// between two steps (r85, r86). A copy from Go's memory is staged before
+// the call returns, so the slice is free again as before.
+var asyncInputs = os.Getenv("JANIS_GGML_ASYNC_INPUTS") == "1"
+
+// SetAsyncInputs sets JANIS_GGML_ASYNC_INPUTS and returns the value it replaces.
+func SetAsyncInputs(on bool) bool {
+	old := asyncInputs
+	asyncInputs = on
+	return old
+}
+
+// setI and setF write a replayed step's input: queued on rs.be's stream
+// (asyncInputs), else as setInt32 and setFloat32.
+func (rs *recording) setI(t *tensor, v []int32) {
+	if asyncInputs && rs.be != nil && len(v) > 0 {
+		C.ggml_backend_tensor_set_async(rs.be, t.t, unsafe.Pointer(&v[0]), 0, C.size_t(4*len(v)))
+		return
+	}
+	setInt32(t, v)
+}
+
+func (rs *recording) setF(t *tensor, v []float32) {
+	if asyncInputs && rs.be != nil && len(v) > 0 {
+		C.ggml_backend_tensor_set_async(rs.be, t.t, unsafe.Pointer(&v[0]), 0, C.size_t(4*len(v)))
+		return
+	}
+	setFloat32(t, v)
+}
+
 func setInt32(t *tensor, v []int32) {
 	C.ggml_backend_tensor_set(t.t, unsafe.Pointer(&v[0]), 0, C.size_t(4*len(v)))
 }
@@ -278,7 +314,7 @@ func (b *Backend) BeginStep(offset int, carry []engine.Tensor) []engine.Tensor {
 	}
 	b.flush()
 	b.gdnInPlace() // before the recording: its check flushes
-	rs := &recording{offset: offset, ok: true, cols: map[[3]int]*tensor{}, masks: map[int]*tensor{}, limit: math.MaxInt}
+	rs := &recording{be: b.be, offset: offset, ok: true, cols: map[[3]int]*tensor{}, masks: map[int]*tensor{}, limit: math.MaxInt}
 	rs.pos = b.replayInput(engine.I32, 1)
 	rs.row = b.replayInput(engine.I32, 1)
 	moved := make([]engine.Tensor, len(carry))
@@ -298,28 +334,28 @@ func (b *Backend) BeginStep(offset int, carry []engine.Tensor) []engine.Tensor {
 
 // fill writes the inputs for a step at offset.
 func (rs *recording) fill(offset int) {
-	setInt32(rs.pos, []int32{int32(offset)})
-	setInt32(rs.row, []int32{int32(offset)})
+	rs.setI(rs.pos, []int32{int32(offset)})
+	rs.setI(rs.row, []int32{int32(offset)})
 	for k, t := range rs.cols {
-		setInt32(t, colsAt(offset-k[2], k[0], k[1]))
+		rs.setI(t, colsAt(offset-k[2], k[0], k[1]))
 	}
 	for off, t := range rs.rows {
-		setInt32(t, []int32{int32(offset - off)})
+		rs.setI(t, []int32{int32(offset - off)})
 	}
 	for n, t := range rs.masks {
 		v := make([]float32, n)
 		for j := offset + 1; j < n; j++ {
 			v[j] = float32(math.Inf(-1))
 		}
-		setFloat32(t, v)
+		rs.setF(t, v)
 	}
 	for k, in := range rs.rel {
 		idx, hidden := relMask(offset, k[0], k[1], k[2], k[3])
-		setInt32(in.idx, idx)
-		setFloat32(in.hidden, hidden)
+		rs.setI(in.idx, idx)
+		rs.setF(in.hidden, hidden)
 	}
 	for _, in := range rs.floats {
-		setFloat32(in.t, in.f(offset))
+		rs.setF(in.t, in.f(offset))
 	}
 }
 
@@ -426,7 +462,7 @@ func (b *Backend) BeginBatchStep(offsets []int, carry []engine.Tensor) []engine.
 	b.flush()
 	b.gdnInPlace() // before the recording: its check flushes
 	B := len(offsets)
-	rs := &recording{offset: -1, ok: true, cols: map[[3]int]*tensor{}, masks: map[int]*tensor{}, limit: math.MaxInt,
+	rs := &recording{be: b.be, offset: -1, ok: true, cols: map[[3]int]*tensor{}, masks: map[int]*tensor{}, limit: math.MaxInt,
 		offs: append([]int(nil), offsets...), colsB: map[[3]int]*tensor{}, masksB: map[[2]int]*tensor{}, limits: make([]int, B),
 		poolCols: map[[2]int]*tensor{}, poolMasks: map[int]*tensor{}}
 	rs.pos = b.replayInput(engine.I32, 1)
@@ -528,32 +564,32 @@ func (rs *recording) fillRows(offs []int) {
 	p := make([]int32, len(offs))
 	for j, o := range offs {
 		p[j] = int32(o)
-		setInt32(rs.rowsB[j], []int32{int32(o)})
+		rs.setI(rs.rowsB[j], []int32{int32(o)})
 	}
-	setInt32(rs.posB, p)
+	rs.setI(rs.posB, p)
 	for k, t := range rs.colsB {
-		setInt32(t, colsAt(offs[k[0]], k[1], k[2]))
+		rs.setI(t, colsAt(offs[k[0]], k[1], k[2]))
 	}
 	for k, t := range rs.masksB {
-		setFloat32(t, maskAt(offs[k[0]], k[1]))
+		rs.setF(t, maskAt(offs[k[0]], k[1]))
 	}
 	for k, t := range rs.poolCols {
-		setInt32(t, poolColsAt(offs, k[0], k[1]))
+		rs.setI(t, poolColsAt(offs, k[0], k[1]))
 	}
 	lens := make([]int, len(offs))
 	for j, o := range offs {
 		lens[j] = o + 1
 	}
 	for n, t := range rs.poolMasks {
-		setFloat32(t, poolMaskAt(lens, n))
+		rs.setF(t, poolMaskAt(lens, n))
 	}
 	if rs.onB != nil {
 		on, off := rowsOnAt(rs.on)
-		setFloat32(rs.onB, on)
-		setFloat32(rs.offB, off)
+		rs.setF(rs.onB, on)
+		rs.setF(rs.offB, off)
 	}
 	for _, in := range rs.rowIns {
-		in.fill(rs.offs)
+		in.fill(rs, rs.offs)
 	}
 }
 
@@ -952,10 +988,10 @@ func (s *step) RunRowsCandidates(toks []int32, offs []int) (ids []int32, vals []
 	if s.candIdx == nil {
 		return nil, nil, 0, false
 	}
-	setInt32(s.ids, toks)
+	s.rs.setI(s.ids, toks)
 	s.ids.host = append([]int32(nil), toks...)
 	for _, e := range s.rs.embeds {
-		setFloat32(e.out, dequantRows(e.w, e.s, e.b, toks, e.groupSize, e.bits))
+		s.rs.setF(e.out, dequantRows(e.w, e.s, e.b, toks, e.groupSize, e.bits))
 	}
 	s.rs.fillRows(offs)
 	s.readCands = true
@@ -966,10 +1002,10 @@ func (s *step) RunRowsCandidates(toks []int32, offs []int) (ids []int32, vals []
 
 // RunRows computes the batched step for toks[j] at offs[j] (engine.BatchStep).
 func (s *step) RunRows(toks []int32, offs []int) []float32 {
-	setInt32(s.ids, toks)
+	s.rs.setI(s.ids, toks)
 	s.ids.host = append([]int32(nil), toks...)
 	for _, e := range s.rs.embeds {
-		setFloat32(e.out, dequantRows(e.w, e.s, e.b, toks, e.groupSize, e.bits))
+		s.rs.setF(e.out, dequantRows(e.w, e.s, e.b, toks, e.groupSize, e.bits))
 	}
 	s.rs.fillRows(offs)
 	if keepRowLogits {
@@ -1037,10 +1073,10 @@ func (s *step) Run(tok int32, offset int) []float32 {
 			}
 		}()
 	}
-	setInt32(s.ids, []int32{tok})
+	s.rs.setI(s.ids, []int32{tok})
 	s.ids.host = []int32{tok}
 	for _, e := range s.rs.embeds {
-		setFloat32(e.out, dequantRows(e.w, e.s, e.b, []int32{tok}, e.groupSize, e.bits))
+		s.rs.setF(e.out, dequantRows(e.w, e.s, e.b, []int32{tok}, e.groupSize, e.bits))
 	}
 	s.rs.fill(offset)
 	// One conversation's logits are read and sampled before its next step:
