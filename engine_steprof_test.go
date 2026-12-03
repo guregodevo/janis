@@ -62,6 +62,10 @@ func TestWhereABatchedStepsHostTimeGoes(t *testing.T) {
 	if err := pprof.StartCPUProfile(out); err != nil {
 		t.Fatal(err)
 	}
+	if mark := os.Getenv("JANIS_STEP_MARK"); mark != "" {
+		// A tracer started on this file sees the timed steps only.
+		os.WriteFile(mark, nil, 0o644)
+	}
 	t0 := time.Now()
 	for i := 0; i < steps; i++ {
 		e.StepChats(live)
