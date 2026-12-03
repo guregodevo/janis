@@ -47,8 +47,8 @@ func passMarkTurns(b engine.Backend, m *Model, n int, on bool, chunk int) (forwa
 }
 
 // checkPassMark: the mark kept inside the prompt's forward saves that
-// forward and gives the next turn what the mark of a forward of its own
-// gave.
+// forward, and moves the next token no further than reading the prompt in
+// other chunks does.
 func checkPassMark(t *testing.T, b engine.Backend, m *Model) {
 	t.Helper()
 	for _, n := range []int{20, 100, 300} {
@@ -70,8 +70,14 @@ func checkPassMark(t *testing.T, b engine.Backend, m *Model) {
 			top, offTop, flTop := passMarkTop(c.on), passMarkTop(c.off), passMarkTop(c.floor)
 			t.Logf("%d tokens, %s: KL %.3g, top %d (gap %.3g); in other chunks KL %.3g, top %d (gap %.3g); without, top %d", n, c.name,
 				kl, top, c.off[offTop]-c.off[top], floor, flTop, c.off[offTop]-c.off[flTop], offTop)
-			if kl > 0.02 {
-				t.Errorf("%d tokens, %s: KL %.3g", n, c.name, kl)
+			// No further than reading the prompt in other chunks moves it
+			// (r75c: at or under it in every case, on the 0.8B and the 27B),
+			// and a top token changed only where the chunks change it too.
+			if kl > math.Max(1.5*floor, 0.005) {
+				t.Errorf("%d tokens, %s: KL %.3g, the prompt in other chunks %.3g", n, c.name, kl, floor)
+			}
+			if top != offTop && flTop == offTop && c.off[offTop]-c.off[top] > 0.05 {
+				t.Errorf("%d tokens, %s: top %d, %d without and in other chunks", n, c.name, top, offTop)
 			}
 		}
 		t.Logf("%d tokens: %d forwards → %d; reply %v / %v", n, offF, onF, offReply, onReply)
