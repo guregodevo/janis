@@ -57,8 +57,10 @@ type fastPath struct {
 // the set 475.4 / 473.2 tok/s in a burst, none 56.6 and out of memory;
 // without the flat conv 419.1, without short dots 424.3, without parallel
 // sampling 344.8; without Q8_0 experts, fixed rows with their marks in host
-// memory or pooled rows, out of memory or errors. Elsewhere (Metal, the CPU,
-// other architectures) nothing was measured and nothing changes.
+// memory or pooled rows, out of memory or errors. The few-row matmul (patch
+// mmq-few.py) for the delta net architecture: a burst of 20 684-687 -> 717
+// tok/s (r98). Elsewhere (Metal, the CPU, other architectures) nothing was
+// measured and nothing changes.
 var fastPaths = func() []fastPath {
 	deltaNet := func(a arch, cuda bool, _ int) bool { return cuda && a.deltaNet }
 	deltaNetFrom := func(n int) func(arch, bool, int) bool {
@@ -69,7 +71,7 @@ var fastPaths = func() []fastPath {
 	var out []fastPath
 	for _, k := range []string{"MEMDOORLLM_GGML_GQA_ROWS", "MEMDOORLLM_FUSE_PROJ", "MEMDOORLLM_GGML_GDN_INPLACE", "MEMDOORLLM_GGML_FEWER_COPIES",
 		"MEMDOORLLM_GGML_CONV_UPDATE", "MEMDOORLLM_GGML_GDN_FUSE", "MEMDOORLLM_GGML_GDN_PROMPT", "MEMDOORLLM_GGML_FLASH_PROMPT", "MEMDOORLLM_GGML_GDN_MMA",
-		"MEMDOORLLM_PASS_MARK", "MEMDOORLLM_GGML_EMBED_ROWS"} {
+		"MEMDOORLLM_PASS_MARK", "MEMDOORLLM_GGML_EMBED_ROWS", "MEMDOORLLM_MMQ_FEW"} {
 		out = append(out, fastPath{k, "1", deltaNet})
 	}
 	out = append(out,
