@@ -93,6 +93,10 @@ func (m visitMark) kept() bool { return m.k != nil || m.hk != nil }
 // 2 Mini, read back only when a turn returns to the mark.
 var hostMarks = os.Getenv("JANIS_INKLING_HOST_MARKS") == "1"
 
+// SetHostMarks sets JANIS_INKLING_HOST_MARKS for the marks made from now
+// on: the default janis resolves at start (janis.Open).
+func SetHostMarks(on bool) { hostMarks = on }
+
 // window is the mark's window on the device, made again from host memory
 // when it was kept there.
 func (m visitMark) window(b engine.Backend) (engine.Tensor, engine.Tensor) {

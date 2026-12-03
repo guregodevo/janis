@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/guregodevo/janis/engine"
+	"github.com/guregodevo/janis/inkling2"
 	"github.com/guregodevo/janis/qwen"
 	"github.com/guregodevo/janis/qwen35"
 )
@@ -30,6 +31,20 @@ var ggmlFastPath func(name string, on bool, n int)
 // CPU, other families) nothing was measured and nothing changes.
 func defaultFastPaths(cuda bool, modelType string, parallel int) map[string]string {
 	d := map[string]string{}
+	if cuda && modelType == "inkling2_loop" {
+		// Inkling 2 Mini, 40 streams on an RTX 5090 (r78): README's set
+		// 475.4 / 473.2 tok/s in a burst; no flag 56.6 and out of memory.
+		// Without the flat conv 419.1, without short dots 424.3, without
+		// parallel sampling 344.8; without Q8_0 experts, fixed rows with
+		// their marks in host memory or pooled rows, out of memory or errors.
+		d["JANIS_GGML_FLATCONV"], d["JANIS_GGML_SHORTDOTS"], d["JANIS_GGML_MXFP8"] = "1", "1", "q8_0"
+		if parallel >= 2 {
+			for _, k := range []string{"JANIS_INKLING_ROWS", "JANIS_FIXED_ROWS", "JANIS_INKLING_HOST_MARKS", "JANIS_PARALLEL_SAMPLE"} {
+				d[k] = "1"
+			}
+		}
+		return d
+	}
 	if !cuda || modelType != "qwen3_5" {
 		return d
 	}
@@ -91,6 +106,13 @@ func resolveFastPaths(b engine.Backend, modelType string) {
 			engine.MoveRows = true
 		case "JANIS_HOST_MARKS":
 			qwen35.SetHostMarks(true)
+		case "JANIS_FIXED_ROWS":
+			fixedRows = true
+		case "JANIS_INKLING_HOST_MARKS":
+			inkling2.SetHostMarks(true)
+		case "JANIS_GGML_FLATCONV", "JANIS_GGML_SHORTDOTS", "JANIS_GGML_MXFP8", "JANIS_INKLING_ROWS":
+			// Read where they act, at each call.
+			os.Setenv(k, v)
 		case "JANIS_PASS_MARK":
 			qwen.SetPassMark(true)
 		case "JANIS_PREFILL_ALL":
