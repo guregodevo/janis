@@ -16,7 +16,7 @@ import (
 // whose rows are already stacked or pooled in this order is left as it is.
 func (d *BatchDecoder) joinAhead(b engine.Backend, caches [][]qwen.LayerCache, offsets []int) {
 	sw, ok := b.(engine.Sweeper)
-	if !ok || len(caches) < 2 {
+	if !ok {
 		return
 	}
 	kp, pools := b.(engine.KVPooler)
