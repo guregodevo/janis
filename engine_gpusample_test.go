@@ -98,6 +98,18 @@ func TestTwentyRepliesLaunchedAheadFinishAsTheHostsDo(t *testing.T) {
 			defer func() { engine.GPUPipe = old }()
 			e := batchEngine(t, len(prompts))
 			out[a.name] = decodeTogether(t, e, prompts, opts)
+			if host := out["host"]; host != nil && a.name != "host" {
+				for i := range prompts {
+					got, want := out[a.name][i], host[i]
+					at := 0
+					for at < len(got) && at < len(want) && got[at] == want[at] {
+						at++
+					}
+					if at < len(got) || at < len(want) {
+						t.Logf("%s, prompt %d parts at token %d", a.name, i, len(e.tok.Encode(want[:at])))
+					}
+				}
+			}
 		})
 	}
 	for _, a := range arms[1:] {
