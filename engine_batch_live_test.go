@@ -259,6 +259,7 @@ func TestOnFixedRowsAReplyMovedToAFreeSlotBeforeItIsTheReplyAlone(t *testing.T) 
 	engine.HoldByGate, engine.RowPrefix, fixedRows = true, 1, true
 	t.Cleanup(func() { engine.HoldByGate, engine.RowPrefix, fixedRows = gate, first, fixed })
 	e := batchEngine(t, 3)
+	sameKernels(t)
 	short, long := Options{Temp: 0, MaxTokens: 8}, Options{Temp: 0, MaxTokens: 40}
 	a := userPrompt("Name three prime numbers.")
 	b := userPrompt("Write one sentence about the sea, and nothing else.")
@@ -417,11 +418,32 @@ func moveRowsOn(t *testing.T) {
 // joinAndLeave decodes the replies of the fixed-row and moving-row tests
 // (fixed: on fixed rows) and returns how its steps ran; the texts must be
 // the replies alone when maxTokens is short enough for no near tie to flip.
+// sameKernels keeps ggml-cuda's quantized matmul one kernel family whatever
+// the rows: the few-row MMQ (memdoorllm#169, 4 to 24 rows) off. These tests
+// compare a reply decoded alone, one row on MMVQ, with the same reply
+// decoded among others, token for token; the few-row kernel sums in
+// another order, so a greedy reply parts from the one alone after a few
+// tokens (5 tests on an RTX 5090 since #169, none with it off). A no-op on
+// another backend.
+func sameKernels(t *testing.T) {
+	t.Helper()
+	if ggmlFastPath == nil {
+		return
+	}
+	ggmlFastPath("MEMDOORLLM_MMQ_FEW", false, 0)
+	t.Cleanup(func() {
+		if v, set := envvar.Lookup("MEMDOORLLM_MMQ_FEW"); !set || v == "1" {
+			ggmlFastPath("MEMDOORLLM_MMQ_FEW", true, 1)
+		}
+	})
+}
+
 func joinAndLeave(t *testing.T, maxTokens int, fixed bool) map[string]int {
 	old := fixedRows
 	fixedRows = fixed
 	t.Cleanup(func() { fixedRows = old })
 	e := batchEngine(t, 3)
+	sameKernels(t)
 	opts := Options{Temp: 0, MaxTokens: maxTokens}
 	a := userPrompt("Name three prime numbers.")
 	b := userPrompt("Write one sentence about the sea, and nothing else.")

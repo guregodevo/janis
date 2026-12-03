@@ -58,6 +58,7 @@ func TestOnFixedRowsSampledRepliesAreTheSameFromEachRowsCandidates(t *testing.T)
 	fixedRows, engine.HoldByGate = true, true
 	t.Cleanup(func() { fixedRows, engine.HoldByGate, engine.RowPrefix = fixed, gate, first })
 	e := batchEngine(t, 4)
+	sameKernels(t)
 	prompts := [][]Message{
 		userPrompt("Name three prime numbers."),
 		userPrompt("Write one sentence about the sea, and nothing else."),
