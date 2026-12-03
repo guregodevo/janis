@@ -6,7 +6,8 @@ tiles, so stream-k splits K and a fix-up kernel adds the parts back; this kernel
 Qwen3.8-27B Q4_K_M on an RTX 5090 1.07x faster at 18-24 columns. memdoorllm's MLX 4-bit weights are Q4_1, which
 upstream does not decode: mmq_few_vec_dot_q4_1 does (d*sum(q*y) on the MMA plus m*sum(y), the Q4_K path's DS4
 sums). Files in mmq-few/: the kernel (upstream's, Q4_1 added), mmq-few-compat.cuh (what b8640 lacks: no PDL,
-plain launches), the src1 quantizer (upstream's quantize.cu hunk). MEMDOORLLM_MMQ_FEW=0 at run time keeps MMQ/MMVQ.
+plain launches), the src1 quantizer (upstream's quantize.cu hunk). Off unless MEMDOORLLM_MMQ_FEW=1 or memdoorllm
+turns it on (memdoorllm_mmq_few_set: defaults.go, the delta net architecture on CUDA).
 Idempotent."""
 import pathlib, shutil, sys
 
@@ -66,8 +67,8 @@ edit(q, '#include "quantize.cuh"\n', '#include "quantize.cuh"\n#include "mmq-few
 q.write_text(q.read_text() + "\n// memdoorllm: upstream's few-row MMQ src1 quantizer (PR #31533).\n" + (here / "quantize-few.inc").read_text())
 
 edit(cu, '#include "ggml-cuda/mmq.cuh"\n', '#include "ggml-cuda/mmq.cuh"\n#include "ggml-cuda/mmq-few.cuh"\n')
-edit(cu, "static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {", '''// memdoorllm: few-row MMQ for 2-24 src1 columns where its gate takes the type and shape; MEMDOORLLM_MMQ_FEW=0 (or the
-// old JANIS_MMQ_FEW=0) keeps MMVQ and MMQ.
+edit(cu, "static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {", '''// memdoorllm: few-row MMQ for 2-24 src1 columns where its gate takes the type and shape, when MEMDOORLLM_MMQ_FEW=1 (or
+// the old JANIS_MMQ_FEW=1) or memdoorllm turns it on for a model measured with it (defaults.go); off otherwise.
 // -1 until read from the environment; memdoorllm_mmq_few_set changes it (a test's two arms in one process).
 static int memdoorllm_mmq_few = -1;
 
@@ -75,7 +76,7 @@ static bool memdoorllm_mmq_few_on() {
     if (memdoorllm_mmq_few < 0) {
         const char * v = getenv("MEMDOORLLM_MMQ_FEW");
         if (v == nullptr || v[0] == 0) v = getenv("JANIS_MMQ_FEW");
-        memdoorllm_mmq_few = v == nullptr || !(v[0] == '0' && v[1] == 0) ? 1 : 0;
+        memdoorllm_mmq_few = v != nullptr && v[0] != 0 && !(v[0] == '0' && v[1] == 0) ? 1 : 0;
     }
     return memdoorllm_mmq_few == 1;
 }

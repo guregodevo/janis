@@ -10,19 +10,23 @@ import (
 	"github.com/guregodevo/memdoorllm/qwen"
 )
 
-// TWENTY ROWS DECODED ON THE FEW-ROW MATMUL GIVE THE NEXT TOKENS OF MMQ, on
-// CUDA with scripts/ggml-patches/mmq-few.py.
+// TWENTY ROWS DECODED ON THE FEW-ROW MATMUL ARE AS CLOSE TO MMQ AS A ROW
+// DECODED ALONE, on CUDA with scripts/ggml-patches/mmq-few.py.
 //
 // Twenty prompts of 40 to 211 tokens are prefilled, then 16 steps decode
 // the twenty rows together: first on MMQ (the few-row matmul off), each
 // row's greedy token fed back; then on the few-row matmul, fed the same
-// tokens. The few-row kernel sums in another order, so the logits differ by
-// rounding: the next-token distributions must stay within a mean KL of
-// 1e-3 nats and pick the same top token at all but one step a row.
+// tokens; then each row alone (one row: MMVQ), fed the same tokens. The
+// kernels group the int8 sums differently, so the logits differ by
+// rounding. A row alone against the same row in a batch of twenty is the
+// floor memdoorllm ships with (a reply's logits move with the number of
+// replies decoding): the few-row matmul's mean KL from MMQ must be within
+// 1.5x of it, or under 1e-3 nats, and pick the same top token at all but
+// one step a row.
 // MEMDOORLLM_BATCH_MODEL names the model (default Qwen3.5-0.8B-MLX-4bit).
 //
 //	MEMDOORLLM_BATCH_E2E=1 go test -tags ggml ./qwen35 -run FewRowMatmul -v
-func TestTwentyRowsDecodedOnTheFewRowMatmulGiveTheNextTokensOfMMQ(t *testing.T) {
+func TestTwentyRowsDecodedOnTheFewRowMatmulAreAsCloseToMMQAsARowAlone(t *testing.T) {
 	b, m := ggmlModel(t)
 	defer b.Close()
 	if !ggml.MMQFewPatched() {
@@ -49,7 +53,7 @@ func TestTwentyRowsDecodedOnTheFewRowMatmulGiveTheNextTokensOfMMQ(t *testing.T) 
 	// decode returns each step's logits and greedy picks; fed, a step takes
 	// feed's tokens instead of the picks before it. Step 0 takes the
 	// prompt's own next token (the prompts are read by MMQ in both arms).
-	decode := func(few bool, feed [][]int32) ([][]float32, [][]int32, []int32) {
+	decode := func(few, alone bool, feed [][]int32) ([][]float32, [][]int32, []int32) {
 		ggml.SetMMQFew(few)
 		caches := make([][]qwen.LayerCache, rows)
 		offsets := make([]int, rows)
@@ -69,7 +73,14 @@ func TestTwentyRowsDecodedOnTheFewRowMatmulGiveTheNextTokensOfMMQ(t *testing.T) 
 			if feed != nil {
 				copy(ids, feed[n])
 			}
-			out := b.Floats(m.ForwardBatch(b, ids, offsets, caches))
+			var out []float32
+			if alone {
+				for j := range ids {
+					out = append(out, b.Floats(m.ForwardBatch(b, ids[j:j+1], offsets[j:j+1], caches[j:j+1]))...)
+				}
+			} else {
+				out = b.Floats(m.ForwardBatch(b, ids, offsets, caches))
+			}
 			logits = append(logits, out)
 			V := len(out) / rows
 			next := make([]int32, rows)
@@ -82,17 +93,18 @@ func TestTwentyRowsDecodedOnTheFewRowMatmulGiveTheNextTokensOfMMQ(t *testing.T) 
 		}
 		return logits, picks, first
 	}
-	mmqLogits, mmqPicks, mmqFirst := decode(false, nil)
+	mmqLogits, mmqPicks, mmqFirst := decode(false, false, nil)
 	// The few-row arm is fed what MMQ's steps took: the prompts' next
 	// tokens, then MMQ's picks.
 	feed := append([][]int32{mmqFirst}, mmqPicks[:steps-1]...)
-	fewLogits, fewPicks, fewFirst := decode(true, feed)
+	fewLogits, fewPicks, fewFirst := decode(true, false, feed)
+	aloneLogits, _, _ := decode(false, true, feed)
 	for j := range fewFirst {
 		if fewFirst[j] != mmqFirst[j] {
 			t.Fatalf("row %d: the prompt's next token is %d, then %d: a prompt is not read by MMQ in both arms", j, mmqFirst[j], fewFirst[j])
 		}
 	}
-	sumKL, maxKL := 0.0, 0.0
+	sumKL, maxKL, sumFloor, maxFloor := 0.0, 0.0, 0.0, 0.0
 	for j := 0; j < rows; j++ {
 		differ := 0
 		for n := 0; n < steps; n++ {
@@ -100,6 +112,9 @@ func TestTwentyRowsDecodedOnTheFewRowMatmulGiveTheNextTokensOfMMQ(t *testing.T) 
 			kl := klOf(mmqLogits[n][j*V:(j+1)*V], fewLogits[n][j*V:(j+1)*V])
 			sumKL += kl
 			maxKL = math.Max(maxKL, kl)
+			fl := klOf(mmqLogits[n][j*V:(j+1)*V], aloneLogits[n][j*V:(j+1)*V])
+			sumFloor += fl
+			maxFloor = math.Max(maxFloor, fl)
 			if mmqPicks[n][j] != fewPicks[n][j] {
 				differ++
 			}
@@ -108,10 +123,10 @@ func TestTwentyRowsDecodedOnTheFewRowMatmulGiveTheNextTokensOfMMQ(t *testing.T) 
 			t.Errorf("row %d: the top token differs at %d of %d steps", j, differ, steps)
 		}
 	}
-	mean := sumKL / float64(rows*steps)
-	t.Logf("%d rows x %d steps: KL(MMQ || few-row) mean %.2e, max %.2e nats", rows, steps, mean, maxKL)
-	if mean > 1e-3 {
-		t.Errorf("mean KL %.2e nats, want at most 1e-3", mean)
+	mean, floor := sumKL/float64(rows*steps), sumFloor/float64(rows*steps)
+	t.Logf("%d rows x %d steps: KL(MMQ || few-row) mean %.2e, max %.2e nats; KL(MMQ || a row alone) mean %.2e, max %.2e", rows, steps, mean, maxKL, floor, maxFloor)
+	if mean > 1e-3 && mean > 1.5*floor {
+		t.Errorf("mean KL %.2e nats, want at most 1e-3 or 1.5x the floor %.2e", mean, floor)
 	}
 }
 

@@ -41,7 +41,9 @@ import "C"
 func MMQFewPatched() bool { return C.memdoorllm_mmq_few_patched() == 1 }
 
 // SetMMQFew turns the few-row MMQ on or off and returns whether it was on;
-// false and nothing changed without the patch. MEMDOORLLM_MMQ_FEW=0 starts it off.
+// false and nothing changed without the patch. It starts off unless
+// MEMDOORLLM_MMQ_FEW=1; memdoorllm turns it on for the delta net
+// architecture on CUDA (defaults.go).
 func SetMMQFew(on bool) bool {
 	v := 0
 	if on {

@@ -37,5 +37,7 @@ func SetFastPath(name string, on bool, n int) {
 		freshFlash = on
 	case "MEMDOORLLM_PARALLEL_SAMPLE":
 		keepRowLogits = on
+	case "MEMDOORLLM_MMQ_FEW":
+		SetMMQFew(on)
 	}
 }
