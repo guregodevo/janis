@@ -23,6 +23,24 @@ var debugPrefill = envvar.Getenv("MLX_DEBUG_PREFILL") == "1"
 // marks, the logits read.
 var prefillTrace = envvar.Getenv("MEMDOORLLM_PREFILL_TRACE") == "1"
 
+// markMinTokens is the shortest shared prefix a recurrent cache is marked
+// at and brought back to when prompts part (MEMDOORLLM_MARK_MIN_TOKENS,
+// default 256): a mark of the 27B's states took ~27 ms to bring back from
+// host memory where a token of prompt reads in ~0.3 ms on an RTX 5090.
+var markMinTokens = func() int {
+	if n, err := strconv.Atoi(envvar.Getenv("MEMDOORLLM_MARK_MIN_TOKENS")); err == nil && n >= 0 {
+		return n
+	}
+	return 256
+}()
+
+// SetMarkMinTokens sets markMinTokens and returns the value it replaces.
+func SetMarkMinTokens(n int) int {
+	old := markMinTokens
+	markMinTokens = n
+	return old
+}
+
 // passMark (MEMDOORLLM_PASS_MARK=1) keeps the state one token short of a
 // prompt's end from inside the prompt's last forward (PassMarker), where
 // the last token was a forward of its own.
@@ -340,7 +358,15 @@ func (s *Session) prefill(b engine.Backend, newIDs []int32, cancel func() bool, 
 		// the set stays small, the least used goes first.
 		if !canTruncate(s.Caches, P) {
 			want, P = P, s.markBelow(P)
-			if !canTruncate(s.Caches, P) {
+			// A prefix shorter than markMinTokens is read again: a
+			// recurrent state's mark (150 MiB for the 27B) costs more to
+			// keep and bring back than its tokens cost to read (the chat
+			// template's 3 tokens every conversation shares: a prompt
+			// 400 -> 314 ms, finding 112).
+			if want < markMinTokens {
+				want = 0
+			}
+			if P < markMinTokens || !canTruncate(s.Caches, P) {
 				P = 0
 			}
 		}
