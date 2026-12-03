@@ -879,6 +879,31 @@ type inFlight struct {
 // launched is each stepper's step in flight (engine.GPUPipe).
 var launched = map[BatchStepper]*inFlight{}
 
+// pipeLog (JANIS_PIPE_LOG=1) prints what stepPiped does with each call:
+// for finding where a reply launched ahead parts from the host's.
+var pipeLog = os.Getenv("JANIS_PIPE_LOG") == "1"
+
+// LogPipe prints what for JANIS_PIPE_LOG.
+func LogPipe(what string) {
+	if pipeLog {
+		fmt.Fprintf(os.Stderr, "pipe: %s\n", what)
+	}
+}
+
+func logPipe(what string, gens []*Gen) {
+	if !pipeLog {
+		return
+	}
+	v := make([]int, len(gens))
+	for j, g := range gens {
+		v[j] = len(g.gen)
+		if g.done {
+			v[j] = -v[j] - 1
+		}
+	}
+	fmt.Fprintf(os.Stderr, "pipe: %s, %d rows, tokens %v\n", what, len(gens), v)
+}
+
 // stepPiped is StepBatch launching ahead (engine.GPUPipe), as vLLM's
 // asynchronous scheduling runs: the next step of the same replies is
 // launched, reading the tokens the step before drew on the device, then
@@ -903,6 +928,9 @@ func stepPiped(b engine.Backend, st BatchStepper, gens []*Gen) bool {
 				f.offsets = next
 				return true
 			}
+			logPipe("drain: the next step does not launch", f.gens)
+		} else {
+			logPipe("drain: other replies", f.gens)
 		}
 		// Another set of replies, or a step that cannot be launched: the
 		// one in flight is this call's step. A reply it ended goes back to
@@ -926,8 +954,10 @@ func stepPiped(b engine.Backend, st BatchStepper, gens []*Gen) bool {
 	}
 	set, ring := sampleRows(live)
 	if !ps.StepLaunch(b, offsets, gensCaches(live), k, ids, set, ring) {
+		logPipe("no launch: the step is not recorded for these rows", live)
 		return false
 	}
+	logPipe("first launch", live)
 	launched[st] = &inFlight{gens: live, offsets: offsets}
 	return true
 }
@@ -939,6 +969,7 @@ func DrainSteps(b engine.Backend, st BatchStepper) {
 	if f == nil {
 		return
 	}
+	logPipe("drained", f.gens)
 	delete(launched, st)
 	if ps, ok := st.(PipeStepper); ok {
 		if toks := ps.StepCollect(); toks != nil {

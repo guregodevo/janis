@@ -508,6 +508,7 @@ func (e *Engine) stepChats(rs []Reply) {
 	}
 	t := time.Now()
 	qwen.StepBatch(e.bk, e.slotDecoder, gens)
+	qwen.LogPipe(fmt.Sprintf("engine: %d rows, slots %v, the step %s", len(gens), set, e.slotDecoder.Ran()))
 	e.slotStats.step(e.slotDecoder.Ran(), len(gens), time.Since(t))
 	e.slotStats.flush()
 }
@@ -601,6 +602,7 @@ func (e *Engine) finishSlot(c *chatGen) []int32 {
 	e.drainSteps()
 	if e.moveRowsOn() {
 		t := time.Now()
+		qwen.LogPipe(fmt.Sprintf("engine: finish slot %d", c.slot))
 		e.settleStep(c.slot) // the batch loses this row; the others stay stacked
 		e.slotStats.add("settle", time.Since(t))
 	} else if !e.fixedRowsOn() {
