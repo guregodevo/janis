@@ -2,7 +2,6 @@ package qwen35
 
 import (
 	"github.com/guregodevo/memdoorllm/engine"
-	"github.com/guregodevo/memdoorllm/envvar"
 	"github.com/guregodevo/memdoorllm/qwen"
 )
 
@@ -33,10 +32,6 @@ type BatchDecoder struct {
 	// again), "record" (recorded, then run) or "plain" (computed as usual).
 	Last string
 }
-
-// joinPlain is MEMDOORLLM_JOIN_PLAIN=1: the first step after the rows change
-// runs plain and the next is recorded (memdoorllm#100), not recorded at once.
-var joinPlain = envvar.Getenv("MEMDOORLLM_JOIN_PLAIN") == "1"
 
 // NewBatchDecoder is a batch decoder for the model.
 func (m *Model) NewBatchDecoder() *BatchDecoder { return &BatchDecoder{m: m} }
@@ -69,13 +64,10 @@ func (d *BatchDecoder) StepOn(b engine.Backend, toks []int32, offsets []int, cac
 	recordNow := true
 	if engine.MoveRows && on == nil {
 		d.joinAhead(b, caches, offsets)
-		// The step over the new rows is recorded at once: a recording and
-		// its run took 26-35 ms against 75-150 ms for a plain step at 6-12
-		// rows of the 27B (finding 112). MEMDOORLLM_JOIN_PLAIN=1 runs the
-		// first step plain and records the next, as before.
-		if joinPlain {
-			recordNow = d.ranPlain(caches)
-		}
+		// The first step of these rows runs plain on the stacks, in place,
+		// and the next one is recorded, as without the flag: rows that
+		// change after one step do not pay for a recording.
+		recordNow = d.ranPlain(caches)
 	}
 	if recordNow {
 		if floats := d.record(b, toks, offsets, caches, on, false); floats != nil {
