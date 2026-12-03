@@ -278,6 +278,7 @@ func (rs *recording) setI(t *tensor, v []int32) {
 			C.ggml_backend_tensor_set_async(rs.be, t.t, at, 0, C.size_t(4*len(v)))
 			return
 		}
+		p.fallbacks++
 	}
 	setInt32(t, v)
 }
@@ -288,6 +289,7 @@ func (rs *recording) setF(t *tensor, v []float32) {
 			C.ggml_backend_tensor_set_async(rs.be, t.t, at, 0, C.size_t(4*len(v)))
 			return
 		}
+		p.fallbacks++
 	}
 	setFloat32(t, v)
 }
@@ -306,7 +308,13 @@ type stepPipe struct {
 	slot    int   // the slot the next launch fills
 	queue   []int // slots launched and not collected, oldest first
 	staging bool
+	// fallbacks counts the writes of a launch that did not fit the slot
+	// and were written and waited for, on another stream (pipeLog).
+	fallbacks int
 }
+
+// pipeLog is JANIS_PIPE_LOG=1 as the batch decoder reads it.
+var pipeLog = os.Getenv("JANIS_PIPE_LOG") == "1"
 
 // pipeSlot is a slot's pinned bytes: a run's inputs are a few hundred
 // kilobytes at 20 rows (masks by bucket); a write past them is written and
@@ -1170,6 +1178,10 @@ func (s *step) LaunchRows(offs []int, toks, set, ring []int32) bool {
 	}
 	s.rs.fillRows(offs)
 	p.staging = false
+	if pipeLog {
+		fmt.Fprintf(os.Stderr, "pipe: ggml launch, %d rows, %d bytes staged, %d writes not staged, %d in flight before\n", rows, p.used-p.head, p.fallbacks, len(p.queue))
+	}
+	p.fallbacks = 0
 	if st := C.ggml_backend_graph_compute_async(s.b.be, s.g); st != C.GGML_STATUS_SUCCESS {
 		panic("ggml: a recorded decode step failed")
 	}
