@@ -74,6 +74,29 @@ type queue struct {
 // starting the loop if it is not running, and returns its reply once the
 // loop has decoded it. ctx done before the request got a slot is ctx.Err().
 func (s *Server) chatBatched(ctx context.Context, b Batcher, msgs []llm.Message, opts llm.Options, onDelta func(string)) (string, error) {
+	if streamApart && (onDelta != nil || opts.OnReasoning != nil) {
+		// The engine's thread only queues a reply's text; this request's
+		// own goroutine writes it to the client, in order, and is drained
+		// before the reply returns.
+		q := make(chan func(), streamQueue)
+		drained := make(chan struct{})
+		go func() {
+			for f := range q {
+				f()
+			}
+			close(drained)
+		}()
+		defer func() {
+			close(q)
+			<-drained
+		}()
+		if d := onDelta; d != nil {
+			onDelta = func(t string) { q <- func() { d(t) } }
+		}
+		if r := opts.OnReasoning; r != nil {
+			opts.OnReasoning = func(t string) { q <- func() { r(t) } }
+		}
+	}
 	pc := &pendingChat{ctx: ctx, msgs: msgs, opts: opts, onDelta: onDelta, done: make(chan struct{}), arrived: time.Now()}
 	if firstTokenLog && onDelta != nil {
 		pc.onDelta = func(d string) {
@@ -104,6 +127,18 @@ func (s *Server) chatBatched(ctx context.Context, b Batcher, msgs []llm.Message,
 	<-pc.done
 	return pc.reply, pc.err
 }
+
+// streamApart (JANIS_STREAM_APART=1) takes the writes of a streamed reply
+// off the engine's thread: a token of each row was a JSON chunk written
+// and flushed to its client there, between two decode steps. The engine
+// driven alone stepped 20 rows of the 27B in 19.8-20.0 ms, the same engine
+// serving a burst of 20 in 21.0-21.8 (r87, one host).
+var streamApart = os.Getenv("JANIS_STREAM_APART") == "1"
+
+// streamQueue is how many pieces of a reply wait for its writer before the
+// engine waits for it: a client that does not read holds the engine back,
+// as its writes did.
+const streamQueue = 4096
 
 // prefillAll is JANIS_PREFILL_ALL=N (runBatch), how many waiting requests
 // begin in one round of the loop (1 unset). 20 requests arriving together
