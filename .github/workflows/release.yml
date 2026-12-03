@@ -64,7 +64,7 @@ jobs:
       GGML_CUDA_ARCH: "80;86;89;90;120"
     steps:
       - name: Build tools
-        run: apt-get -qq update && DEBIAN_FRONTEND=noninteractive apt-get -qq install -y git cmake build-essential curl ca-certificates patchelf
+        run: apt-get -qq update && DEBIAN_FRONTEND=noninteractive apt-get -qq install -y git cmake build-essential curl ca-certificates patchelf python3
       - uses: actions/checkout@v5
       - run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
       - uses: actions/setup-go@v5
