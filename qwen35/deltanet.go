@@ -375,7 +375,7 @@ func (d *GatedDeltaNet) ForwardBatch(b engine.Backend, x engine.Tensor, caches [
 		qkv, z = d.cut(b, whole, 0), b.Reshape(d.cut(b, whole, 1), 1, B, d.VHeads, d.VDim)
 	}
 	ys := d.scan(b, qkv, aProj, bProj, caches, 1, held, whole)
-	if gd, ok := b.(engine.GatedDeltaDecoder); ok && whole != nil && B > 1 && d.KDim == d.VDim {
+	if gd, ok := b.(engine.GatedDeltaDecoder); ok && whole != nil && (B > 1 || caches[0].lent != nil) && d.KDim == d.VDim {
 		// silu(z) * norm(y) in one op, z read where it lies.
 		if out := gd.GatedDeltaOutput(ys, whole, d.inRows[0], d.normW32, d.Eps, d.VHeads, d.VDim); out != nil {
 			if rr, ok := b.(engine.RawReader); ok {
@@ -449,7 +449,12 @@ func (d *GatedDeltaNet) scan(b engine.Backend, qkv, aProj, bProj engine.Tensor, 
 	}
 	convDim := 2*d.KHeads*d.KDim + d.VHeads*d.VDim
 	keyDim := d.KHeads * d.KDim
-	if B > 1 {
+	// batched: the rows decode as a batch, their states in a stack (lent):
+	// more than one row, or the one row a batched step stacked (joinAhead),
+	// so that the step over it is recorded and replayed as any batch's. A
+	// conversation decoding on its own (no stack) and a prompt are not.
+	batched := B > 1 || (S == 1 && caches[0] != nil && caches[0].lent != nil)
+	if batched {
 		qkv = b.Reshape(qkv, B, S, convDim)
 		aProj = b.Reshape(aProj, B, S, d.VHeads)
 		bProj = b.Reshape(bProj, B, S, d.VHeads)
@@ -457,7 +462,7 @@ func (d *GatedDeltaNet) scan(b engine.Backend, qkv, aProj, bProj engine.Tensor, 
 	// The B conversations decoded the last step together, in this order:
 	// their stacked tails and states are this step's input as they are.
 	var lent *lentRow
-	if B > 1 {
+	if batched {
 		lent = caches[0].lentStack(caches)
 	}
 	for _, c := range caches {
@@ -511,7 +516,7 @@ func (d *GatedDeltaNet) scan(b engine.Backend, qkv, aProj, bProj engine.Tensor, 
 	}
 	// A held row kept where it is (engine.HoldByGate): the conv update
 	// skips it, the scan's gates leave its state.
-	gateHeld := held != nil && B > 1 && engine.HoldByGate
+	gateHeld := held != nil && batched && engine.HoldByGate
 	tailsKept := false
 	if cu, ok := b.(engine.ConvUpdater); ok && convOut == nil && lent != nil && S == 1 && ((held == nil && engine.MoveRows) || gateHeld) {
 		// One decode token a row on stacked rows: the conv reads each row's
@@ -603,7 +608,7 @@ func (d *GatedDeltaNet) scan(b engine.Backend, qkv, aProj, bProj engine.Tensor, 
 				b.Exp(logG), beta, state) // ys [B, S, Hv, Dv]
 		}
 	}
-	if held != nil && B > 1 {
+	if held != nil && batched {
 		// A held row's tail and state are the ones it came with.
 		on3, off3 := b.Reshape(held.on, B, 1, 1), b.Reshape(held.off, B, 1, 1)
 		if !tailsKept {
@@ -627,7 +632,7 @@ func (d *GatedDeltaNet) scan(b engine.Backend, qkv, aProj, bProj engine.Tensor, 
 		}
 		return b.Reshape(ys, 1, B*S, d.VHeads, d.VDim)
 	}
-	if B > 1 {
+	if batched {
 		if ow, ok := b.(engine.OverWriter); ok && lent != nil && engine.MoveRows {
 			// The stacks are replaced in place (engine.MoveRows): the new
 			// states are not held beside the ones they replace.
@@ -648,7 +653,7 @@ func (d *GatedDeltaNet) scan(b engine.Backend, qkv, aProj, bProj engine.Tensor, 
 		unstack(newTails, func(c *LinearCache, t engine.Tensor) { c.Conv = t })
 		unstack(state, func(c *LinearCache, t engine.Tensor) { c.State, c.steps = t, c.steps+S })
 	}
-	if B > 1 {
+	if batched {
 		ys = b.Reshape(ys, 1, B*S, d.VHeads, d.VDim)
 	}
 	return ys
