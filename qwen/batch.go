@@ -159,6 +159,28 @@ func StepBatch(b engine.Backend, st BatchStepper, gens []*Gen) {
 	var all, vals []float32
 	var cands []int32
 	n := 0
+	if ss, ok := st.(SampleStepper); ok && engine.GPUSample {
+		if k := candidatesFor(live); k > 0 && sampleWindowFits(live) {
+			set, ring := sampleRows(live)
+			if toks, ok := ss.StepSampled(b, ids, offsets, caches, k, set, ring); ok {
+				if sw, ok := b.(engine.Sweeper); ok {
+					var kept []engine.Tensor
+					for _, g := range live {
+						pinCaches(sw, g.S.Caches)
+						kept = append(kept, cacheTensors(g.S.Caches)...)
+					}
+					unpinGone(sw, prev, kept)
+					sw.Sweep()
+				}
+				for j, g := range live {
+					g.valid++
+					g.tok = toks[j]
+					g.commit()
+				}
+				return
+			}
+		}
+	}
 	if cs, ok := st.(CandidateStepper); ok {
 		if k := candidatesFor(live); k > 0 {
 			cands, vals, n, ok = cs.StepCandidates(b, ids, offsets, caches, k)
@@ -189,6 +211,45 @@ func StepBatch(b engine.Backend, st BatchStepper, gens []*Gen) {
 	}
 	width := len(all) / len(live)
 	takeRows(live, func(j int) []float32 { return all[j*width : (j+1)*width] })
+}
+
+// SampleStepper is a BatchStepper whose replayed steps can draw each row's
+// token on the device (qwen35.BatchDecoder with JANIS_GGML_GPU_SAMPLE): at
+// least k candidates a row, else ok false and nothing run.
+type SampleStepper interface {
+	StepSampled(b engine.Backend, toks []int32, offsets []int, caches [][]LayerCache, k int, set, ring []int32) ([]int32, bool)
+}
+
+// sampleWindowFits is whether every reply's penalty window fits the ring a
+// device draw keeps.
+func sampleWindowFits(gens []*Gen) bool {
+	for _, g := range gens {
+		if g.p.RepeatPenalty > 1 && g.p.RepeatLastN > engine.SampleWindow {
+			return false
+		}
+	}
+	return true
+}
+
+// sampleRows is the replies' settings and last tokens as a device draw
+// reads them (engine.SampleStep): the draw at each reply's position from
+// its seed, the same as sampleCandidates on the host.
+func sampleRows(gens []*Gen) (set, ring []int32) {
+	W := engine.SampleWindow
+	set, ring = make([]int32, 8*len(gens)), make([]int32, W*len(gens))
+	for j, g := range gens {
+		p, n := g.p, len(g.gen)
+		pen := p.RepeatPenalty
+		if pen <= 1 {
+			pen = 1
+		}
+		copy(set[8*j:], []int32{int32(uint32(p.Seed)), int32(uint32(p.Seed >> 32)), int32(n), int32(p.TopK), int32(p.RepeatLastN),
+			int32(math.Float32bits(p.Temp)), int32(math.Float32bits(p.TopP)), int32(math.Float32bits(pen))})
+		for pos := max(0, n-W); pos < n; pos++ {
+			ring[W*j+pos%W] = g.gen[pos]
+		}
+	}
+	return set, ring
 }
 
 // CandidateStepper is a BatchStepper whose replayed steps can read each

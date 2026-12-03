@@ -237,6 +237,25 @@ func (d *BatchDecoder) StepCandidates(b engine.Backend, toks []int32, offsets []
 	return ids, vals, n, true
 }
 
+// StepSampled is StepCandidates with each row's token drawn on the device
+// (qwen.SampleStepper): when the step replays one recorded with the draw
+// over at least k candidates a row. ok false, nothing run, otherwise.
+func (d *BatchDecoder) StepSampled(b engine.Backend, toks []int32, offsets []int, caches [][]qwen.LayerCache, k int, set, ring []int32) ([]int32, bool) {
+	if d.step == nil || !d.same(caches) || !d.step.FitsRows(offsets) {
+		return nil, false
+	}
+	ss, can := d.step.(engine.SampleStep)
+	if !can || ss.Sampled() < k {
+		return nil, false
+	}
+	out, ok := ss.RunRowsSampled(toks, offsets, set, ring)
+	if !ok {
+		return nil, false
+	}
+	d.replayed(caches, offsets, nil)
+	return out, true
+}
+
 // StepRowsCandidates is StepCandidates with rows held
 // (qwen.RowCandidateStepper): the step over every row, or with
 // engine.RowPrefix the one kept for the first rows up to the last one on,

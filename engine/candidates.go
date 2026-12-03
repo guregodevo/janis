@@ -1,5 +1,7 @@
 package engine
 
+import "os"
+
 // CandidateStep is a recorded batched step that can read each row's most
 // likely tokens and their logits instead of every logit (JANIS_GGML_TOPK):
 // ids and vals hold n a row, rows one after another, in no order. ok false,
@@ -16,3 +18,24 @@ type HeldCandidateStep interface {
 	CandidateStep
 	RunRowsCandidatesOn(toks []int32, offs []int, on []bool) (ids []int32, vals []float32, n int, ok bool)
 }
+
+// SampleStep is a recorded batched step that draws each row's token on the
+// device from its candidates (JANIS_GGML_GPU_SAMPLE), the draw the host's
+// sampler makes from them (qwen.sampleCandidates): set holds each row's
+// settings, 8 a row (seed low and high words, the tokens drawn before, the
+// top-k, the penalty's window, then the temperature, top-p and penalty as
+// float32 bits), ring its last SampleWindow tokens by position. ok false,
+// nothing run, when it was recorded without the draw.
+type SampleStep interface {
+	// Sampled is how many candidates a row's draw reads, 0 for none.
+	Sampled() int
+	RunRowsSampled(toks []int32, offs []int, set, ring []int32) ([]int32, bool)
+}
+
+// SampleWindow is how many of a row's last tokens a device draw keeps for
+// the repetition penalty: janis's default window (JANIS_REPEAT_LAST_N).
+const SampleWindow = 64
+
+// GPUSample is JANIS_GGML_GPU_SAMPLE=1 as the ggml backend reads it: a
+// recorded batched step draws its rows' tokens on the device.
+var GPUSample = os.Getenv("JANIS_GGML_GPU_SAMPLE") == "1"

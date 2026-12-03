@@ -30,6 +30,9 @@ static int janis_gdn_decode_marker(const char *marker) {
 
 static int janis_gdn_decode_patched(void) { return janis_gdn_decode_marker("janis_gdn_decode_v1"); }
 
+// janis_sample_patched: scripts/ggml-patches/sample.py is in.
+static int janis_sample_patched(void) { return janis_gdn_decode_marker("janis_sample_v1"); }
+
 // janis_gdn_prompt_patched: scripts/ggml-patches/gdn-prompt.py is in.
 static int janis_gdn_prompt_patched(void) { return janis_gdn_decode_marker("janis_gdn_prompt_v1"); }
 
@@ -172,6 +175,7 @@ func (b *Backend) GDNFuses() bool {
 		b.gdnFuseHolds = b.gdnFusePatched && C.janis_gdn_decode_holds() == 1
 		b.gdnPromptPatched = !b.cpu && C.janis_gdn_prompt_patched() == 1
 		b.gdnMMAPatched = !b.cpu && C.janis_gdn_mma_patched() == 1
+		b.samplePatched = !b.cpu && C.janis_sample_patched() == 1
 	})
 	return b.gdnFusePatched
 }

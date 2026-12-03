@@ -740,7 +740,32 @@ type step struct {
 	readCands        bool
 	candIDs          []int32
 	candVals         []float32
+	// sampled is each row's token drawn on the device from the candidates
+	// (gpuSample), written into the step's token input as well;
+	// sampleSet and sampleRing are the rows' settings and last tokens it
+	// reads; readSampled has a run read the tokens into tokens.
+	sampled               *C.struct_ggml_tensor
+	sampleSet, sampleRing *tensor
+	readSampled           bool
+	tokens                []int32
 }
+
+// engine.GPUSample (JANIS_GGML_GPU_SAMPLE=1) draws a recorded batched step's
+// tokens on the device from its candidates (scripts/ggml-patches/sample.py),
+// as the host draws them (qwen.sampleCandidates, the same draw from the
+// seed and the position), and writes them into the step's token input: the
+// token need not cross to the host before the next step, as in vLLM.
+// It is engine.GPUSample, which the batch decoder reads too.
+
+// SetGPUSample sets JANIS_GGML_GPU_SAMPLE and returns the value it replaces.
+func SetGPUSample(on bool) bool {
+	old := engine.GPUSample
+	engine.GPUSample = on
+	return old
+}
+
+// SampleWindow is engine.SampleWindow.
+const SampleWindow = engine.SampleWindow
 
 // EndStep ends the recording and computes the step (engine.StepReplayer).
 // AbortStep drops a step being recorded whose recording failed partway
@@ -811,6 +836,24 @@ func (b *Backend) EndStep(ids, logits engine.Tensor, next []engine.Tensor) (engi
 		C.ggml_build_forward_expand(g, candIdx)
 		C.ggml_build_forward_expand(g, candVal)
 	}
+	var sampled *C.struct_ggml_tensor
+	var sset, sring *tensor
+	if candIdx != nil && engine.GPUSample && b.samplePatched && candN <= 1024 {
+		// Each row's token drawn on the device, into the token input the
+		// next run reads. The settings start zero: a temperature of zero
+		// draws the top candidate until a run writes them.
+		rows := int(tl.t.ne[1])
+		sset, sring = b.replayInput(engine.I32, rows, 8), b.replayInput(engine.I32, rows, SampleWindow)
+		setInt32(sset, make([]int32, 8*rows))
+		setInt32(sring, make([]int32, SampleWindow*rows))
+		vals := C.ggml_reshape_2d(ctx, candVal, C.int64_t(candN), C.int64_t(rows))
+		sampled = C.ggml_argmax(ctx, vals)
+		sampled.src[1], sampled.src[2], sampled.src[3] = candIdx, sset.t, sring.t
+		sampled.op_params[0] = C.int32_t(0x6a73)
+		keep(sampled)
+		C.ggml_build_forward_expand(g, sampled)
+		C.ggml_build_forward_expand(g, C.ggml_cpy(ctx, sampled, as(ids).t))
+	}
 	for i, nx := range next {
 		x := as(nx)
 		if x == rs.carry[i] {
@@ -832,6 +875,9 @@ func (b *Backend) EndStep(ids, logits engine.Tensor, next []engine.Tensor) (engi
 	s := &step{b: b, rs: rs, ctx: ctx, g: g, galloc: galloc, ids: as(ids), logits: tl, vocab: numel(tl.shape)}
 	if candIdx != nil {
 		s.candIdx, s.candVal, s.candN = candIdx, candVal, candN
+	}
+	if sampled != nil {
+		s.sampled, s.sampleSet, s.sampleRing = sampled, sset, sring
 	}
 	s.ids.pin = true
 	for _, l := range rs.leaves {
@@ -855,7 +901,13 @@ func (s *step) computeInto(out []float32) []float32 {
 	t1 := time.Now()
 	s.b.stats.addGraph(int(C.ggml_graph_n_nodes(s.g)), 0, 0, int64(C.ggml_gallocr_get_buffer_size(s.galloc, 0)), 0, t1.Sub(t0))
 	ageOwned()
-	if s.readCands {
+	if s.readSampled {
+		n := int(C.ggml_nelements(s.sampled))
+		if len(s.tokens) != n {
+			s.tokens = make([]int32, n)
+		}
+		C.ggml_backend_tensor_get(s.sampled, unsafe.Pointer(&s.tokens[0]), 0, C.size_t(4*n))
+	} else if s.readCands {
 		n := int(C.ggml_nelements(s.candIdx))
 		if len(s.candIDs) != n {
 			s.candIDs, s.candVals = make([]int32, n), make([]float32, n)
@@ -947,6 +999,43 @@ func (s *step) RunRowsCandidatesOn(toks []int32, offs []int, on []bool) (ids []i
 	}
 	return s.RunRowsCandidates(toks, offs)
 }
+
+// Sampled is how many candidates a row's device draw reads, 0 when the
+// step draws on the host (engine.SampleStep).
+func (s *step) Sampled() int {
+	if s.sampled == nil {
+		return 0
+	}
+	return s.candN
+}
+
+// RunRowsSampled is RunRows drawing each row's token on the device
+// (engine.SampleStep): set and ring are the rows' settings [B, 8] and last
+// tokens [B, SampleWindow], written before the run; it returns the tokens.
+func (s *step) RunRowsSampled(toks []int32, offs []int, set, ring []int32) ([]int32, bool) {
+	if s.sampled == nil || len(set) != 8*len(toks) || len(ring) != SampleWindow*len(toks) {
+		return nil, false
+	}
+	setInt32(s.ids, toks)
+	s.ids.host = append([]int32(nil), toks...)
+	for _, e := range s.rs.embeds {
+		setFloat32(e.out, dequantRows(e.w, e.s, e.b, toks, e.groupSize, e.bits))
+	}
+	s.rs.fillRows(offs)
+	setInt32(s.sampleSet, set)
+	setInt32(s.sampleRing, ring)
+	s.readSampled = true
+	s.computeInto(nil)
+	s.readSampled = false
+	sampledSteps++
+	return s.tokens, true
+}
+
+// sampledSteps counts the steps whose tokens were drawn on the device.
+var sampledSteps int
+
+// SampledSteps is how many steps drew their tokens on the device: for tests.
+func SampledSteps() int { return sampledSteps }
 
 func (s *step) RunRowsCandidates(toks []int32, offs []int) (ids []int32, vals []float32, n int, ok bool) {
 	if s.candIdx == nil {
@@ -1052,6 +1141,11 @@ func (s *step) Run(tok int32, offset int) []float32 {
 }
 
 func (s *step) Close() {
+	if s.sampleSet != nil {
+		s.sampleSet.pin, s.sampleRing.pin = false, false
+		s.sampleSet.free()
+		s.sampleRing.free()
+	}
 	freeGalloc(s.galloc)
 	C.ggml_free(s.ctx)
 	s.ids.pin = false
