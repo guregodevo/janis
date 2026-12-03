@@ -34,6 +34,9 @@ func batchEngine(t *testing.T, n int) *Engine {
 	old := parallel
 	parallel = n
 	t.Cleanup(func() { parallel = old })
+	// Open works the streams out from the device when JANIS_PARALLEL is
+	// not set (resolveStreams, #162): set, it keeps n.
+	t.Setenv("JANIS_PARALLEL", strconv.Itoa(n))
 	e, err := Open(dirs[0])
 	if err != nil {
 		t.Fatal(err)
