@@ -12,7 +12,7 @@ import (
 )
 
 // THE EMBEDDING LOOKED UP ON THE DEVICE GIVES THE HOST'S ROWS
-// (JANIS_GGML_EMBED_ROWS=1).
+// (MEMDOORLLM_GGML_EMBED_ROWS=1).
 //
 // A 4-bit affine table in groups of 64, bf16 scales and biases as the MLX
 // checkpoints store them, rows taken at 40 ids with repeats: ggml_get_rows on
@@ -20,7 +20,7 @@ import (
 // same d*q + m; the device may fuse it into one rounding where the host
 // rounds twice.
 //
-//	JANIS_GGML_DEVICE=gpu go test -tags ggml ./ggml -run LookedUpOnTheDevice -v
+//	MEMDOORLLM_GGML_DEVICE=gpu go test -tags ggml ./ggml -run LookedUpOnTheDevice -v
 func TestTheEmbeddingLookedUpOnTheDeviceGivesTheHostsRows(t *testing.T) {
 	b := New()
 	defer b.Close()

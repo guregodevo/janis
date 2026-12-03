@@ -2,6 +2,7 @@ package llm
 
 import (
 	"fmt"
+	"github.com/guregodevo/memdoorllm/envvar"
 	"os"
 	"path/filepath"
 	"sort"
@@ -66,26 +67,26 @@ var fastPaths = func() []fastPath {
 	relAttn := func(a arch, cuda bool, _ int) bool { return cuda && a.relAttn }
 	relAttnFrom2 := func(a arch, cuda bool, parallel int) bool { return cuda && a.relAttn && parallel >= 2 }
 	var out []fastPath
-	for _, k := range []string{"JANIS_GGML_GQA_ROWS", "JANIS_FUSE_PROJ", "JANIS_GGML_GDN_INPLACE", "JANIS_GGML_FEWER_COPIES",
-		"JANIS_GGML_CONV_UPDATE", "JANIS_GGML_GDN_FUSE", "JANIS_GGML_GDN_PROMPT", "JANIS_GGML_FLASH_PROMPT", "JANIS_GGML_GDN_MMA",
-		"JANIS_PASS_MARK", "JANIS_GGML_EMBED_ROWS"} {
+	for _, k := range []string{"MEMDOORLLM_GGML_GQA_ROWS", "MEMDOORLLM_FUSE_PROJ", "MEMDOORLLM_GGML_GDN_INPLACE", "MEMDOORLLM_GGML_FEWER_COPIES",
+		"MEMDOORLLM_GGML_CONV_UPDATE", "MEMDOORLLM_GGML_GDN_FUSE", "MEMDOORLLM_GGML_GDN_PROMPT", "MEMDOORLLM_GGML_FLASH_PROMPT", "MEMDOORLLM_GGML_GDN_MMA",
+		"MEMDOORLLM_PASS_MARK", "MEMDOORLLM_GGML_EMBED_ROWS"} {
 		out = append(out, fastPath{k, "1", deltaNet})
 	}
 	out = append(out,
-		fastPath{"JANIS_GGML_GDN_TILES", "6", deltaNet},
-		fastPath{"JANIS_GGML_TOPK", "84", deltaNet},
-		fastPath{"JANIS_PREFILL_ALL", "6", deltaNetFrom(6)},
-		fastPath{"JANIS_MOVE_ROWS", "1", deltaNetFrom(2)},
-		fastPath{"JANIS_HOST_MARKS", "1", deltaNetFrom(2)},
-		fastPath{"JANIS_PARALLEL_SAMPLE", "1", func(a arch, cuda bool, parallel int) bool {
+		fastPath{"MEMDOORLLM_GGML_GDN_TILES", "6", deltaNet},
+		fastPath{"MEMDOORLLM_GGML_TOPK", "84", deltaNet},
+		fastPath{"MEMDOORLLM_PREFILL_ALL", "6", deltaNetFrom(6)},
+		fastPath{"MEMDOORLLM_MOVE_ROWS", "1", deltaNetFrom(2)},
+		fastPath{"MEMDOORLLM_HOST_MARKS", "1", deltaNetFrom(2)},
+		fastPath{"MEMDOORLLM_PARALLEL_SAMPLE", "1", func(a arch, cuda bool, parallel int) bool {
 			return deltaNet(a, cuda, parallel) || relAttnFrom2(a, cuda, parallel)
 		}},
-		fastPath{"JANIS_GGML_FLATCONV", "1", relAttn},
-		fastPath{"JANIS_GGML_SHORTDOTS", "1", relAttn},
-		fastPath{"JANIS_GGML_MXFP8", "q8_0", relAttn},
-		fastPath{"JANIS_INKLING_ROWS", "1", relAttnFrom2},
-		fastPath{"JANIS_FIXED_ROWS", "1", relAttnFrom2},
-		fastPath{"JANIS_INKLING_HOST_MARKS", "1", relAttnFrom2},
+		fastPath{"MEMDOORLLM_GGML_FLATCONV", "1", relAttn},
+		fastPath{"MEMDOORLLM_GGML_SHORTDOTS", "1", relAttn},
+		fastPath{"MEMDOORLLM_GGML_MXFP8", "q8_0", relAttn},
+		fastPath{"MEMDOORLLM_INKLING_ROWS", "1", relAttnFrom2},
+		fastPath{"MEMDOORLLM_FIXED_ROWS", "1", relAttnFrom2},
+		fastPath{"MEMDOORLLM_INKLING_HOST_MARKS", "1", relAttnFrom2},
 	)
 	return out
 }()
@@ -109,7 +110,7 @@ func perStream(device, weights, streams float64) int64 { return int64((device - 
 // maxStreams bounds the streams a default gives.
 const maxStreams = 64
 
-// defaultStreams is how many replies decode together when JANIS_PARALLEL is
+// defaultStreams is how many replies decode together when MEMDOORLLM_PARALLEL is
 // not set: on a GPU, for an architecture measured batching, the memory left
 // beside the weights over a stream's share of it; 1 elsewhere. A prompt
 // that finds no room for its cache waits for a reply to end (#141).
@@ -146,12 +147,12 @@ func defaultFastPaths(cuda bool, a arch, parallel int) map[string]string {
 	return d
 }
 
-// defaultPrefillAll is JANIS_PREFILL_ALL's default as resolved (Open): 0
+// defaultPrefillAll is MEMDOORLLM_PREFILL_ALL's default as resolved (Open): 0
 // leaves it to the server's own (one a round).
 var defaultPrefillAll int
 
 // DefaultPrefillAll is how many waiting requests a server begins in one
-// round when JANIS_PREFILL_ALL is not set, as janis resolved it for the
+// round when MEMDOORLLM_PREFILL_ALL is not set, as memdoorllm resolved it for the
 // model it opened: 0 for the server's own default.
 func DefaultPrefillAll() int { return defaultPrefillAll }
 
@@ -180,24 +181,24 @@ func resolveFastPaths(b engine.Backend, a arch, modelType string) {
 	for k, v := range unsetFastPaths(defaultFastPaths(cuda, a, parallel), os.LookupEnv) {
 		n, _ := strconv.Atoi(v)
 		switch k {
-		case "JANIS_PARALLEL_SAMPLE":
+		case "MEMDOORLLM_PARALLEL_SAMPLE":
 			qwen.ParallelSample = true
-		case "JANIS_FUSE_PROJ":
+		case "MEMDOORLLM_FUSE_PROJ":
 			qwen.FuseProjections = true
-		case "JANIS_MOVE_ROWS":
+		case "MEMDOORLLM_MOVE_ROWS":
 			engine.MoveRows = true
-		case "JANIS_HOST_MARKS":
+		case "MEMDOORLLM_HOST_MARKS":
 			qwen35.SetHostMarks(true)
-		case "JANIS_FIXED_ROWS":
+		case "MEMDOORLLM_FIXED_ROWS":
 			fixedRows = true
-		case "JANIS_INKLING_HOST_MARKS":
+		case "MEMDOORLLM_INKLING_HOST_MARKS":
 			inkling2.SetHostMarks(true)
-		case "JANIS_GGML_FLATCONV", "JANIS_GGML_SHORTDOTS", "JANIS_GGML_MXFP8", "JANIS_INKLING_ROWS":
+		case "MEMDOORLLM_GGML_FLATCONV", "MEMDOORLLM_GGML_SHORTDOTS", "MEMDOORLLM_GGML_MXFP8", "MEMDOORLLM_INKLING_ROWS":
 			// Read where they act, at each call.
 			os.Setenv(k, v)
-		case "JANIS_PASS_MARK":
+		case "MEMDOORLLM_PASS_MARK":
 			qwen.SetPassMark(true)
-		case "JANIS_PREFILL_ALL":
+		case "MEMDOORLLM_PREFILL_ALL":
 			defaultPrefillAll = n
 		}
 		if ggmlFastPath != nil {
@@ -207,15 +208,15 @@ func resolveFastPaths(b engine.Backend, a arch, modelType string) {
 	}
 	if len(on) > 0 {
 		sort.Strings(on)
-		fmt.Fprintf(os.Stderr, "janis: fast paths on by default for %s on %s, %d streams (docs/flags.md; set one to 0 to turn it off): %s\n",
+		fmt.Fprintf(os.Stderr, "memdoorllm: fast paths on by default for %s on %s, %d streams (docs/flags.md; set one to 0 to turn it off): %s\n",
 			modelType, "CUDA", parallel, strings.Join(on, " "))
 	}
 }
 
 // resolveStreams sets the replies decoded together, before the model loads,
-// when JANIS_PARALLEL is not set (defaultStreams), and prints it.
+// when MEMDOORLLM_PARALLEL is not set (defaultStreams), and prints it.
 func resolveStreams(b engine.Backend, a arch, modelDir string) {
-	if _, set := os.LookupEnv("JANIS_PARALLEL"); set {
+	if _, set := envvar.Lookup("MEMDOORLLM_PARALLEL"); set {
 		return
 	}
 	d, ok := b.(interface{ DeviceTotal() int64 })
@@ -225,7 +226,7 @@ func resolveStreams(b engine.Backend, a arch, modelDir string) {
 	device, weights := d.DeviceTotal(), weightBytes(modelDir)
 	if n := defaultStreams(a, device, weights); n > 1 {
 		parallel = n
-		fmt.Fprintf(os.Stderr, "janis: %d streams by default (%.1f GB of device memory, %.1f GB of weights; JANIS_PARALLEL=N sets them)\n",
+		fmt.Fprintf(os.Stderr, "memdoorllm: %d streams by default (%.1f GB of device memory, %.1f GB of weights; MEMDOORLLM_PARALLEL=N sets them)\n",
 			n, float64(device)/1e9, float64(weights)/1e9)
 	}
 }
@@ -233,7 +234,7 @@ func resolveStreams(b engine.Backend, a arch, modelDir string) {
 // tokenBudget is the most tokens the replies decoding together may hold, a
 // prompt and the most its reply may add each (Engine.BeginChat), 0 for no
 // bound: a request past it waits for a reply to end. Set when a model opens
-// (resolveTokenBudget), JANIS_TOKEN_BUDGET=N sets it, 0 turns it off.
+// (resolveTokenBudget), MEMDOORLLM_TOKEN_BUDGET=N sets it, 0 turns it off.
 var tokenBudget int
 
 // workingBytes is the device memory a step and a prompt's chunk take beside
@@ -264,9 +265,9 @@ func defaultTokenBudget(a arch, cfg qwen.Config, device, weights int64) int {
 }
 
 // resolveTokenBudget sets tokenBudget when a model opens, unless
-// JANIS_TOKEN_BUDGET sets it, and prints it.
+// MEMDOORLLM_TOKEN_BUDGET sets it, and prints it.
 func resolveTokenBudget(b engine.Backend, a arch, cfg qwen.Config, modelDir string) {
-	if v, set := os.LookupEnv("JANIS_TOKEN_BUDGET"); set {
+	if v, set := envvar.Lookup("MEMDOORLLM_TOKEN_BUDGET"); set {
 		tokenBudget, _ = strconv.Atoi(v)
 		return
 	}
@@ -276,6 +277,6 @@ func resolveTokenBudget(b engine.Backend, a arch, cfg qwen.Config, modelDir stri
 	}
 	if n := defaultTokenBudget(a, cfg, d.DeviceTotal(), weightBytes(modelDir)); n > 0 {
 		tokenBudget = n
-		fmt.Fprintf(os.Stderr, "janis: the replies decoding together hold up to %d tokens, a prompt and its reply's room each (JANIS_TOKEN_BUDGET=N sets it, 0 turns it off)\n", n)
+		fmt.Fprintf(os.Stderr, "memdoorllm: the replies decoding together hold up to %d tokens, a prompt and its reply's room each (MEMDOORLLM_TOKEN_BUDGET=N sets it, 0 turns it off)\n", n)
 	}
 }

@@ -36,7 +36,7 @@ const UsageSignature = "X-Janis-Signature"
 
 // Reporter posts each report to the endpoint until the endpoint accepts
 // it. A report is on disk (Spool) from the moment it is made until then:
-// an endpoint that is down, or a janis that restarts, loses none.
+// an endpoint that is down, or a memdoorllm that restarts, loses none.
 type Reporter struct {
 	url    string
 	secret []byte

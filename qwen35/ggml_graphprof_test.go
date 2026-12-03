@@ -3,6 +3,7 @@
 package qwen35
 
 import (
+	"github.com/guregodevo/memdoorllm/envvar"
 	"os"
 	"runtime"
 	"runtime/pprof"
@@ -14,15 +15,15 @@ import (
 )
 
 // WHERE A PROMPT'S HOST TIME GOES, on ggml: 30 prompts of ~1,100 tokens
-// read by one session, a CPU profile at 1 kHz written to JANIS_GRAPH_PROF,
+// read by one session, a CPU profile at 1 kHz written to MEMDOORLLM_GRAPH_PROF,
 // and the time the forward's graph took to record against the whole
 // prefill.
 //
-//	JANIS_GRAPH_PROF=/root/graph.prof JANIS_BATCH_E2E=1 go test -tags ggml ./qwen35 -run HostTime -v
+//	MEMDOORLLM_GRAPH_PROF=/root/graph.prof MEMDOORLLM_BATCH_E2E=1 go test -tags ggml ./qwen35 -run HostTime -v
 func TestWhereAPromptsHostTimeGoes(t *testing.T) {
-	path := os.Getenv("JANIS_GRAPH_PROF")
+	path := envvar.Getenv("MEMDOORLLM_GRAPH_PROF")
 	if path == "" {
-		t.Skip("set JANIS_GRAPH_PROF=path to run")
+		t.Skip("set MEMDOORLLM_GRAPH_PROF=path to run")
 	}
 	b, m := ggmlModel(t)
 	defer b.Close()

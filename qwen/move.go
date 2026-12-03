@@ -54,7 +54,7 @@ func (m *Mover) Done() {
 // its own copy, before the next layers are copied. All at once, every row
 // was held twice, in the stacks and pools and in its own buffers: 16
 // conversations of the 27B ran out of memory on a 32 GB card there, when
-// the first reply ended (janis#95).
+// the first reply ended (memdoorllm#95).
 func releaseByLayers(sw engine.Sweeper, sessions []*Session) {
 	m := NewMover(sw)
 	layers := 0

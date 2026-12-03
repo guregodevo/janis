@@ -3,7 +3,7 @@
 package llm
 
 import (
-	"os"
+	"github.com/guregodevo/memdoorllm/envvar"
 
 	"github.com/guregodevo/memdoorllm/cpu"
 	"github.com/guregodevo/memdoorllm/engine"
@@ -11,9 +11,9 @@ import (
 
 // newBackend returns ggml in a build that links it (the Linux release, faster
 // on the same cores), else the portable pure-Go CPU backend (Linux, Intel Mac);
-// JANIS_BACKEND=cpu forces the pure-Go one.
+// MEMDOORLLM_BACKEND=cpu forces the pure-Go one.
 func newBackend() engine.Backend {
-	if ggmlBackend != nil && os.Getenv("JANIS_BACKEND") != "cpu" {
+	if ggmlBackend != nil && envvar.Getenv("MEMDOORLLM_BACKEND") != "cpu" {
 		return ggmlBackend()
 	}
 	return cpu.New()

@@ -1,7 +1,7 @@
 package llm
 
 import (
-	"os"
+	"github.com/guregodevo/memdoorllm/envvar"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -14,16 +14,16 @@ import (
 	"github.com/guregodevo/memdoorllm/hostfit"
 )
 
-// batchEngine opens JANIS_BATCH_MODEL (Qwen3.5-0.8B-MLX-4bit by default)
+// batchEngine opens MEMDOORLLM_BATCH_MODEL (Qwen3.5-0.8B-MLX-4bit by default)
 // with n slots, on the test's own OS thread, as the server's engine thread.
 func batchEngine(t *testing.T, n int) *Engine {
 	t.Helper()
-	if os.Getenv("JANIS_BATCH_E2E") != "1" {
-		t.Skip("set JANIS_BATCH_E2E=1 to run")
+	if envvar.Getenv("MEMDOORLLM_BATCH_E2E") != "1" {
+		t.Skip("set MEMDOORLLM_BATCH_E2E=1 to run")
 	}
 	runtime.LockOSThread()
 	t.Cleanup(runtime.UnlockOSThread)
-	name := os.Getenv("JANIS_BATCH_MODEL")
+	name := envvar.Getenv("MEMDOORLLM_BATCH_MODEL")
 	if name == "" {
 		name = "Qwen3.5-0.8B-MLX-4bit"
 	}
@@ -34,9 +34,9 @@ func batchEngine(t *testing.T, n int) *Engine {
 	old := parallel
 	parallel = n
 	t.Cleanup(func() { parallel = old })
-	// Open works the streams out from the device when JANIS_PARALLEL is
+	// Open works the streams out from the device when MEMDOORLLM_PARALLEL is
 	// not set (resolveStreams, #162): set, it keeps n.
-	t.Setenv("JANIS_PARALLEL", strconv.Itoa(n))
+	t.Setenv("MEMDOORLLM_PARALLEL", strconv.Itoa(n))
 	e, err := Open(dirs[0])
 	if err != nil {
 		t.Fatal(err)
@@ -140,12 +140,12 @@ func TestSlotsAreReusedAfterTheirBatchEnded(t *testing.T) {
 	}
 }
 
-// BATCHED REPLY SPEED: n replies of JANIS_BATCH_TOKENS tokens (128) decoded
-// together, for each n in JANIS_BATCH_SIZES ("1,4,8,16,32"). Logs the total
+// BATCHED REPLY SPEED: n replies of MEMDOORLLM_BATCH_TOKENS tokens (128) decoded
+// together, for each n in MEMDOORLLM_BATCH_SIZES ("1,4,8,16,32"). Logs the total
 // decode rate; asserts nothing.
 func TestBatchedReplySpeed(t *testing.T) {
 	sizes := []int{1, 4, 8, 16, 32}
-	if v := os.Getenv("JANIS_BATCH_SIZES"); v != "" {
+	if v := envvar.Getenv("MEMDOORLLM_BATCH_SIZES"); v != "" {
 		sizes = nil
 		for _, f := range strings.FieldsFunc(v, func(r rune) bool { return r == ',' || r == ' ' }) {
 			if n, err := strconv.Atoi(f); err == nil {
@@ -154,7 +154,7 @@ func TestBatchedReplySpeed(t *testing.T) {
 		}
 	}
 	tokens := 128
-	if v, err := strconv.Atoi(os.Getenv("JANIS_BATCH_TOKENS")); err == nil && v > 0 {
+	if v, err := strconv.Atoi(envvar.Getenv("MEMDOORLLM_BATCH_TOKENS")); err == nil && v > 0 {
 		tokens = v
 	}
 	max := 0
@@ -202,7 +202,7 @@ func maxInt(a, b int) int {
 
 // ON FIXED ROWS, REPLIES THAT JOIN AND LEAVE ARE THE REPLIES DECODED ALONE.
 //
-// JANIS_FIXED_ROWS: a reply joins the batch mid-way, another ends and its
+// MEMDOORLLM_FIXED_ROWS: a reply joins the batch mid-way, another ends and its
 // row is held, then a follow-up of the ended conversation joins on its
 // slot, reading the state the held row kept. Greedy, each text equals the
 // one Chat gives alone (the follow-up on the session that read the first
@@ -214,7 +214,7 @@ func TestOnFixedRowsRepliesThatJoinAndLeaveAreTheRepliesAlone(t *testing.T) {
 
 // ON FIXED ROWS, A ROW HELD BY ITS GATES IS THE REPLY DECODED ALONE.
 //
-// JANIS_FIXED_ROWS with JANIS_HOLD_BY_GATE=1: a held row's recurrent state
+// MEMDOORLLM_FIXED_ROWS with MEMDOORLLM_HOLD_BY_GATE=1: a held row's recurrent state
 // is kept by a decay of 1 and a write of 0 in the scan, not by a blend of
 // the old and new states after it. The fixed-row scenario: the follow-up
 // of the ended conversation reads the state its held row kept, and each
@@ -228,7 +228,7 @@ func TestOnFixedRowsARowHeldByItsGatesIsTheReplyAlone(t *testing.T) {
 
 // ON FIXED ROWS, STEPS OVER THE FIRST ROWS GIVE THE REPLIES DECODED ALONE.
 //
-// JANIS_FIXED_ROWS with JANIS_HOLD_BY_GATE=1 and JANIS_ROW_PREFIX=1: a
+// MEMDOORLLM_FIXED_ROWS with MEMDOORLLM_HOLD_BY_GATE=1 and MEMDOORLLM_ROW_PREFIX=1: a
 // step computes the slots up to the last one with a reply, on a recorded
 // step of its own over the batch's stacks and pools. The fixed-row
 // scenario: replies join and leave, the rows computed change from step to
@@ -241,14 +241,14 @@ func TestOnFixedRowsStepsOverTheFirstRowsGiveTheRepliesAlone(t *testing.T) {
 	engine.HoldByGate, engine.RowPrefix = true, 1
 	t.Cleanup(func() { engine.HoldByGate, engine.RowPrefix = gate, first })
 	kinds := joinAndLeave(t, 24, true)
-	if os.Getenv("JANIS_BACKEND") == "ggml" && kinds["record"] < 2 {
+	if envvar.Getenv("MEMDOORLLM_BACKEND") == "ggml" && kinds["record"] < 2 {
 		t.Errorf("steps %v: no step recorded over the first rows", kinds)
 	}
 }
 
 // ON FIXED ROWS, A REPLY MOVED TO A FREE SLOT BEFORE IT IS THE REPLY ALONE.
 //
-// JANIS_ROW_PREFIX=1: b's short reply begins on slot 0, a's joins on slot
+// MEMDOORLLM_ROW_PREFIX=1: b's short reply begins on slot 0, a's joins on slot
 // 1. When b's ends and is finished, a's rows move to slot 0 and b's
 // conversation to slot 1, so the steps compute a's row and one held row,
 // not three. a's reply goes on to its end; then b's follow-up joins on
@@ -326,7 +326,7 @@ func TestOnFixedRowsAReplyMovedToAFreeSlotBeforeItIsTheReplyAlone(t *testing.T) 
 // ON FIXED ROWS, A PROMPT READ IN SLICES WITH STEPS BETWEEN THEM GIVES THE
 // REPLIES DECODED ALONE.
 //
-// JANIS_PREFILL_SLICE=4 on fixed rows, held rows by their gates: a's reply
+// MEMDOORLLM_PREFILL_SLICE=4 on fixed rows, held rows by their gates: a's reply
 // decodes while b's prompt is read four tokens at a time, a step of a's
 // reply between two slices; then a's follow-up is read the same way while
 // b decodes. Each text equals the one Chat gives alone, and a's reply
@@ -339,7 +339,7 @@ func TestOnFixedRowsAPromptReadInSlicesWithStepsBetweenGivesTheRepliesAlone(t *t
 	t.Logf("steps %v", kinds)
 }
 
-// The same with JANIS_ROW_PREFIX=1: the steps between two slices compute
+// The same with MEMDOORLLM_ROW_PREFIX=1: the steps between two slices compute
 // the slots in use.
 func TestOnFixedRowsAPromptReadInSlicesOverTheSlotsInUseGivesTheRepliesAlone(t *testing.T) {
 	gate, slice, first := engine.HoldByGate, prefillSlice, engine.RowPrefix
@@ -360,7 +360,7 @@ func TestOnFixedRowsStepsOverTheFirstRowsOutlastAPoolMadeAgain(t *testing.T) {
 	gate, first := engine.HoldByGate, engine.RowPrefix
 	engine.HoldByGate, engine.RowPrefix = true, 1
 	t.Cleanup(func() { engine.HoldByGate, engine.RowPrefix = gate, first })
-	t.Setenv("JANIS_POOL_SPARE", "256")
+	t.Setenv("MEMDOORLLM_POOL_SPARE", "256")
 	joinAndLeave(t, 600, true)
 }
 
@@ -368,7 +368,7 @@ func TestOnFixedRowsStepsOverTheFirstRowsOutlastAPoolMadeAgain(t *testing.T) {
 // LEFT IN THEIR STACKS.
 //
 // Replies 600 tokens long in pools with 256 tokens of room past the
-// longest row (JANIS_POOL_SPARE=256). A pool is made for the replies known
+// longest row (MEMDOORLLM_POOL_SPARE=256). A pool is made for the replies known
 // then; a's follow-up, on a longer prompt, reaches past it. On a backend
 // whose pools grow (ggml) the keys and values are copied to pools with
 // room and the rows are not stacked again: one plain step, the first.
@@ -377,17 +377,17 @@ func TestOnFixedRowsStepsOverTheFirstRowsOutlastAPoolMadeAgain(t *testing.T) {
 // past a few hundred tokens a near tie flips on the rounding of another
 // batch size, on fixed rows and off them alike (2026-11-23).
 func TestOnFixedRowsARowThatReachesPastItsPoolIsGivenRoom(t *testing.T) {
-	t.Setenv("JANIS_POOL_SPARE", "256")
+	t.Setenv("MEMDOORLLM_POOL_SPARE", "256")
 	kinds := joinAndLeave(t, 600, true)
 	t.Logf("steps %v", kinds)
-	if os.Getenv("JANIS_BACKEND") == "ggml" && kinds["plain"] != 1 {
+	if envvar.Getenv("MEMDOORLLM_BACKEND") == "ggml" && kinds["plain"] != 1 {
 		t.Errorf("steps %v: the rows were stacked again; want the pools given room", kinds)
 	}
 }
 
 // MOVING ROWS, REPLIES THAT JOIN AND LEAVE ARE THE REPLIES DECODED ALONE.
 //
-// JANIS_MOVE_ROWS=1: the rows stay in the batch's stacks while another
+// MEMDOORLLM_MOVE_ROWS=1: the rows stay in the batch's stacks while another
 // slot is prefilled and when the batch changes; the next step builds its
 // stacks from the old ones, and a reply that ends takes only its own row
 // back. The fixed-row scenario, on stacks made again at every change:
@@ -399,12 +399,12 @@ func TestMovingRowsRepliesThatJoinAndLeaveAreTheRepliesAlone(t *testing.T) {
 
 // MOVING ROWS, A ROW THAT FILLS ITS POOL IS POOLED AGAIN.
 //
-// JANIS_MOVE_ROWS=1, replies 600 tokens long in pools with 256 tokens of
+// MEMDOORLLM_MOVE_ROWS=1, replies 600 tokens long in pools with 256 tokens of
 // room past the longest row: the rows fill their pool and are pooled again
 // from the old pool while they stay lent to it. Every reply has its text.
 func TestMovingRowsARowThatFillsItsPoolIsPooledAgain(t *testing.T) {
 	moveRowsOn(t)
-	t.Setenv("JANIS_POOL_SPARE", "256")
+	t.Setenv("MEMDOORLLM_POOL_SPARE", "256")
 	joinAndLeave(t, 600, false)
 }
 

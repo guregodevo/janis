@@ -3,6 +3,7 @@ package llm
 import (
 	"errors"
 	"fmt"
+	"github.com/guregodevo/memdoorllm/envvar"
 	"log"
 	"os"
 	"slices"
@@ -14,27 +15,27 @@ import (
 	"github.com/guregodevo/memdoorllm/qwen35"
 )
 
-// parallel is how many replies a server decodes together (JANIS_PARALLEL).
+// parallel is how many replies a server decodes together (MEMDOORLLM_PARALLEL).
 // 1, the default, decodes one at a time, as before.
-var parallel = envInt("JANIS_PARALLEL", 1)
+var parallel = envInt("MEMDOORLLM_PARALLEL", 1)
 
-// fixedRows (JANIS_FIXED_ROWS=1) decodes every slot as a row of its own,
+// fixedRows (MEMDOORLLM_FIXED_ROWS=1) decodes every slot as a row of its own,
 // held while the slot has no reply: a reply that ends leaves its row in
 // place, and a new one is written into its slot's row after its prefill.
 // The batch's stacks and its recorded step then stay while replies come
 // and go, where otherwise each change takes every row back, stacks them
 // again and records the step again. Off, the batch is the replies, as before.
 // Qwen3.5, and Inkling 2 on pooled rows (fixedRowsOn).
-var fixedRows = os.Getenv("JANIS_FIXED_ROWS") == "1"
+var fixedRows = envvar.Getenv("MEMDOORLLM_FIXED_ROWS") == "1"
 
-// prefillSlice (JANIS_PREFILL_SLICE=N, on fixed rows) reads a prompt N
+// prefillSlice (MEMDOORLLM_PREFILL_SLICE=N, on fixed rows) reads a prompt N
 // tokens at a time and decodes a step of the running replies between the
 // slices: a prompt of the 27B stopped every stream for its ~400 ms on an
 // RTX 5090, 0.54 s at an arrival against vLLM's 0.17, which reads prompt
 // chunks in the forwards that decode (r61). Fixed rows keep the batch's
 // stacks and its recorded step while a slot is prefilled, which is what a
 // step between slices needs. 0, unset: the prompt in one piece.
-var prefillSlice = envInt("JANIS_PREFILL_SLICE", 0)
+var prefillSlice = envInt("MEMDOORLLM_PREFILL_SLICE", 0)
 
 // stepBetween decodes one token of the replies of the last StepChats that
 // are not done, between two slices of a prompt (prefillSlice).
@@ -53,15 +54,15 @@ func (e *Engine) stepBetween() {
 	e.stepsBetween += time.Since(t)
 }
 
-// beginLate (JANIS_BEGIN_LATE=1) leaves a prompt's last token to the next
+// beginLate (MEMDOORLLM_BEGIN_LATE=1) leaves a prompt's last token to the next
 // batched step on moving rows too, as fixed rows do: a prompt read its
 // last token in a forward of its own, ~20 ms of a 27B prompt on an
 // RTX 5090 (r59: 3.7 ms to build and ~15 to compute), every weight read
 // for one token. The reply's first token then comes with the step.
-var beginLate = os.Getenv("JANIS_BEGIN_LATE") == "1"
+var beginLate = envvar.Getenv("MEMDOORLLM_BEGIN_LATE") == "1"
 
 // residentLogger is a backend that prints what its buffers hold
-// (ggml with JANIS_GGML_MEMLOG=1).
+// (ggml with MEMDOORLLM_GGML_MEMLOG=1).
 type residentLogger interface{ LogResident(after string) }
 
 // ErrNoSlot is BeginChat's answer when every slot holds a reply.
@@ -98,9 +99,9 @@ type chatGen struct {
 
 func (c *chatGen) Done() bool { return c.g.Done() }
 
-// Slots is how many replies StepChats decodes together: JANIS_PARALLEL on a
+// Slots is how many replies StepChats decodes together: MEMDOORLLM_PARALLEL on a
 // Qwen3.5 text model or on Inkling 2, whose batch decoders read the weights
-// once for every reply; 1 on any other model, and with JANIS_PARALLEL unset.
+// once for every reply; 1 on any other model, and with MEMDOORLLM_PARALLEL unset.
 func (e *Engine) Slots() int {
 	if parallel < 2 || (e.q35 == nil && e.ink2 == nil) {
 		return 1
@@ -120,24 +121,24 @@ type slotDecoder interface {
 	Ran() string
 }
 
-// fixedRowsOn is whether the slots decode as fixed rows (JANIS_FIXED_ROWS):
+// fixedRowsOn is whether the slots decode as fixed rows (MEMDOORLLM_FIXED_ROWS):
 // on a Qwen3.5 model, and on Inkling 2 when its rows are pooled
-// (JANIS_INKLING_ROWS=1 on ggml). Inkling 2's per-conversation batch holds
-// no row, and decodes as with JANIS_FIXED_ROWS unset.
+// (MEMDOORLLM_INKLING_ROWS=1 on ggml). Inkling 2's per-conversation batch holds
+// no row, and decodes as with MEMDOORLLM_FIXED_ROWS unset.
 func (e *Engine) fixedRowsOn() bool {
 	return fixedRows && (e.q35 != nil || (e.ink2 != nil && e.ink2.PoolsRows()))
 }
 
 // padForSlots turns padded cache reads on when replies decode together
-// (JANIS_GGML_PADDECODE=1 for the process): a batched step, plain or
+// (MEMDOORLLM_GGML_PADDECODE=1 for the process): a batched step, plain or
 // recorded, then reads every cache padded to the recorded step's bucket, as
 // a reply decoded alone with replay does, and greedy replies decoded
 // together are the replies decoded alone. Exact reads round a few logits
-// differently and can flip a near tie. JANIS_PARALLEL unset leaves the
+// differently and can flip a near tie. MEMDOORLLM_PARALLEL unset leaves the
 // reads as they were.
 func (e *Engine) padForSlots() {
-	if e.Slots() > 1 && os.Getenv("JANIS_GGML_PADDECODE") == "" {
-		os.Setenv("JANIS_GGML_PADDECODE", "1")
+	if e.Slots() > 1 && envvar.Getenv("MEMDOORLLM_GGML_PADDECODE") == "" {
+		os.Setenv("MEMDOORLLM_GGML_PADDECODE", "1")
 	}
 }
 
@@ -169,13 +170,13 @@ func (e *Engine) slotSessions() {
 	} else {
 		e.slotDecoder = e.q35.NewBatchDecoder()
 	}
-	if e.fixedRowsOn() && e.q35 != nil && os.Getenv("JANIS_POOL_SPARE") == "" {
+	if e.fixedRowsOn() && e.q35 != nil && envvar.Getenv("MEMDOORLLM_POOL_SPARE") == "" {
 		// A pool with room for a few more turns: a reply that joins a
 		// pool with no room for it stacks every row again. Inkling 2's
 		// full visits are rings on fixed rows, which a reply joins at any
 		// step: their spare stays the default, 32 KiB a slot a row of
 		// Inkling 2 Mini.
-		os.Setenv("JANIS_POOL_SPARE", "2048")
+		os.Setenv("MEMDOORLLM_POOL_SPARE", "2048")
 	}
 	e.slotStats = newBatchStats()
 }
@@ -225,7 +226,7 @@ func (e *Engine) settleStep(slot int) {
 // 6-slot 27B out of a 48 GB card.
 func (e *Engine) restackSlots(why string) {
 	if e.slotStats != nil {
-		// With JANIS_BATCH_STATS=1: why, at once. A restack of many rows can
+		// With MEMDOORLLM_BATCH_STATS=1: why, at once. A restack of many rows can
 		// run out of memory before the stats' next line.
 		busy := 0
 		for _, b := range e.slotBusy {

@@ -7,18 +7,18 @@
 | 2.1 | Profile before choosing what to change: kernels (`nsys stats --report cuda_gpu_kern_sum`), API calls (`cuda_api_sum`), host (Go pprof). A guess ranked the costs wrong twice in one day. | `AGENTS.md` rule 13 |
 | 2.2 | Compare arms on one box in one run. Hosts with the same GPU differ by up to 1.6×. | `AGENTS.md` rule 14 (166 against 273 tok/s); the 27B at 20 streams: 503.5 on one 5090 host, 556 on another (r17, r16) |
 | 2.3 | Send one short request after each start before timing anything. The first forward repacks the weights: ~26 s, and with a long prompt it runs out of memory. | findings 38, 50 |
-| 2.4 | Batched or queued: if the time to first token grows by a fixed step per request, the requests were queued, whatever `JANIS_PARALLEL` says. | finding 1; `AGENTS.md` rule 6 |
+| 2.4 | Batched or queued: if the time to first token grows by a fixed step per request, the requests were queued, whatever `MEMDOORLLM_PARALLEL` says. | finding 1; `AGENTS.md` rule 6 |
 | 2.5 | Pin the commit a GPU host builds, and read the build's own record before the results. A branch name resolved seconds after a push gave the previous commit. | finding 56 |
 | 2.6 | Check in the trace or log that the new path ran. A flag the build ignores measures the old code. | finding 56 (r26: "layout 6" ran the old kernel, nsys showed `gated_delta_net_cuda`) |
 | 2.7 | Time a kernel on its own at the model's sizes, chaining runs and reading back only the end. A read-back of the outputs can be larger than the kernel. | r24: 27 MB read back hid the kernel; r25: ten scans chained through their state |
 | 2.8 | When a cost model and a measurement disagree by more than 2×, find why before changing the parts. Three changes aimed at the delta net's memory loads did nothing: the cost was instruction count. | finding 53 |
-| 2.9 | Count the host's calls on the device in one step before changing the step: what reads, writes and waits, and how often. The ~80 calls a step nsys counted were 54 embedding-row reads, 23 small writes and one logits read. | finding 60 (`JANIS_GGML_HOSTLOG=1`) |
+| 2.9 | Count the host's calls on the device in one step before changing the step: what reads, writes and waits, and how often. The ~80 calls a step nsys counted were 54 embedding-row reads, 23 small writes and one logits read. | finding 60 (`MEMDOORLLM_GGML_HOSTLOG=1`) |
 | 2.10 | Measure a toolchain bump like any change. Go 1.25 → 1.26 changed nothing on the 27B; the bump was for fixes and the build it unblocked. | findings 58, 62 |
 | 2.11 | An A/B runs both builds on one host, back to back. An arm from another run, another branch or another host is not a baseline: a change looked +17% against another branch on another host and was +5.9% against main on its own. | finding 70 (r37, r38, r40) |
 | 2.12 | Stop a server by what it alone has (its port), and log which binary answered each arm. Servers stopped by a name the binaries did not carry: seven arms measured the first one. | finding 70 (r39) |
 | 2.13 | A CPU profile does not see a thread asleep in a device wait. Read time beyond a graph's compute as host work only once a GPU timeline or a profile accounts for it: a prompt's "~200 ms of host work" was, by profile, ~25 ms of Go and a wait the profile cannot place. | finding 77 (r44, r46) |
-| 2.14 | A share of another server's speed is a same-host figure or an estimate, and says which. Three hosts with the same card ran the same janis at 559, 625 and 667 tok/s; the cross-host share read 81%, the same-host one 75%. | finding 80 (r49, r50, r51) |
-| 2.15 | Log the host's load beside each arm and reject a loaded host. A shared host at load 106–127 took janis's staggered run from 257 to 203 tok/s and left vLLM's at 287: host work is janis's, not vLLM's. | finding 82 (r53, r54) |
+| 2.14 | A share of another server's speed is a same-host figure or an estimate, and says which. Three hosts with the same card ran the same memdoorllm at 559, 625 and 667 tok/s; the cross-host share read 81%, the same-host one 75%. | finding 80 (r49, r50, r51) |
+| 2.15 | Log the host's load beside each arm and reject a loaded host. A shared host at load 106–127 took memdoorllm's staggered run from 257 to 203 tok/s and left vLLM's at 287: host work is memdoorllm's, not vLLM's. | finding 82 (r53, r54) |
 
 ## Tools on a rented GPU host
 
@@ -26,9 +26,9 @@
 |---|---|---|
 | nsys | yes | not in the CUDA image: `apt-get install -y cuda-nsight-systems-12-9`; `--cuda-graph-trace=node`, or kernels inside CUDA graphs are missed |
 | ncu | no on vast | `ERR_NVGPUCTRPERM` (finding 55): time variants of the kernel instead |
-| `JANIS_GGML_MEMLOG=1` | yes | `ggml resident` lines: what each buffer holds, and how much of the device is outside janis's buffers |
-| `JANIS_PREFILL_TRACE=1`, `JANIS_BATCH_STATS=1`, `JANIS_GGML_TIMING=1` | yes | where a prefill's and a step's wall time goes |
-| `JANIS_GGML_COPYLOG=1`, `JANIS_GGML_HOSTLOG=1`, `JANIS_PPROF=ADDR` (branch `host-paths`) | yes | copy bytes by call site; host reads, writes, waits and their time by call site; Go's profiles |
+| `MEMDOORLLM_GGML_MEMLOG=1` | yes | `ggml resident` lines: what each buffer holds, and how much of the device is outside memdoorllm's buffers |
+| `MEMDOORLLM_PREFILL_TRACE=1`, `MEMDOORLLM_BATCH_STATS=1`, `MEMDOORLLM_GGML_TIMING=1` | yes | where a prefill's and a step's wall time goes |
+| `MEMDOORLLM_GGML_COPYLOG=1`, `MEMDOORLLM_GGML_HOSTLOG=1`, `MEMDOORLLM_PPROF=ADDR` (branch `host-paths`) | yes | copy bytes by call site; host reads, writes, waits and their time by call site; Go's profiles |
 | `nvidia-smi -lms 500` | yes | peak memory over a run |
 
 ## Traps met
@@ -37,6 +37,6 @@
 |---|---|---|
 | A host without network to a dependency | go.dev and proxy.golang.org unreachable: setup failed | 57 |
 | A CPU without AVX | SIGILL as ggml loads | 57 |
-| Compat `libcuda` on a GeForce card | janis served on the CPU | 32 |
+| Compat `libcuda` on a GeForce card | memdoorllm served on the CPU | 32 |
 | `pkill -f` over ssh | killed the ssh shell itself | operating notes |
 | A test whose inputs explode | random keys grew the delta net's state to 1e18; a relative tolerance meant nothing | chapter 07 |

@@ -471,7 +471,7 @@ func TestAFlushThatFindsNoRoomOnceIsComputedAfterAReclaim(t *testing.T) {
 
 // An 8-bit weight stays 8 bits on the device: its codes as Q8_0 and one
 // offset a group, against the CPU backend's affine product. With
-// JANIS_GGML_AFFINE8=0 it is the f16 copy, as before.
+// MEMDOORLLM_GGML_AFFINE8=0 it is the f16 copy, as before.
 func TestAn8BitWeightStays8Bits(t *testing.T) {
 	const out, in, gs, bits = 2048, 1024, 64, 8
 	P, G := in*bits/32, in/gs

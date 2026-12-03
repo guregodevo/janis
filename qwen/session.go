@@ -2,6 +2,7 @@ package qwen
 
 import (
 	"fmt"
+	"github.com/guregodevo/memdoorllm/envvar"
 	"math"
 	"math/rand"
 	"os"
@@ -15,19 +16,19 @@ import (
 
 // debugPrefill logs the prefix-reuse split per generation (MLX_DEBUG_PREFILL=1)
 // so we can see how much of a prompt is re-prefilled vs reused across turns.
-var debugPrefill = os.Getenv("MLX_DEBUG_PREFILL") == "1"
+var debugPrefill = envvar.Getenv("MLX_DEBUG_PREFILL") == "1"
 
-// prefillTrace (JANIS_PREFILL_TRACE=1) logs where each prefill's time
+// prefillTrace (MEMDOORLLM_PREFILL_TRACE=1) logs where each prefill's time
 // goes: the set-up, each chunk's graph, its pins and sweep, its eval, the
 // marks, the logits read.
-var prefillTrace = os.Getenv("JANIS_PREFILL_TRACE") == "1"
+var prefillTrace = envvar.Getenv("MEMDOORLLM_PREFILL_TRACE") == "1"
 
-// passMark (JANIS_PASS_MARK=1) keeps the state one token short of a
+// passMark (MEMDOORLLM_PASS_MARK=1) keeps the state one token short of a
 // prompt's end from inside the prompt's last forward (PassMarker), where
 // the last token was a forward of its own.
-var passMark = os.Getenv("JANIS_PASS_MARK") == "1"
+var passMark = envvar.Getenv("MEMDOORLLM_PASS_MARK") == "1"
 
-// SetPassMark sets JANIS_PASS_MARK and returns the value it replaces.
+// SetPassMark sets MEMDOORLLM_PASS_MARK and returns the value it replaces.
 func SetPassMark(on bool) bool {
 	old := passMark
 	passMark = on
@@ -83,7 +84,7 @@ func debugLog(format string, a ...any) {
 // small while staying efficient; a backend may name its own
 // (engine.PrefillChunker); override with MLX_PREFILL_CHUNK.
 var prefillChunk, prefillChunkSet = func() (int, bool) {
-	if v := os.Getenv("MLX_PREFILL_CHUNK"); v != "" {
+	if v := envvar.Getenv("MLX_PREFILL_CHUNK"); v != "" {
 		if n, err := strconv.Atoi(v); err == nil && n > 0 {
 			return n, true
 		}
@@ -112,7 +113,7 @@ type Session struct {
 	ChunkFor func(tokens int) int
 	// BetweenChunks, when set, is called after each chunk of a prefill but
 	// the last, the caches holding the prompt so far: an engine decodes a
-	// step of the other replies there (JANIS_PREFILL_SLICE).
+	// step of the other replies there (MEMDOORLLM_PREFILL_SLICE).
 	BetweenChunks func()
 
 	// NewCache builds layer i's cache. Nil means plain KV attention on every

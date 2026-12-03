@@ -2,9 +2,9 @@ package qwen
 
 import (
 	"fmt"
+	"github.com/guregodevo/memdoorllm/envvar"
 	"math"
 	"math/rand"
-	"os"
 	"runtime"
 	"sync"
 	"sync/atomic"
@@ -193,7 +193,7 @@ func StepBatch(b engine.Backend, st BatchStepper, gens []*Gen) {
 
 // CandidateStepper is a BatchStepper whose replayed steps can read each
 // row's n most likely tokens and their logits instead of every logit
-// (qwen35.BatchDecoder with JANIS_GGML_TOPK): at least k a row, else ok
+// (qwen35.BatchDecoder with MEMDOORLLM_GGML_TOPK): at least k a row, else ok
 // false and nothing run.
 type CandidateStepper interface {
 	StepCandidates(b engine.Backend, toks []int32, offsets []int, caches [][]LayerCache, k int) (ids []int32, vals []float32, n int, ok bool)
@@ -261,7 +261,7 @@ func Release(b engine.Backend, sessions []*Session) {
 }
 
 // ownFlusher is a backend whose Pin can leave the copy of a row taken back
-// to the next flush (ggml with JANIS_MOVE_ROWS=1): Release flushes once
+// to the next flush (ggml with MEMDOORLLM_MOVE_ROWS=1): Release flushes once
 // after the last row, so all the copies run in one graph.
 type ownFlusher interface{ FlushOwned() }
 
@@ -432,14 +432,14 @@ func (g *Gen) draw(floats []float32) int32 {
 	return tok
 }
 
-// ParallelSample (JANIS_PARALLEL_SAMPLE=1) samples a batched step's rows
+// ParallelSample (MEMDOORLLM_PARALLEL_SAMPLE=1) samples a batched step's rows
 // in parallel, one goroutine a core, and has the backend read the step's
 // logits into one buffer it keeps. Each row draws from its own random
 // source, so the tokens are the ones drawn in turn. Sampled in turn, 32
 // rows of Inkling 2 Mini's 201,024 logits took 5.1 ms of a 69 ms step on
 // an RTX 5090 host, greedy (2026-11-29, pprof); a draw at a temperature
 // costs more. Opt-in until measured.
-var ParallelSample = os.Getenv("JANIS_PARALLEL_SAMPLE") == "1"
+var ParallelSample = envvar.Getenv("MEMDOORLLM_PARALLEL_SAMPLE") == "1"
 
 // takeRows is take for every row of a step, gens[j] reading row(j). In
 // turn, or with ParallelSample the draws in parallel and the rest in turn:
@@ -580,7 +580,7 @@ func SwapRows(b engine.Backend, sessions []*Session, i, j int) (swapped, joined 
 }
 
 // LaterMarker is a layer cache whose marks may wait on the device for a
-// move to host memory (qwen35.LinearCache with JANIS_HOST_MARKS_LATER=1).
+// move to host memory (qwen35.LinearCache with MEMDOORLLM_HOST_MARKS_LATER=1).
 type LaterMarker interface {
 	MarksLater() int
 	MarkToHostNow(b engine.Backend) bool
