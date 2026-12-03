@@ -32,6 +32,15 @@ type LayerCache interface {
 // asks right after Mark. One that keeps its marks on the device ignores it.
 type HostMarker interface{ MarkToHost(b engine.Backend) }
 
+// PassMarker is a cache that keeps its state at a length inside the rows of
+// the next forward, so the session's mark one token short of a prompt's end
+// costs no forward of its own for the last token. MarkWithin asks for it;
+// MarkToHostAt is HostMarker's move for that mark, after the forward.
+type PassMarker interface {
+	MarkWithin(n int)
+	MarkToHostAt(b engine.Backend, n int)
+}
+
 // KVCache holds the accumulated key/value tensors for one attention layer,
 // shaped [B, n_kv_heads, T, head_dim] and growing along axis 2 (time).
 type KVCache struct {
@@ -100,6 +109,11 @@ func (c *KVCache) CanTruncate(int) bool { return true }
 func (c *KVCache) Mark() {}
 
 func (c *KVCache) Forget(int) {}
+
+// MarkWithin keeps nothing: Truncate reaches any prefix already.
+func (c *KVCache) MarkWithin(int) {}
+
+func (c *KVCache) MarkToHostAt(engine.Backend, int) {}
 
 // Truncate keeps only the first n time steps (for prefix reuse across requests).
 func (c *KVCache) Truncate(b engine.Backend, n int) {

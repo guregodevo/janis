@@ -18,8 +18,15 @@ func hybridSession(b engine.Backend) (*qwen.Session, func() int, func()) {
 		for _, c := range caches {
 			switch c := c.(type) {
 			case *LinearCache:
+				if w := c.within; w > offset && w < offset+n {
+					// A mark inside the rows, as the scan keeps it.
+					at := []float32{float32(w)}
+					c.Conv, c.State, c.steps = b.FromFloats(at, 1, 1, 1), b.FromFloats(at, 1, 1, 1), w
+					c.Mark()
+				}
+				c.within = 0
 				at := []float32{float32(offset + n)}
-				c.Conv, c.State, c.steps = b.FromFloats(at, 1, 1, 1), b.FromFloats(at, 1, 1, 1), c.steps+n
+				c.Conv, c.State, c.steps = b.FromFloats(at, 1, 1, 1), b.FromFloats(at, 1, 1, 1), offset+n
 			case *qwen.KVCache:
 				kv := make([]float32, offset+n)
 				c.K, c.V = b.FromFloats(kv, 1, 1, offset+n, 1), b.FromFloats(kv, 1, 1, offset+n, 1)

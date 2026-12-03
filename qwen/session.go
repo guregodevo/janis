@@ -22,6 +22,28 @@ var debugPrefill = os.Getenv("MLX_DEBUG_PREFILL") == "1"
 // marks, the logits read.
 var prefillTrace = os.Getenv("JANIS_PREFILL_TRACE") == "1"
 
+// passMark (JANIS_PASS_MARK=1) keeps the state one token short of a
+// prompt's end from inside the prompt's last forward (PassMarker), where
+// the last token was a forward of its own.
+var passMark = os.Getenv("JANIS_PASS_MARK") == "1"
+
+// SetPassMark sets JANIS_PASS_MARK and returns the value it replaces.
+func SetPassMark(on bool) bool {
+	old := passMark
+	passMark = on
+	return old
+}
+
+// passMarkers reports whether every cache can mark inside a forward.
+func passMarkers(caches []LayerCache) bool {
+	for _, c := range caches {
+		if _, ok := c.(PassMarker); !ok {
+			return false
+		}
+	}
+	return true
+}
+
 // phaseClock times a prefill's phases for prefillTrace; nil when off.
 type phaseClock struct {
 	t0, t time.Time
@@ -181,6 +203,22 @@ func (s *Session) mark(b engine.Backend, n int) {
 			h.MarkToHost(b)
 		}
 	}
+	s.keepMark(n)
+}
+
+// markedWithin records the mark at n the caches kept inside the forward
+// that ran past it (PassMarker).
+func (s *Session) markedWithin(b engine.Backend, n int) {
+	for _, c := range s.Caches {
+		c.(PassMarker).MarkWithin(0)
+		c.(PassMarker).MarkToHostAt(b, n)
+	}
+	s.keepMark(n)
+}
+
+// keepMark records a mark at n, forgetting the least recently used one when
+// there are too many.
+func (s *Session) keepMark(n int) {
 	s.uses++
 	for i := range s.marks {
 		if s.marks[i].at == n {
@@ -360,6 +398,8 @@ func (s *Session) prefill(b engine.Backend, newIDs []int32, cancel func() bool, 
 	if endMark {
 		last = len(newIDs) - 1
 	}
+	// within: the end mark is kept inside the forward that runs past it.
+	within := last > 0 && passMark && passMarkers(s.Caches)
 	var logits engine.Tensor
 	for i := 0; i < len(suffix); {
 		end := i + chunkSize
@@ -369,12 +409,18 @@ func (s *Session) prefill(b engine.Backend, newIDs []int32, cancel func() bool, 
 		// A chunk ends at a mark, so the state kept is the one at exactly
 		// that length.
 		for _, at := range []int{want, last} {
-			if m := at - P; m > i && m < end {
+			if m := at - P; m > i && m < end && !(within && at == last && at != want) {
 				end = m
 			}
 		}
 		chunk := suffix[i:end]
 		i = end
+		inside := within && last != want && last > offset && last < offset+len(chunk)
+		if inside {
+			for _, c := range s.Caches {
+				c.(PassMarker).MarkWithin(last)
+			}
+		}
 		prev := cacheTensors(s.Caches)
 		if sw != nil && logits != nil {
 			// Only the last chunk's logits are read. An earlier chunk's stayed
@@ -392,6 +438,10 @@ func (s *Session) prefill(b engine.Backend, newIDs []int32, cancel func() bool, 
 		}
 		if last > 0 && offset == last && last != want && !canTruncate(s.Caches, 1) {
 			s.mark(b, last)
+			clk.lap("mark")
+		}
+		if inside && !canTruncate(s.Caches, 1) {
+			s.markedWithin(b, last)
 			clk.lap("mark")
 		}
 		if sw != nil {
