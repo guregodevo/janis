@@ -2788,6 +2788,9 @@ func (b *Backend) maskFor(Lq, Lk, Lkp int) *tensor {
 func (b *Backend) Dequantize(w, scales, biases engine.Tensor, groupSize, bits int) engine.Tensor {
 	tw := as(w)
 	if gw, gs, gb := tw.gather, as(scales).gather, as(biases).gather; gw != nil && gs != nil && gb != nil && gw.ids == gs.ids && gs.ids == gb.ids {
+		if out := b.embedRows(gw, gs, gb, groupSize, bits); out != nil {
+			return out
+		}
 		// Rows of the embedding at known ids: read from the weight, with
 		// no readback of the graph (a flush in every decode step).
 		shape := append([]int(nil), tw.shape...)
@@ -2815,6 +2818,40 @@ func (b *Backend) Dequantize(w, scales, biases engine.Tensor, groupSize, bits in
 	shape := append([]int(nil), tw.shape...)
 	shape[len(shape)-1] = in
 	return b.FromFloats(out, shape...)
+}
+
+// embedRowsWanted (JANIS_GGML_EMBED_ROWS=1) looks a prompt's tokens up in
+// the embedding on the device, as llama.cpp does: ggml_get_rows on the
+// table's Q4_1 repack (the same d*q + m), where the rows were read to the
+// host one at a time, three reads a token, dequantized there and sent back.
+var embedRowsWanted = os.Getenv("JANIS_GGML_EMBED_ROWS") == "1"
+
+// SetEmbedRows sets JANIS_GGML_EMBED_ROWS and returns the value it replaces.
+func SetEmbedRows(on bool) bool {
+	old := embedRowsWanted
+	embedRowsWanted = on
+	return old
+}
+
+// embedRows is the embedding's rows at gw's ids gathered on the device from
+// its repack, nil where the host path stays: one token (a decode step, which
+// a replay records), the CPU, or a table that is not 4-bit in groups of 32.
+func (b *Backend) embedRows(gw, gs, gb *gatherRef, groupSize, bits int) *tensor {
+	ids := gw.ids
+	if !embedRowsWanted || b.cpu || len(ids.host) < 2 || bits != 4 || groupSize%32 != 0 {
+		return nil
+	}
+	q := gw.src.q4
+	if q == nil {
+		q = b.q4_1(gw.src, gs.src, gb.src, groupSize, bits)
+	}
+	if q == nil || len(q.shape) != 2 {
+		return nil
+	}
+	n, in := len(ids.host), q.shape[1]
+	return b.op(engine.F32, []int{n, in}, []*tensor{q, ids}, func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor {
+		return C.ggml_get_rows(ctx, q.t, C.ggml_reshape_1d(ctx, ids.t, C.int64_t(n)))
+	})
 }
 
 // rangeCheck (under JANIS_GGML_CHECK) reports affine parameters f16 cannot
