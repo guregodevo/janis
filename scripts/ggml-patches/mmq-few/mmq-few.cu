@@ -28,23 +28,19 @@ static constexpr int MMQ_FEW_MAX_NCG = 3;  // max. number of column groups
 static constexpr int MMQ_FEW_NROWS   = 16; // src0 rows of one MMA tile
 static constexpr int MMQ_FEW_NWARPS  = 4;
 
-template <ggml_type type>
-static constexpr __host__ __device__ int mmq_few_unit_size_of() {
-    return QK_K/ggml_cuda_type_traits<type>::qk*ggml_cuda_type_traits<type>::bs;
-}
-
-// src0 bytes per 256 values, 0 for the types without a few-row decoder.
+// src0 bytes per 256 values, 0 for the types without a few-row decoder. (memdoorllm: b8640's ggml_cuda_type_traits
+// has no block size, upstream's mmq_few_unit_size_of reads it; the sizes are the blocks' own.)
 static constexpr __host__ __device__ int mmq_few_unit_size(const ggml_type type) {
     switch (type) {
-        case GGML_TYPE_Q4_1:   return mmq_few_unit_size_of<GGML_TYPE_Q4_1>();
-        case GGML_TYPE_Q8_0:   return mmq_few_unit_size_of<GGML_TYPE_Q8_0>();
-        case GGML_TYPE_Q3_K:   return mmq_few_unit_size_of<GGML_TYPE_Q3_K>();
-        case GGML_TYPE_Q4_K:   return mmq_few_unit_size_of<GGML_TYPE_Q4_K>();
-        case GGML_TYPE_Q5_K:   return mmq_few_unit_size_of<GGML_TYPE_Q5_K>();
-        case GGML_TYPE_Q6_K:   return mmq_few_unit_size_of<GGML_TYPE_Q6_K>();
-        case GGML_TYPE_IQ3_S:  return mmq_few_unit_size_of<GGML_TYPE_IQ3_S>();
-        case GGML_TYPE_IQ4_NL: return mmq_few_unit_size_of<GGML_TYPE_IQ4_NL>();
-        case GGML_TYPE_IQ4_XS: return mmq_few_unit_size_of<GGML_TYPE_IQ4_XS>();
+        case GGML_TYPE_Q4_1:   return QK_K/QK4_1*sizeof(block_q4_1);
+        case GGML_TYPE_Q8_0:   return QK_K/QK8_0*sizeof(block_q8_0);
+        case GGML_TYPE_Q3_K:   return sizeof(block_q3_K);
+        case GGML_TYPE_Q4_K:   return sizeof(block_q4_K);
+        case GGML_TYPE_Q5_K:   return sizeof(block_q5_K);
+        case GGML_TYPE_Q6_K:   return sizeof(block_q6_K);
+        case GGML_TYPE_IQ3_S:  return sizeof(block_iq3_s);
+        case GGML_TYPE_IQ4_NL: return QK_K/QK4_NL*sizeof(block_iq4_nl);
+        case GGML_TYPE_IQ4_XS: return sizeof(block_iq4_xs);
         default:               return 0;
     }
 }
