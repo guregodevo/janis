@@ -9,7 +9,7 @@
 # beside it (~/.local/lib/janis). Nothing else is installed or changed.
 # JANIS_CUDA=1 (Linux amd64 with an NVIDIA GPU and the CUDA 12 runtime) takes
 # the build with ggml's CUDA kernels: the binary, and the ggml libraries into
-# ../lib/janis. Serve with JANIS_GGML_DEVICE=gpu.
+# ../lib/janis. janis serve takes the GPU when the CUDA library finds one.
 set -eu
 
 repo=https://github.com/guregodevo/janis

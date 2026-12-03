@@ -4,6 +4,14 @@ Every `JANIS_*` switch of a fast path, with the measurement behind it. `AGENTS.m
 
 Numbers: Qwen3.8-27B 4-bit on an RTX 5090 unless the row names Inkling 2 Mini; findings are in `docs/performance.md`.
 
+## Resolved when a model opens
+
+| Setting | Default | Set by hand |
+|---|---|---|
+| The device | the GPU when the CUDA library (`libggml-cuda`) finds one, else the CPU | `JANIS_GGML_DEVICE=cpu` keeps the CPU; `=gpu` tries Metal as well |
+| The streams decoded together | on a GPU, for an architecture measured batching: the memory left beside the weights over a stream's share, measured on an RTX 5090 (the 27B 20, Inkling 2 Mini 40; finding 104); 1 elsewhere | `JANIS_PARALLEL=N` |
+| The fast paths below | by the model's architecture and the streams (`defaults.go` `fastPaths`) | `JANIS_<NAME>=0` or a value |
+
 ## Qwen3.5 family and the ggml backend
 
 Since #131 janis resolves these when it opens a model (`defaults.go`, `resolveFastPaths`), from the architecture its config describes, not its name (`archOf`: delta net layers for the rows of this section, Inkling 2's relative attention for the next): each is set to the value in "Today" when its env var is not set, and an env var set, to `0` among others, decides its own. janis prints what it turned on. One host, the 27B (r49): 20 streams with no flag set 630.5 and 618.8 tok/s, with every flag set by hand 623.9 and 617.1; staggered 258.3 and 258.6; 12 streams 468.3 with no flag set, 314.6 with every one off.

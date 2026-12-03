@@ -60,6 +60,14 @@ static int64_t janis_dev_free(ggml_backend_t be) {
 	ggml_backend_dev_memory(dev, &free, &total);
 	return (int64_t) free;
 }
+// janis_dev_total is the memory of be's device, 0 when it has none to name.
+static int64_t janis_dev_total(ggml_backend_t be) {
+	ggml_backend_dev_t dev = ggml_backend_get_device(be);
+	if (dev == NULL) return 0;
+	size_t free = 0, total = 0;
+	ggml_backend_dev_memory(dev, &free, &total);
+	return (int64_t) total;
+}
 static void janis_dequant_q4k(const void * x, float * y, int64_t k) {
 	ggml_get_type_traits(GGML_TYPE_Q4_K)->to_float(x, y, k);
 }
@@ -284,14 +292,18 @@ func (b *Backend) newRec() {
 	b.recCap = n
 }
 
-// New opens the CPU backend, or a GPU one when JANIS_GGML_DEVICE=gpu and a
-// device library (libggml-metal, libggml-cuda) is found: beside the binary
-// or in ../lib/janis (the CUDA release, as extracted or as install.sh places
+// New opens a GPU backend when a device library is found and a device
+// answers, else the CPU one. The library is looked for beside the binary or
+// in ../lib/janis (the CUDA release, as extracted or as install.sh places
 // it), else next to the CPU one in the source tree (a build from source).
+// With JANIS_GGML_DEVICE unset that is CUDA's (libggml-cuda): every fast
+// path's default was measured on an NVIDIA GPU, and a user who sets nothing
+// on one gets it (it was the CPU, 2026-12-03). JANIS_GGML_DEVICE=gpu also
+// tries Metal (libggml-metal, unmeasured); =cpu keeps the CPU.
 func New() *Backend {
 	b := &Backend{kvQ8: kvSetting()}
-	if strings.EqualFold(os.Getenv("JANIS_GGML_DEVICE"), "gpu") {
-		for _, lib := range []string{"libggml-metal.dylib", "libggml-cuda.so"} {
+	if libs := deviceLibs(os.Getenv("JANIS_GGML_DEVICE")); len(libs) > 0 {
+		for _, lib := range libs {
 			if path := deviceLib(lib); path != "" {
 				p := C.CString(path)
 				C.ggml_backend_load(p)
@@ -323,6 +335,18 @@ func New() *Backend {
 }
 
 // deviceLib is the first place a device library is found, "" when nowhere.
+// deviceLibs are the device libraries New loads for a JANIS_GGML_DEVICE
+// value: CUDA's when unset, Metal's as well for gpu, none for cpu.
+func deviceLibs(device string) []string {
+	switch strings.ToLower(device) {
+	case "":
+		return []string{"libggml-cuda.so"}
+	case "gpu":
+		return []string{"libggml-metal.dylib", "libggml-cuda.so"}
+	}
+	return nil
+}
+
 func deviceLib(lib string) string {
 	var exe string
 	if p, err := os.Executable(); err == nil {
@@ -1372,6 +1396,14 @@ var (
 // devFree is the free memory of the backend's device in bytes, 0 when it
 // names none.
 func (b *Backend) devFree() int64 { return int64(C.janis_dev_free(b.be)) }
+
+// DeviceTotal is the device's memory in bytes, -1 on the CPU.
+func (b *Backend) DeviceTotal() int64 {
+	if b.cpu {
+		return -1
+	}
+	return int64(C.janis_dev_total(b.be))
+}
 
 // f32 is x as an F32 node in ctx (a cast when it is not).
 // contig is x, copied only when it is not contiguous: a cont node copies

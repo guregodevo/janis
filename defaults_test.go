@@ -93,3 +93,34 @@ func TestTheArchitectureIsReadFromTheConfig(t *testing.T) {
 		t.Logf("%s: %+v", filepath.Base(filepath.Dir(filepath.Dir(dir))), archOf(cfg, false))
 	}
 }
+
+// THE STREAMS FOLLOW THE MEMORY LEFT BESIDE THE WEIGHTS: on an RTX 5090
+// (33.7 GB as ggml reads it, give or take its last digits) the 27B decodes
+// the 20 it was measured at and Inkling 2 Mini its 40; a 48 GB card more, a
+// 24 GB card fewer, the CPU and a dense model one.
+func TestTheStreamsFollowTheMemoryLeftBesideTheWeights(t *testing.T) {
+	deltaNet, inkling := arch{deltaNet: true}, arch{relAttn: true}
+	for _, rtx5090 := range []int64{33.65e9, 33.7e9, 33.75e9} {
+		if got := defaultStreams(deltaNet, rtx5090, 16054541349); got != 20 {
+			t.Errorf("the 27B on an RTX 5090 of %d bytes: %d streams, want 20", rtx5090, got)
+		}
+		if got := defaultStreams(inkling, rtx5090, 17308326283); got != 40 {
+			t.Errorf("Inkling 2 Mini on an RTX 5090 of %d bytes: %d streams, want 40", rtx5090, got)
+		}
+	}
+	if got := defaultStreams(deltaNet, 50.9e9, 16054541349); got <= 20 {
+		t.Errorf("the 27B on 48 GB: %d streams, want more than on 32", got)
+	}
+	if got := defaultStreams(deltaNet, 25.3e9, 16054541349); got >= 20 || got < 2 {
+		t.Errorf("the 27B on 24 GB: %d streams, want fewer than on 32", got)
+	}
+	for _, c := range []struct {
+		name            string
+		a               arch
+		device, weights int64
+	}{{"the CPU", deltaNet, -1, 16e9}, {"a dense model", arch{}, 33.7e9, 8e9}, {"weights past the device", deltaNet, 25.3e9, 30e9}} {
+		if got := defaultStreams(c.a, c.device, c.weights); got != 1 {
+			t.Errorf("%s: %d streams, want 1", c.name, got)
+		}
+	}
+}
