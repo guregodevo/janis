@@ -101,8 +101,13 @@ CUDA kernels, so nothing is compiled on the host. The ggml libraries go to
 
 ```bash
 curl -fsSL https://github.com/guregodevo/janis/releases/latest/download/install.sh | JANIS_CUDA=1 sh
-JANIS_GGML_DEVICE=gpu janis serve
+janis serve
 ```
+
+janis takes the GPU when the CUDA library finds one (`JANIS_GGML_DEVICE=cpu`
+keeps the CPU), and works out the rest when the model opens: the streams from
+the memory left beside the weights, the fast paths from the model's
+architecture. It prints what it chose.
 
 | The CUDA build | |
 |---|---|
@@ -186,7 +191,9 @@ the request sends it back, an empty block when it does not.
 
 ### Many requests on one GPU
 
-`JANIS_PARALLEL=N` decodes up to N requests together on a GPU. A step reads
+janis decodes up to N requests together on a GPU, N worked out from the
+card's memory when the model opens (20 for the 27B and 40 for Inkling 2 Mini
+on an RTX 5090; `JANIS_PARALLEL=N` sets it). A step reads
 the weights once for all of them, so the box's tokens a second grow with N
 until the card's memory is full. One RTX 5090, 1,024 tokens out
 ([docs/performance.md](docs/performance.md)):
@@ -214,14 +221,13 @@ The first request after a start takes ~26 s: the weights are repacked on
 first use.
 
 ```bash
-# Qwen3.8-27B: 12 streams
-JANIS_PARALLEL=12 JANIS_GGML_DEVICE=gpu janis serve --model Qwen3.8-27B-4bit
-# Qwen3.8-27B: 20 streams. The measured fast paths are on by default on an
-# NVIDIA GPU (docs/flags.md); janis prints them, and JANIS_<NAME>=0 turns one off.
-JANIS_PARALLEL=20 JANIS_GGML_DEVICE=gpu janis serve --model Qwen3.8-27B-4bit
-# Inkling 2 Mini: 40 streams. Its fast paths are on by default on an NVIDIA GPU
-# (finding 103), as the 27B's are.
-JANIS_PARALLEL=40 JANIS_GGML_DEVICE=gpu janis serve --model Inkling-2-Mini-4bit
+# Qwen3.8-27B: 20 streams on an RTX 5090, its fast paths on (docs/flags.md).
+# janis prints what it chose; JANIS_<NAME>=0 turns a fast path off.
+janis serve --model Qwen3.8-27B-4bit
+# Inkling 2 Mini: 40 streams on an RTX 5090, its fast paths on (finding 103).
+janis serve --model Inkling-2-Mini-4bit
+# Fewer streams than the card fits
+JANIS_PARALLEL=12 janis serve --model Qwen3.8-27B-4bit
 ```
 
 ### Decisions (a local Jev)
