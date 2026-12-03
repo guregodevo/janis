@@ -85,20 +85,32 @@ func TestTwentyRepliesLaunchedAheadFinishAsTheHostsDo(t *testing.T) {
 		prompts = append(prompts, userPrompt(fmt.Sprintf("Request %d. Write %d sentences about the sea and a lighthouse.", i, 2+i%9)))
 	}
 	opts := Options{Temp: 1, TopP: 0.95, TopK: 20, MaxTokens: 600, Seed: 7}
-	out := map[bool][]string{}
-	for _, pipe := range []bool{false, true} {
-		t.Run(map[bool]string{false: "host", true: "launched ahead"}[pipe], func(t *testing.T) {
-			defer ggml.SetGPUSample(ggml.SetGPUSample(pipe))
+	arms := []struct {
+		name         string
+		sample, pipe bool
+	}{{"host", false, false}, {"device", true, false}, {"launched ahead", true, true}}
+	out := map[string][]string{}
+	for _, a := range arms {
+		t.Run(a.name, func(t *testing.T) {
+			defer ggml.SetGPUSample(ggml.SetGPUSample(a.sample))
 			old := engine.GPUPipe
-			engine.GPUPipe = pipe
+			engine.GPUPipe = a.pipe
 			defer func() { engine.GPUPipe = old }()
 			e := batchEngine(t, len(prompts))
-			out[pipe] = decodeTogether(t, e, prompts, opts)
+			out[a.name] = decodeTogether(t, e, prompts, opts)
 		})
 	}
-	for i := range prompts {
-		if out[true][i] != out[false][i] {
-			t.Errorf("prompt %d: launched ahead %d bytes, the host %d", i, len(out[true][i]), len(out[false][i]))
+	for _, a := range arms[1:] {
+		for i := range prompts {
+			got, want := out[a.name][i], out["host"][i]
+			if got != want {
+				at := 0
+				for at < len(got) && at < len(want) && got[at] == want[at] {
+					at++
+				}
+				t.Errorf("%s, prompt %d: %d bytes, the host %d, parting at byte %d: %q / %q", a.name, i, len(got), len(want), at,
+					got[max(0, at-20):min(len(got), at+20)], want[max(0, at-20):min(len(want), at+20)])
+			}
 		}
 	}
 }
