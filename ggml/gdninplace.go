@@ -43,11 +43,41 @@ func SetGDNTiles(n int) int {
 
 // gdnTiled asks r, a gated delta net over T tokens, for the tiled kernel,
 // with JANIS_GGML_GDN_TILES set and more than one token: a decode step's
-// single token gains nothing from a tile.
+// single token gains nothing from a tile. With JANIS_GGML_GDN_MMA set and
+// 64 tokens or more it asks for llama.cpp's chunked kernel first.
 func gdnTiled(r *C.struct_ggml_tensor, T int) {
 	if gdnTiles > 0 && T > 1 {
 		r.op_params[1] = C.int32_t(gdnTiles)
 	}
+	if gdnMMAWanted && T >= gdnMMAMinTokens {
+		r.op_params[2] = 1
+	}
+}
+
+// gdnMMAWanted is JANIS_GGML_GDN_MMA=1: a gated delta net over a prompt of
+// 64 tokens or more runs llama.cpp's chunked kernel (bf16 tensor cores, each
+// value a high and a low term), where the backend's ggml has it
+// (scripts/ggml-patches/gdn-mma.py) and the GPU and the heads are ones the
+// kernel takes; elsewhere the op runs as before.
+var gdnMMAWanted = os.Getenv("JANIS_GGML_GDN_MMA") == "1"
+
+// gdnMMAMinTokens is the kernel's own floor: shorter prompts it leaves to
+// the op as before.
+const gdnMMAMinTokens = 64
+
+// SetGDNMMA sets JANIS_GGML_GDN_MMA for the graphs built from now on and
+// returns the value it replaces: for tests and measurements.
+func SetGDNMMA(on bool) bool {
+	old := gdnMMAWanted
+	gdnMMAWanted = on
+	return old
+}
+
+// GDNMMA reports whether this backend's ggml has the chunked kernel,
+// whatever JANIS_GGML_GDN_MMA says: for tests.
+func (b *Backend) GDNMMA() bool {
+	b.GDNFuses()
+	return b.gdnMMAPatched
 }
 
 // gdnInPlace reports whether this backend's gated delta net writes its

@@ -3,14 +3,16 @@
 package ggml
 
 import (
+	"fmt"
 	"math"
 	"os"
 	"testing"
 	"time"
 )
 
-// THE GATED DELTA NET'S TIME AT THE 27B'S SIZES, the kernel as it was and
-// tiled layouts (JANIS_GGML_GDN_TILES=1, 4, 6, 7): 48 value heads of 128, a
+// THE GATED DELTA NET'S TIME AT THE 27B'S SIZES, the kernel as it was,
+// tiled layouts (JANIS_GGML_GDN_TILES=1, 4, 6, 7) and llama.cpp's chunked
+// kernel (JANIS_GGML_GDN_MMA, "mma" in the log): 48 value heads of 128, a
 // 1,124-token prompt. Ten scans run one after another, each on the state
 // the last gave, and only the last state is read back, so the time is the
 // kernels'. For a profiler (ncu) more than a verdict: it checks nothing.
@@ -32,15 +34,19 @@ func TestTheGatedDeltaNetTimeAtThe27BsSizes(t *testing.T) {
 	q, k := b.FromFloats(rnd(T*Hk*D, 73), 1, T, Hk, D), b.FromFloats(rnd(T*Hk*D, 74), 1, T, Hk, D)
 	v, gt, bt := b.FromFloats(rnd(T*Hv*D, 75), 1, T, Hv, D), b.FromFloats(g, 1, T, Hv), b.FromFloats(bb, 1, T, Hv)
 	st0 := b.FromFloats(rnd(Hv*D*D, 76), 1, Hv, D, D)
-	defer func(was int) { gdnTiles = was }(gdnTiles)
-	for _, layout := range []int{0, 1, 4, 6, 7, 0, 6, 7} {
-		gdnTiles = layout
+	defer func(was int, mma bool) { gdnTiles, gdnMMAWanted = was, mma }(gdnTiles, gdnMMAWanted)
+	for _, layout := range []int{0, 1, 4, 6, 7, -1, 0, 6, 7, -1} {
+		gdnTiles, gdnMMAWanted = max(layout, 0), layout < 0
+		name := fmt.Sprint(layout)
+		if layout < 0 {
+			name = "mma"
+		}
 		t0 := time.Now()
 		st := st0
 		for i := 0; i < runs; i++ {
 			_, st = b.GatedDeltaScan(q, k, v, gt, bt, st)
 		}
 		b.Floats(st)
-		t.Logf("layout %d: %.3f ms a scan (%d scans, one read back)", layout, float64(time.Since(t0).Microseconds())/1000/runs, runs)
+		t.Logf("layout %s: %.3f ms a scan (%d scans, one read back)", name, float64(time.Since(t0).Microseconds())/1000/runs, runs)
 	}
 }

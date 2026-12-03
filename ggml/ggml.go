@@ -182,6 +182,7 @@ type Backend struct {
 	gdnFusePatched   bool
 	gdnFuseHolds     bool // the patch takes the rows on and held (janis_gdn_decode_v2)
 	gdnPromptPatched bool // scripts/ggml-patches/gdn-prompt.py is in
+	gdnMMAPatched    bool // scripts/ggml-patches/gdn-mma.py is in
 	rowsHeld         int  // WriteRowsTogether: row writes wait for one flush
 	convSkips        bool // the patch skips rows (janis_conv_update_v2)
 	gdnInPlaceOK     bool
