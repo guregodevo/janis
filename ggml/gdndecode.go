@@ -30,6 +30,9 @@ static int memdoorllm_gdn_decode_marker(const char *marker) {
 
 static int memdoorllm_gdn_decode_patched(void) { return memdoorllm_gdn_decode_marker("memdoorllm_gdn_decode_v1"); }
 
+// memdoorllm_sample_patched: scripts/ggml-patches/sample.py is in.
+static int memdoorllm_sample_patched(void) { return memdoorllm_gdn_decode_marker("memdoorllm_sample_v1"); }
+
 // memdoorllm_gdn_prompt_patched: scripts/ggml-patches/gdn-prompt.py is in.
 static int memdoorllm_gdn_prompt_patched(void) { return memdoorllm_gdn_decode_marker("memdoorllm_gdn_prompt_v1"); }
 
@@ -172,6 +175,7 @@ func (b *Backend) GDNFuses() bool {
 		b.gdnFuseHolds = b.gdnFusePatched && C.memdoorllm_gdn_decode_holds() == 1
 		b.gdnPromptPatched = !b.cpu && C.memdoorllm_gdn_prompt_patched() == 1
 		b.gdnMMAPatched = !b.cpu && C.memdoorllm_gdn_mma_patched() == 1
+		b.samplePatched = !b.cpu && C.memdoorllm_sample_patched() == 1
 	})
 	return b.gdnFusePatched
 }

@@ -192,6 +192,7 @@ type Backend struct {
 	gdnFuseHolds     bool // the patch takes the rows on and held (memdoorllm_gdn_decode_v2)
 	gdnPromptPatched bool // scripts/ggml-patches/gdn-prompt.py is in
 	gdnMMAPatched    bool // scripts/ggml-patches/gdn-mma.py is in
+	samplePatched    bool // scripts/ggml-patches/sample.py is in
 	rowsHeld         int  // WriteRowsTogether: row writes wait for one flush
 	convSkips        bool // the patch skips rows (memdoorllm_conv_update_v2)
 	gdnInPlaceOK     bool

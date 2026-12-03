@@ -629,6 +629,7 @@ func (e *Engine) chat(msgs []Message, opts Options, onDelta func(string), sess *
 func (e *Engine) generate(sess *qwen.Session, ids []int32, images [][]byte, maxTok int, p qwen.SampleParams) []int32 {
 	mlxComputeMu.Lock()
 	defer mlxComputeMu.Unlock()
+	e.drainSteps()
 	if e.fixedRowsOn() && e.slots != nil && sess == e.session {
 		e.settleSlots() // slot 0 decodes alone: every row back from the batch
 	}
@@ -667,6 +668,7 @@ func (e *Engine) NumTokens(text string) int { return len(e.tok.Encode(text)) }
 func (e *Engine) SaveMainSession(path string) (int, error) {
 	mlxComputeMu.Lock()
 	defer mlxComputeMu.Unlock()
+	e.drainSteps()
 	n := len(e.session.IDs)
 	if err := e.session.Save(e.bk, path, e.modelID()); err != nil {
 		return 0, err
@@ -684,6 +686,7 @@ func (e *Engine) SaveMainSession(path string) (int, error) {
 func (e *Engine) LoadMainSession(path string) (int, error) {
 	mlxComputeMu.Lock()
 	defer mlxComputeMu.Unlock()
+	e.drainSteps()
 	return e.session.Restore(e.bk, path, e.modelID())
 }
 
@@ -767,6 +770,7 @@ func (e *Engine) CheckImages(msgs []Message) error {
 			// A tower that does not load is said here, not found out as a
 			// reply that has seen no picture.
 			mlxComputeMu.Lock()
+			e.drainSteps()
 			err := e.loadTower()
 			mlxComputeMu.Unlock()
 			if err != nil {
