@@ -31,6 +31,23 @@ commands in [bench/mlx.md](bench/mlx.md) and [docs/backends.md](docs/backends.md
 | Inkling 2 Mini, RTX 5000 Ada 32 GB: prefill 3,200 tokens | 1,041 tok/s | not measured | 1,219 tok/s |
 | Inkling 2 Mini, RTX 5000 Ada 32 GB: prefill 13,000 tokens | 807 tok/s | not measured | 1,147 tok/s |
 
+Many requests at once on one GPU, next to llama.cpp's server (`llama-server`,
+upstream 05b9db8 of 2026-12-03, `unsloth/Qwen3.8-27B-UD-Q4_K_M`, 20 slots,
+flash attention): both on one RTX 5090 host, one after the other, janis with
+no flag set ([docs/performance.md](docs/performance.md), finding 105, r84):
+
+| | janis | llama.cpp |
+|---|---:|---:|
+| Qwen3.8-27B, RTX 5090: 20 streams, ~1,100-token prompts, 1,024 tokens out | 644.9 / 648.6 tok/s | 508.1 / 506.3 tok/s |
+| Qwen3.8-27B, RTX 5090: 20 requests, one every 1.5 s, 512 tokens out | 258.7 / 259.3 tok/s | 250.0 / 274.0 tok/s |
+| Qwen3.8-27B, RTX 5090: one ~1,100-token prompt, served | 391 ms | 431 ms |
+
+llama.cpp's own `llama-batched-bench` on that host: 20 sequences decode at
+829.5 tok/s (a 24.1 ms step, janis's is 21.1 ms, r82), one at 77.6 tok/s.
+Its second staggered run is the better one because a stream stalled 1.3 s in
+the first. The host's CPU (EPYC 9755) slows janis: the same janis did 751
+tok/s in a burst of 20 on a Ryzen 9 9950X3D host (r81).
+
 Many requests at once on one GPU, next to vLLM 0.34.0 (AWQ INT4, Marlin
 kernels). janis with no flag set ([Many requests on one GPU](#many-requests-on-one-gpu)),
 both servers on one RTX 5090 host, alternating, 2026-12-02
