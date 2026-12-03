@@ -3,6 +3,7 @@ package llm
 import (
 	"fmt"
 	"os"
+	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -89,6 +90,41 @@ var fastPaths = func() []fastPath {
 	return out
 }()
 
+// streamBytes is the device memory one stream takes on average at the
+// streams measured best, by architecture: the memory left beside the
+// weights on an RTX 5090 (32,607 MiB) divided by the streams. The 27B
+// (16.05 GB of weights) at 20 streams, the most it ran without errors
+// in a burst with its marks in host memory (r58-r79); Inkling 2 Mini
+// (17.31 GB) at 40 (r78).
+var streamBytes = map[arch]int64{{deltaNet: true}: 900e6, {relAttn: true}: 420e6}
+
+// maxStreams bounds the streams a default gives.
+const maxStreams = 64
+
+// defaultStreams is how many replies decode together when JANIS_PARALLEL is
+// not set: on a GPU, for an architecture measured batching, the memory left
+// beside the weights over a stream's share of it; 1 elsewhere. A prompt
+// that finds no room for its cache waits for a reply to end (#141).
+func defaultStreams(a arch, device, weights int64) int {
+	per, ok := streamBytes[a]
+	if !ok || device <= 0 || device <= weights {
+		return 1
+	}
+	return int(max(1, min(maxStreams, (device-weights)/per)))
+}
+
+// weightBytes is the size of a model's safetensors files.
+func weightBytes(modelDir string) int64 {
+	files, _ := filepath.Glob(filepath.Join(modelDir, "*.safetensors"))
+	var n int64
+	for _, f := range files {
+		if fi, err := os.Stat(f); err == nil {
+			n += fi.Size()
+		}
+	}
+	return n
+}
+
 // defaultFastPaths is the value each fast path takes when its env var is
 // not set, for a model of architecture a on a backend (cuda: ggml on an
 // NVIDIA GPU) decoding up to parallel replies together.
@@ -165,5 +201,23 @@ func resolveFastPaths(b engine.Backend, a arch, modelType string) {
 		sort.Strings(on)
 		fmt.Fprintf(os.Stderr, "janis: fast paths on by default for %s on %s, %d streams (docs/flags.md; set one to 0 to turn it off): %s\n",
 			modelType, "CUDA", parallel, strings.Join(on, " "))
+	}
+}
+
+// resolveStreams sets the replies decoded together, before the model loads,
+// when JANIS_PARALLEL is not set (defaultStreams), and prints it.
+func resolveStreams(b engine.Backend, a arch, modelDir string) {
+	if _, set := os.LookupEnv("JANIS_PARALLEL"); set {
+		return
+	}
+	d, ok := b.(interface{ DeviceTotal() int64 })
+	if !ok {
+		return
+	}
+	device, weights := d.DeviceTotal(), weightBytes(modelDir)
+	if n := defaultStreams(a, device, weights); n > 1 {
+		parallel = n
+		fmt.Fprintf(os.Stderr, "janis: %d streams by default (%.1f GB of device memory, %.1f GB of weights; JANIS_PARALLEL=N sets them)\n",
+			n, float64(device)/1e9, float64(weights)/1e9)
 	}
 }

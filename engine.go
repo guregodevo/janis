@@ -182,7 +182,9 @@ func Open(modelDir string) (*Engine, error) {
 	}
 	e := &Engine{bk: newBackend(), mtype: cfg.ModelType, stops: map[int32]bool{}, vocab: cfg.Vocab, modelDir: modelDir, window: ContextLength(modelDir)}
 	b := e.bk
-	resolveFastPaths(b, archOf(cfg, inkling2.Handles(cfg.ModelType)), cfg.ModelType)
+	a := archOf(cfg, inkling2.Handles(cfg.ModelType))
+	resolveStreams(b, a, modelDir)
+	resolveFastPaths(b, a, cfg.ModelType)
 
 	st, err := safetensors.OpenModel(modelDir)
 	if err != nil {

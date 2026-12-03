@@ -93,3 +93,32 @@ func TestTheArchitectureIsReadFromTheConfig(t *testing.T) {
 		t.Logf("%s: %+v", filepath.Base(filepath.Dir(filepath.Dir(dir))), archOf(cfg, false))
 	}
 }
+
+// THE STREAMS FOLLOW THE MEMORY LEFT BESIDE THE WEIGHTS: on an RTX 5090
+// (32,607 MiB) the 27B decodes the 20 it was measured at and Inkling 2 Mini
+// its 40; a 48 GB card more, a 24 GB card fewer, the CPU and a dense model
+// one.
+func TestTheStreamsFollowTheMemoryLeftBesideTheWeights(t *testing.T) {
+	const mib = 1 << 20
+	rtx5090, a6000, rtx4090 := int64(32607*mib), int64(49140*mib), int64(24564*mib)
+	deltaNet, inkling := arch{deltaNet: true}, arch{relAttn: true}
+	for _, c := range []struct {
+		name    string
+		a       arch
+		device  int64
+		weights int64
+		want    int
+	}{
+		{"the 27B, RTX 5090", deltaNet, rtx5090, 16.05e9, 20},
+		{"Inkling 2 Mini, RTX 5090", inkling, rtx5090, 17.31e9, 40},
+		{"the 27B, 48 GB", deltaNet, a6000, 16.05e9, 39},
+		{"the 27B, 24 GB", deltaNet, rtx4090, 16.05e9, 10},
+		{"the 27B, the CPU", deltaNet, -1, 16.05e9, 1},
+		{"a dense model, RTX 5090", arch{}, rtx5090, 8e9, 1},
+		{"weights past the device", deltaNet, rtx4090, 30e9, 1},
+	} {
+		if got := defaultStreams(c.a, c.device, c.weights); got != c.want {
+			t.Errorf("%s: %d streams, want %d", c.name, got, c.want)
+		}
+	}
+}
