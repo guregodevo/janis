@@ -92,11 +92,19 @@ var fastPaths = func() []fastPath {
 
 // streamBytes is the device memory one stream takes on average at the
 // streams measured best, by architecture: the memory left beside the
-// weights on an RTX 5090 (32,607 MiB) divided by the streams. The 27B
-// (16.05 GB of weights) at 20 streams, the most it ran without errors
-// in a burst with its marks in host memory (r58-r79); Inkling 2 Mini
-// (17.31 GB) at 40 (r78).
-var streamBytes = map[arch]int64{{deltaNet: true}: 900e6, {relAttn: true}: 420e6}
+// weights on an RTX 5090 (33.7 GB as ggml reads it) over those streams and
+// a half, so that the card gives them whatever its last digits. The 27B
+// (16.05 GB of safetensors) at 20 streams, the most it ran in a burst with
+// its marks in host memory (r58-r80); Inkling 2 Mini (17.31 GB) at 40
+// (r78). One stream short of a burst is a cliff: at 19 streams the 20th of
+// a burst of 20 waited for a whole reply, 380.3 tok/s against 670.2 (r80).
+var streamBytes = map[arch]int64{
+	{deltaNet: true}: perStream(33.7e9, 16.05e9, 20.5),
+	{relAttn: true}:  perStream(33.7e9, 17.31e9, 40.5),
+}
+
+// perStream is a stream's share of the memory left beside the weights.
+func perStream(device, weights, streams float64) int64 { return int64((device - weights) / streams) }
 
 // maxStreams bounds the streams a default gives.
 const maxStreams = 64
