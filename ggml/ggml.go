@@ -172,6 +172,9 @@ type Backend struct {
 	repack C.ggml_backend_buffer_type_t
 	// cpu is whether the backend runs on the cores.
 	cpu bool
+	// cp copies the marks to host memory on a stream of its own (hostcopy.go).
+	cp    *copier
+	cpOff bool // the copier was looked for once (made or not)
 	// recCap is the node capacity rec was made with (newRec).
 	recCap int
 	// flash is whether attention is ggml's fused flash attention (SDPA);
@@ -455,6 +458,11 @@ type tensor struct {
 	input bool
 	pin   bool // survives Sweep
 	freed bool
+	// copying counts the copies to host memory queued on the copy stream
+	// that still read this tensor (hostcopy.go); a free meanwhile is done
+	// when they have run (freeLater).
+	copying   int
+	freeLater bool
 	// gathered: rows of this packed weight were taken (the embedding), so
 	// its words stay after the repack; a weight only ever multiplied keeps
 	// the Q4_1 copy alone.
@@ -668,6 +676,10 @@ func (t *tensor) Shape() []int { return append([]int(nil), t.shape...) }
 func (t *tensor) free() {
 	memMu.Lock()
 	defer memMu.Unlock()
+	if t.copying > 0 {
+		t.freeLater = true
+		return
+	}
 	if t.freed || t.grp == nil && t.ctx == nil && t.buf == nil && t.q4 == nil && t.f32w == nil {
 		return
 	}
