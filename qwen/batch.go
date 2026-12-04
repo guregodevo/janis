@@ -846,12 +846,17 @@ func lentAll(caches []LayerCache) bool {
 func restack(b engine.Backend, sessions []*Session, change func()) {
 	var prev []engine.Tensor
 	for _, s := range sessions {
-		prev = append(prev, cacheTensors(s.Caches)...)
+		if s != nil { // nil: a session another goroutine holds (llm's asyncPrompt)
+			prev = append(prev, cacheTensors(s.Caches)...)
+		}
 	}
 	change()
 	if sw, ok := b.(engine.Sweeper); ok {
 		var kept []engine.Tensor
 		for _, s := range sessions {
+			if s == nil {
+				continue
+			}
 			pinCaches(sw, s.Caches)
 			kept = append(kept, cacheTensors(s.Caches)...)
 		}

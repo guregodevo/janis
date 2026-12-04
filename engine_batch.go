@@ -136,6 +136,21 @@ func (e *Engine) asyncOn() bool {
 	return true
 }
 
+// slotsView is the slots by index, nil where a prompt is being read on the
+// second backend: that session is its goroutine's until it joins.
+func (e *Engine) slotsView() []*qwen.Session {
+	if e.slotPending == nil {
+		return e.slots
+	}
+	out := append([]*qwen.Session(nil), e.slots...)
+	for i, p := range e.slotPending {
+		if p {
+			out[i] = nil
+		}
+	}
+	return out
+}
+
 // readySlots is the slots whose prompt is not being read on the second
 // backend: the others belong to their goroutine until they join.
 func (e *Engine) readySlots() []*qwen.Session {
@@ -270,7 +285,7 @@ func (e *Engine) moveRowsOn() bool {
 func (e *Engine) settleStep(slot int) {
 	e.slotDecoder.Settle()
 	if slot >= 0 {
-		qwen.Reclaim(e.bk, e.slots, slot)
+		qwen.Reclaim(e.bk, e.slotsView(), slot)
 		if f, ok := e.bk.(interface{ FlushOwned() }); ok {
 			f.FlushOwned() // the row's copies run before the stacks change
 		}
