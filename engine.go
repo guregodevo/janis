@@ -145,7 +145,10 @@ type Engine struct {
 	slotUsed []int
 	// slotTokens is what each busy slot holds against tokenBudget: its
 	// prompt and the most its reply may add.
-	slotTokens  []int
+	slotTokens []int
+	// slotPending marks a slot whose prompt a goroutine reads on bk2
+	// (asyncPrompt): its session is the goroutine's until it joins.
+	slotPending []bool
 	slotClock   int
 	slotPacks   int // replies moved to a free slot before them (packSlots)
 	poolGrows   int // times the pools were given more room (growPools)
@@ -156,6 +159,11 @@ type Engine struct {
 	stepReplies  []Reply
 	stepsBetween time.Duration
 	slotStats    *batchStats // MEMDOORLLM_BATCH_STATS=1, else nil
+	// bk2 reads prompts beside the steps (asyncPrompt): a second backend
+	// instance of the device, its own stream, the model's weights shared.
+	// bk2Mu: one prompt on it at a time.
+	bk2   engine.Backend
+	bk2Mu sync.Mutex
 	// ink2 is the loaded Inkling 2 text stack (nil for other families).
 	ink2 *inkling2.Model
 	// vision is set for a model with a vision tower (nil otherwise).

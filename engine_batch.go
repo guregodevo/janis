@@ -6,6 +6,7 @@ import (
 	"github.com/guregodevo/memdoorllm/envvar"
 	"log"
 	"os"
+	"runtime"
 	"slices"
 	"strings"
 	"time"
@@ -95,9 +96,57 @@ type chatGen struct {
 	slot   int
 	g      *qwen.Gen
 	opened bool // the prompt ended inside the think block
+	// pend: the prompt is being read on the second backend (asyncPrompt);
+	// g is set when it joins (joinPending).
+	pend *pendingBegin
 }
 
-func (c *chatGen) Done() bool { return c.g.Done() }
+// pendingBegin is a prompt read by a goroutine on the second backend: g
+// its reply begun, or failed what its read panicked with.
+type pendingBegin struct {
+	done   chan struct{}
+	g      *qwen.Gen
+	failed any
+	ids    []int32
+	maxTok int
+	p      qwen.SampleParams
+}
+
+func (c *chatGen) Done() bool { return c.pend == nil && (c.g == nil || c.g.Done()) }
+
+// asyncPrompt (MEMDOORLLM_ASYNC_PROMPT=1, moving rows, the Qwen3.5 family on
+// the ggml backend) reads a prompt on a second backend instance of the
+// device, its own CUDA stream, by a goroutine of its own, while the replies
+// decoding step on: the GPU runs both, so their streams slow during the
+// prompt instead of stopping (a spike on the 27B: a stream's longest stall
+// ~404 -> ~166 ms, the prompt 404 -> 591 ms, the two together 16% sooner).
+var asyncPrompt = envvar.Getenv("MEMDOORLLM_ASYNC_PROMPT") == "1"
+
+// asyncOn is whether this prompt is read on the second backend.
+func (e *Engine) asyncOn() bool {
+	if !asyncPrompt || e.q35 == nil || !e.moveRowsOn() || e.fixedRowsOn() || beginLate || prefillSlice > 0 || ggmlBackend == nil {
+		return false
+	}
+	if c, ok := e.bk.(interface{ IsCUDA() bool }); !ok || !c.IsCUDA() {
+		return false
+	}
+	if e.bk2 == nil {
+		e.bk2 = ggmlBackend()
+	}
+	return true
+}
+
+// readySlots is the slots whose prompt is not being read on the second
+// backend: the others belong to their goroutine until they join.
+func (e *Engine) readySlots() []*qwen.Session {
+	out := make([]*qwen.Session, 0, len(e.slots))
+	for i, s := range e.slots {
+		if e.slotPending == nil || !e.slotPending[i] {
+			out = append(out, s)
+		}
+	}
+	return out
+}
 
 // Slots is how many replies StepChats decodes together: MEMDOORLLM_PARALLEL on a
 // Qwen3.5 text model or on Inkling 2, whose batch decoders read the weights
@@ -328,6 +377,9 @@ func (e *Engine) BeginChat(msgs []Message, opts Options, onDelta func(string)) (
 		// whose prefill found no room does.
 		return nil, fmt.Errorf("%w: %d tokens beside %d, a budget of %d", ErrNoRoom, need, held, tokenBudget)
 	}
+	if e.asyncOn() {
+		return e.beginAsync(slot, ids, maxTok, p, need, e.opensThinking(opts)), nil
+	}
 	g, err := e.beginSlotOrNoRoom(slot, ids, maxTok, p)
 	if err == nil && g != nil {
 		e.slotTokens[slot] = need
@@ -339,6 +391,103 @@ func (e *Engine) BeginChat(msgs []Message, opts Options, onDelta func(string)) (
 		return nil, nil
 	}
 	return &chatGen{slot: slot, g: g, opened: e.opensThinking(opts)}, nil
+}
+
+// readyReplies is rs less the replies whose prompt is still being read,
+// those read since joined; with none ready it waits for the first prompt.
+func (e *Engine) readyReplies(rs []Reply) []Reply {
+	var ready []Reply
+	var waiting []*chatGen
+	for _, r := range rs {
+		c := r.(*chatGen)
+		if c.pend != nil {
+			select {
+			case <-c.pend.done:
+				e.joinPending(c)
+			default:
+				waiting = append(waiting, c)
+				continue
+			}
+		}
+		if !c.Done() {
+			ready = append(ready, r)
+		}
+	}
+	if len(ready) == 0 && len(waiting) > 0 {
+		c := waiting[0]
+		<-c.pend.done
+		e.joinPending(c)
+		if !c.Done() {
+			ready = append(ready, c)
+		}
+	}
+	return ready
+}
+
+// beginAsync takes the slot on the engine's thread (the last prompt's marks
+// to host memory, the slot's rows out of the batch's stacks, as beginSlot
+// does) and reads the prompt on the second backend by a goroutine. The
+// reply joins the batch at the first step after its prompt is read
+// (joinPending). Called under mlxComputeMu.
+func (e *Engine) beginAsync(slot int, ids []int32, maxTok int, p qwen.SampleParams, need int, opened bool) Reply {
+	t := time.Now()
+	if qwen.MarksToHost(e.bk, e.readySlots(), true) > 0 {
+		e.slotStats.add("marks to host", time.Since(t))
+		t = time.Now()
+	}
+	e.settleStep(slot) // the prompt uses the slot alone; the others stay stacked
+	e.slotStats.add("settle", time.Since(t))
+	if e.slotStats != nil {
+		e.slotStats.prefill += len(ids) - sharedPrefix(e.slots[slot].IDs, ids)
+	}
+	e.slotBusy[slot] = true
+	e.slotTokens[slot] = need
+	e.slotClock++
+	e.slotUsed[slot] = e.slotClock
+	if e.slotPending == nil {
+		e.slotPending = make([]bool, len(e.slots))
+	}
+	e.slotPending[slot] = true
+	pb := &pendingBegin{done: make(chan struct{}), ids: ids, maxTok: maxTok, p: p}
+	s, bk2 := e.slots[slot], e.bk2
+	go func() {
+		runtime.LockOSThread()
+		defer runtime.UnlockOSThread()
+		e.bk2Mu.Lock()
+		defer e.bk2Mu.Unlock()
+		defer close(pb.done)
+		defer func() {
+			if r := recover(); r != nil {
+				pb.failed = r
+			}
+		}()
+		pb.g = s.Begin(bk2, ids, maxTok, p)
+	}()
+	return &chatGen{slot: slot, pend: pb, opened: opened}
+}
+
+// joinPending takes in a reply whose prompt was read on the second backend
+// (done closed): its Gen, or on a prompt that found no room the prompt read
+// again on the engine's own backend. Called under mlxComputeMu.
+func (e *Engine) joinPending(c *chatGen) {
+	pb := c.pend
+	c.pend = nil
+	e.slotPending[c.slot] = false
+	if pb.failed != nil {
+		if !noRoom(pb.failed) {
+			panic(pb.failed)
+		}
+		e.slots[c.slot].Reset(e.bk)
+		c.g = e.beginSlot(c.slot, pb.ids, pb.maxTok, pb.p)
+		return
+	}
+	c.g = pb.g
+	if sw, ok := e.bk2.(engine.Sweeper); ok && e.bk2Mu.TryLock() {
+		// The rows a join stacked anew let go of the prompt's own copies:
+		// they are the second backend's to free.
+		sw.Sweep()
+		e.bk2Mu.Unlock()
+	}
 }
 
 // beginSlotOrNoRoom is beginSlot, or ErrNoRoom when the device had no room
@@ -462,6 +611,12 @@ func (e *Engine) stepChats(rs []Reply) {
 			return
 		}
 	}
+	if e.slotPending != nil {
+		rs = e.readyReplies(rs)
+		if len(rs) == 0 {
+			return
+		}
+	}
 	e.stepReplies = rs
 	gens := make([]*qwen.Gen, 0, len(rs))
 	set := make([]int, 0, len(rs))
@@ -473,7 +628,7 @@ func (e *Engine) stepChats(rs []Reply) {
 	if !slices.Equal(set, e.slotStep) || e.fixedRowsOn() {
 		e.drainSteps() // another set of rows: the step in flight is taken in first
 	}
-	if t := time.Now(); qwen.MarksToHost(e.bk, e.slots, false) > 0 {
+	if t := time.Now(); qwen.MarksToHost(e.bk, e.readySlots(), false) > 0 {
 		e.slotStats.add("marks to host", time.Since(t))
 	}
 	if e.fixedRowsOn() {
@@ -625,6 +780,12 @@ func (e *Engine) finishSlot(c *chatGen) []int32 {
 	mlxComputeMu.Lock()
 	defer mlxComputeMu.Unlock()
 	e.drainSteps()
+	if c.pend != nil {
+		// Finished before its prompt was read (a request cancelled): the
+		// prompt is read to its end first, so the slot is the engine's again.
+		<-c.pend.done
+		e.joinPending(c)
+	}
 	if e.moveRowsOn() {
 		t := time.Now()
 		qwen.LogPipe(fmt.Sprintf("engine: finish slot %d", c.slot))
@@ -637,5 +798,8 @@ func (e *Engine) finishSlot(c *chatGen) []int32 {
 	}
 	e.slotBusy[c.slot] = false
 	e.slotTokens[c.slot] = 0
+	if c.g == nil {
+		return nil
+	}
 	return c.g.Finish()
 }
