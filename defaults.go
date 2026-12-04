@@ -59,7 +59,9 @@ type fastPath struct {
 // sampling 344.8; without Q8_0 experts, fixed rows with their marks in host
 // memory or pooled rows, out of memory or errors. The few-row matmul (patch
 // mmq-few.py) for the delta net architecture: a burst of 20 684-687 -> 717
-// tok/s (r98). Elsewhere (Metal, the CPU, other architectures) nothing was
+// tok/s (r98). Tokens drawn on the device and the next step launched before
+// this one is read (patch sample.py), as vLLM's asynchronous scheduling: one
+// stream 74 -> 78 tok/s, a burst of 20 671 -> 701, staggered +2% (r104). Elsewhere (Metal, the CPU, other architectures) nothing was
 // measured and nothing changes.
 var fastPaths = func() []fastPath {
 	deltaNet := func(a arch, cuda bool, _ int) bool { return cuda && a.deltaNet }
@@ -71,7 +73,7 @@ var fastPaths = func() []fastPath {
 	var out []fastPath
 	for _, k := range []string{"MEMDOORLLM_GGML_GQA_ROWS", "MEMDOORLLM_FUSE_PROJ", "MEMDOORLLM_GGML_GDN_INPLACE", "MEMDOORLLM_GGML_FEWER_COPIES",
 		"MEMDOORLLM_GGML_CONV_UPDATE", "MEMDOORLLM_GGML_GDN_FUSE", "MEMDOORLLM_GGML_GDN_PROMPT", "MEMDOORLLM_GGML_FLASH_PROMPT", "MEMDOORLLM_GGML_GDN_MMA",
-		"MEMDOORLLM_PASS_MARK", "MEMDOORLLM_GGML_EMBED_ROWS", "MEMDOORLLM_MMQ_FEW"} {
+		"MEMDOORLLM_PASS_MARK", "MEMDOORLLM_GGML_EMBED_ROWS", "MEMDOORLLM_MMQ_FEW", "MEMDOORLLM_GGML_GPU_SAMPLE", "MEMDOORLLM_GPU_PIPE"} {
 		out = append(out, fastPath{k, "1", deltaNet})
 	}
 	out = append(out,
@@ -202,6 +204,8 @@ func resolveFastPaths(b engine.Backend, a arch, modelType string) {
 			qwen.SetPassMark(true)
 		case "MEMDOORLLM_PREFILL_ALL":
 			defaultPrefillAll = n
+		case "MEMDOORLLM_GPU_PIPE":
+			engine.GPUPipe = true
 		}
 		if ggmlFastPath != nil {
 			ggmlFastPath(k, true, n)

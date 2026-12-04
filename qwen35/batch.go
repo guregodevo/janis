@@ -237,6 +237,51 @@ func (d *BatchDecoder) StepCandidates(b engine.Backend, toks []int32, offsets []
 	return ids, vals, n, true
 }
 
+// StepLaunch launches the next step of the rows at offsets without
+// waiting for it (qwen.PipeStepper): toks, set and ring as
+// engine.PipeStep's LaunchRows (nil: what the step before left on the
+// device). The caches are advanced as the step will leave them. ok false,
+// nothing launched: no step recorded for these rows that can be.
+func (d *BatchDecoder) StepLaunch(b engine.Backend, offsets []int, caches [][]qwen.LayerCache, k int, toks, set, ring []int32) bool {
+	if d.step == nil || !d.same(caches) || !d.step.FitsRows(offsets) {
+		return false
+	}
+	ps, can := d.step.(engine.PipeStep)
+	if !can || ps.Sampled() < k || !ps.Piped() || !ps.LaunchRows(offsets, toks, set, ring) {
+		return false
+	}
+	d.replayed(caches, offsets, nil)
+	return true
+}
+
+// StepCollect waits for the oldest step launched and returns its tokens,
+// nil when none waits (qwen.PipeStepper).
+func (d *BatchDecoder) StepCollect() []int32 {
+	if ps, ok := d.step.(engine.PipeStep); ok && ps.Launched() > 0 {
+		return ps.Collect()
+	}
+	return nil
+}
+
+// StepSampled is StepCandidates with each row's token drawn on the device
+// (qwen.SampleStepper): when the step replays one recorded with the draw
+// over at least k candidates a row. ok false, nothing run, otherwise.
+func (d *BatchDecoder) StepSampled(b engine.Backend, toks []int32, offsets []int, caches [][]qwen.LayerCache, k int, set, ring []int32) ([]int32, bool) {
+	if d.step == nil || !d.same(caches) || !d.step.FitsRows(offsets) {
+		return nil, false
+	}
+	ss, can := d.step.(engine.SampleStep)
+	if !can || ss.Sampled() < k {
+		return nil, false
+	}
+	out, ok := ss.RunRowsSampled(toks, offsets, set, ring)
+	if !ok {
+		return nil, false
+	}
+	d.replayed(caches, offsets, nil)
+	return out, true
+}
+
 // StepRowsCandidates is StepCandidates with rows held
 // (qwen.RowCandidateStepper): the step over every row, or with
 // engine.RowPrefix the one kept for the first rows up to the last one on,

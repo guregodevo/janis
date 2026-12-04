@@ -121,6 +121,16 @@ type slotDecoder interface {
 	Ran() string
 }
 
+// drainSteps collects the batched step launched ahead, if any
+// (qwen.DrainSteps, engine.GPUPipe): every entry to the engine but
+// StepChats calls it under mlxComputeMu, before it reads or changes a
+// session, a row or a cache.
+func (e *Engine) drainSteps() {
+	if e.slotDecoder != nil {
+		qwen.DrainSteps(e.bk, e.slotDecoder)
+	}
+}
+
 // fixedRowsOn is whether the slots decode as fixed rows (MEMDOORLLM_FIXED_ROWS):
 // on a Qwen3.5 model, and on Inkling 2 when its rows are pooled
 // (MEMDOORLLM_INKLING_ROWS=1 on ggml). Inkling 2's per-conversation batch holds
@@ -304,6 +314,7 @@ func (e *Engine) BeginChat(msgs []Message, opts Options, onDelta func(string)) (
 
 	mlxComputeMu.Lock()
 	defer mlxComputeMu.Unlock()
+	e.drainSteps()
 	e.slotSessions()
 	e.slotStats.add("encode", encoded)
 	slot := e.pickSlot(ids)
@@ -441,6 +452,16 @@ func (e *Engine) StepChats(rs []Reply) {
 // stepChats is StepChats with the engine's lock held: a prefill in slices
 // calls it between two slices (stepBetween).
 func (e *Engine) stepChats(rs []Reply) {
+	for _, r := range rs {
+		if engine.GPUPipe && !e.fixedRowsOn() && r.Done() { // fixed rows step by StepRows, never launched ahead
+			// A step launched ahead (engine.GPUPipe), collected by another
+			// call, ended this reply: the caller finishes it, and settles its
+			// row, before the batch steps again. A step over the replies
+			// left would take the row out of the stacks behind the engine,
+			// and the finish would then read freed stacks (r93b).
+			return
+		}
+	}
 	e.stepReplies = rs
 	gens := make([]*qwen.Gen, 0, len(rs))
 	set := make([]int, 0, len(rs))
@@ -448,6 +469,9 @@ func (e *Engine) stepChats(rs []Reply) {
 		c := r.(*chatGen)
 		gens = append(gens, c.g)
 		set = append(set, c.slot)
+	}
+	if !slices.Equal(set, e.slotStep) || e.fixedRowsOn() {
+		e.drainSteps() // another set of rows: the step in flight is taken in first
 	}
 	if t := time.Now(); qwen.MarksToHost(e.bk, e.slots, false) > 0 {
 		e.slotStats.add("marks to host", time.Since(t))
@@ -507,6 +531,7 @@ func (e *Engine) stepChats(rs []Reply) {
 	}
 	t := time.Now()
 	qwen.StepBatch(e.bk, e.slotDecoder, gens)
+	qwen.LogPipe(fmt.Sprintf("engine: %d rows, slots %v, the step %s", len(gens), set, e.slotDecoder.Ran()))
 	e.slotStats.step(e.slotDecoder.Ran(), len(gens), time.Since(t))
 	e.slotStats.flush()
 }
@@ -566,6 +591,7 @@ func (e *Engine) packSlots(rs []Reply) {
 func (e *Engine) ResetSessions() {
 	mlxComputeMu.Lock()
 	defer mlxComputeMu.Unlock()
+	e.drainSteps()
 	if a, ok := e.bk.(interface{ AbortStep() }); ok {
 		a.AbortStep()
 	}
@@ -598,8 +624,10 @@ func (e *Engine) FinishChat(r Reply) string {
 func (e *Engine) finishSlot(c *chatGen) []int32 {
 	mlxComputeMu.Lock()
 	defer mlxComputeMu.Unlock()
+	e.drainSteps()
 	if e.moveRowsOn() {
 		t := time.Now()
+		qwen.LogPipe(fmt.Sprintf("engine: finish slot %d", c.slot))
 		e.settleStep(c.slot) // the batch loses this row; the others stay stacked
 		e.slotStats.add("settle", time.Since(t))
 	} else if !e.fixedRowsOn() {
