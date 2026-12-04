@@ -1596,6 +1596,24 @@ func (b *Backend) Unpin(ts ...engine.Tensor) {
 	}
 }
 
+// HandOver gives every tensor b tracks to to: to's sweeps free them from now
+// on, b's never. A prompt read on a second backend instance (llm's
+// asyncPrompt) hands its caches to the engine's backend when its reply
+// joins the batch, so that only the engine's thread pins and frees them.
+// Neither backend may be recording or computing.
+func (b *Backend) HandOver(to engine.Backend) {
+	dst := to.(*Backend)
+	b.flush()
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	dst.mu.Lock()
+	defer dst.mu.Unlock()
+	for wp := range b.tracked {
+		dst.tracked[wp] = struct{}{}
+	}
+	b.tracked = map[weak.Pointer[tensor]]struct{}{}
+}
+
 // Sweep frees every tracked tensor that is not pinned: a step's temporaries.
 func (b *Backend) Sweep() {
 	b.mu.Lock()

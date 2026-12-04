@@ -482,12 +482,14 @@ func (e *Engine) joinPending(c *chatGen) {
 		return
 	}
 	c.g = pb.g
-	if sw, ok := e.bk2.(engine.Sweeper); ok && e.bk2Mu.TryLock() {
-		// The rows a join stacked anew let go of the prompt's own copies:
-		// they are the second backend's to free.
-		sw.Sweep()
-		e.bk2Mu.Unlock()
+	// The prompt's caches, and whatever else the second backend holds, are
+	// the engine's backend's from here: only this thread pins and frees
+	// them. No other prompt reads on the second backend meanwhile.
+	e.bk2Mu.Lock()
+	if h, ok := e.bk2.(interface{ HandOver(engine.Backend) }); ok {
+		h.HandOver(e.bk)
 	}
+	e.bk2Mu.Unlock()
 }
 
 // beginSlotOrNoRoom is beginSlot, or ErrNoRoom when the device had no room
