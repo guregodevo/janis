@@ -208,3 +208,32 @@ func TestHybridSessionReturnsToTheEndOfTheLastPrompt(t *testing.T) {
 		t.Fatalf("a KV-only session needs no mark: %v", kv.Marks())
 	}
 }
+
+// The mark tests here run on prompts of a few tokens: below the default
+// shortest prefix a recurrent cache is marked at (qwen.SetMarkMinTokens).
+func init() { qwen.SetMarkMinTokens(0) }
+
+// A PREFIX SHORTER THAN THE MARK MINIMUM IS READ AGAIN: no mark is kept
+// where two prompts part after it, and none is brought back to, as for the
+// chat template's first tokens every conversation shares; a longer one, a
+// system prompt, is marked and returned to.
+func TestAPrefixShorterThanTheMarkMinimumIsReadAgain(t *testing.T) {
+	defer qwen.SetMarkMinTokens(qwen.SetMarkMinTokens(8))
+	b := cpu.New()
+	s, total, reset := hybridSession(b)
+	system := []int32{1, 2, 3, 4, 5, 6, 7, 8, 9, 10}
+	conversation := func(turn ...int32) []int32 { return append(append([]int32(nil), system...), turn...) }
+	step := func(name string, prompt []int32, wantForwarded int, wantMarks ...int) {
+		t.Helper()
+		reset()
+		s.Prefill(b, prompt, nil)
+		if total() != wantForwarded || fmt.Sprint(s.Marks()) != fmt.Sprint(wantMarks) {
+			t.Fatalf("%s: %d tokens prefilled, marks %v; want %d and %v", name, total(), s.Marks(), wantForwarded, wantMarks)
+		}
+	}
+	step("the first conversation prefills everything", conversation(101, 102, 103), 13)
+	step("the second parts after the 10-token system prompt: everything again, a mark there", conversation(201, 202), 12, 10)
+	step("the third returns to it", conversation(301), 1, 10)
+	step("a prompt that parts after 3 tokens is read from the start, and keeps no mark there", []int32{1, 2, 3, 99, 98}, 5)
+	step("the next that parts after 3 tokens is read from the start again", []int32{1, 2, 3, 77}, 4)
+}
