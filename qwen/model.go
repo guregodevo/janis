@@ -613,6 +613,9 @@ func GreedyGenerate(b engine.Backend, prompt []int32, nGen, nLayers int, forward
 	return b.Ints(acc)[:nGen]
 }
 
+// CacheTensors is every tensor the session's caches hold, their marks' too.
+func (s *Session) CacheTensors() []engine.Tensor { return cacheTensors(s.Caches) }
+
 func cacheTensors(caches []LayerCache) []engine.Tensor {
 	ts := make([]engine.Tensor, 0, 2*len(caches))
 	for _, c := range caches {

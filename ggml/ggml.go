@@ -1614,6 +1614,29 @@ func (b *Backend) HandOver(to engine.Backend) {
 	b.tracked = map[weak.Pointer[tensor]]struct{}{}
 }
 
+// Give gives the tensors ts that b tracks to to: to's sweeps free them from
+// now on, b's never. Before a prompt is read on a second backend instance,
+// the engine gives it the session's caches, so that while the prompt is
+// read only that backend pins, unpins and frees what the session holds.
+func (b *Backend) Give(to engine.Backend, ts []engine.Tensor) {
+	dst := to.(*Backend)
+	b.flush()
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	dst.mu.Lock()
+	defer dst.mu.Unlock()
+	for _, t := range ts {
+		if t == nil {
+			continue
+		}
+		wp := weak.Make(as(t))
+		if _, ok := b.tracked[wp]; ok {
+			delete(b.tracked, wp)
+			dst.tracked[wp] = struct{}{}
+		}
+	}
+}
+
 // Sweep frees every tracked tensor that is not pinned: a step's temporaries.
 func (b *Backend) Sweep() {
 	b.mu.Lock()

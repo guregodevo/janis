@@ -477,6 +477,14 @@ func (e *Engine) beginAsync(slot int, ids []int32, maxTok int, p qwen.SamplePara
 	e.slotPending[slot] = true
 	pb := &pendingBegin{done: make(chan struct{}), ids: ids, maxTok: maxTok, p: p}
 	s, bk2 := e.slots[slot], e.bk2
+	if g, ok := e.bk.(interface {
+		Give(engine.Backend, []engine.Tensor)
+	}); ok {
+		// The session's caches (a prefix the prompt may reuse, its marks)
+		// are the second backend's while the prompt is read; it hands them
+		// back with the rest at the prompt's end.
+		g.Give(bk2, s.CacheTensors())
+	}
 	go func() {
 		runtime.LockOSThread()
 		defer runtime.UnlockOSThread()
