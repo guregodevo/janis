@@ -81,24 +81,11 @@ static bool memdoorllm_mmq_few_on() {
     return memdoorllm_mmq_few == 1;
 }
 
-// memdoorllm: MEMDOORLLM_MMQ_ONLY=1 (or memdoorllm_mmq_only_set) gives every quantized matmul to MMQ at any number of
-// rows, neither MMVQ nor few-row: a row's result then does not depend on how many rows share the step, as vLLM's
-// VLLM_BATCH_INVARIANT. For tests that compare paths whose batches differ by a row (engine_gpusample_test.go); slower.
-static int memdoorllm_mmq_only = -1;
-
-static bool memdoorllm_mmq_only_on() {
-    if (memdoorllm_mmq_only < 0) {
-        const char * v = getenv("MEMDOORLLM_MMQ_ONLY");
-        memdoorllm_mmq_only = v != nullptr && v[0] == '1' && v[1] == 0 ? 1 : 0;
-    }
-    return memdoorllm_mmq_only == 1;
-}
-
 static void ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {''')
 edit(cu, '''    } else if (!split && use_mul_mat_vec_q) {
-        ggml_cuda_mul_mat_vec_q(ctx, src0, src1, nullptr, dst);''', '''    } else if (!split && use_mul_mat_q && !memdoorllm_mmq_only_on() && memdoorllm_mmq_few_on() && ggml_cuda_should_use_mmq_few(src0, src1, cc)) {
+        ggml_cuda_mul_mat_vec_q(ctx, src0, src1, nullptr, dst);''', '''    } else if (!split && use_mul_mat_q && memdoorllm_mmq_few_on() && ggml_cuda_should_use_mmq_few(src0, src1, cc)) {
         ggml_cuda_mul_mat_q_few(ctx, src0, src1, dst);
-    } else if (!split && use_mul_mat_vec_q && !(use_mul_mat_q && memdoorllm_mmq_only_on())) {
+    } else if (!split && use_mul_mat_vec_q) {
         ggml_cuda_mul_mat_vec_q(ctx, src0, src1, nullptr, dst);''')
 
 s = cu.read_text()
@@ -108,12 +95,6 @@ extern "C" __attribute__((visibility("default"))) int memdoorllm_mmq_few_v1(void
 extern "C" __attribute__((visibility("default"))) int memdoorllm_mmq_few_set(int on) {
     const int was = memdoorllm_mmq_few_on() ? 1 : 0;
     memdoorllm_mmq_few = on ? 1 : 0;
-    return was;
-}
-// memdoorllm_mmq_only_set gives every quantized matmul to MMQ (1) or not (0) and returns what it was.
-extern "C" __attribute__((visibility("default"))) int memdoorllm_mmq_only_set(int on) {
-    const int was = memdoorllm_mmq_only_on() ? 1 : 0;
-    memdoorllm_mmq_only = on ? 1 : 0;
     return was;
 }
 '''

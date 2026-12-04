@@ -43,6 +43,28 @@ type Gen struct {
 	stop    int32
 	stopped bool
 	fed     bool
+	// rowsDiffer, rowsDifferAt: the first token of the reply drawn by a
+	// step launched ahead whose rows were not the ones the step would have
+	// had without launching ahead (a reply beside it had ended, or the
+	// replies changed): from there the reply may round otherwise than the
+	// host's, as vLLM's does (engine.GPUPipe).
+	rowsDiffer   bool
+	rowsDifferAt int
+}
+
+// LaunchedRowsDifferAt is the index of the reply's first token drawn by a
+// step launched ahead over other rows than without launching ahead, and
+// whether there was one.
+func (g *Gen) LaunchedRowsDifferAt() (int, bool) { return g.rowsDifferAt, g.rowsDiffer }
+
+// rowsDifferNow marks the replies still decoding as drawing their next
+// token in a step whose rows differ from the host's (LaunchedRowsDifferAt).
+func rowsDifferNow(gens []*Gen) {
+	for _, g := range gens {
+		if !g.done && !g.rowsDiffer {
+			g.rowsDiffer, g.rowsDifferAt = true, len(g.gen)
+		}
+	}
 }
 
 // Begin prefills newIDs into the session, as Generate does, and samples the
@@ -934,6 +956,7 @@ func stepPiped(b engine.Backend, st BatchStepper, gens []*Gen) bool {
 					// (r95e: rows finished beside a step in flight parted from
 					// the host's from the next step on).
 					logPipe("drain: a reply ended", f.gens)
+					rowsDifferNow(f.gens)
 					DrainSteps(b, st)
 				}
 				return true
@@ -941,6 +964,7 @@ func stepPiped(b engine.Backend, st BatchStepper, gens []*Gen) bool {
 			logPipe("drain: the next step does not launch", f.gens)
 		} else {
 			logPipe("drain: other replies", f.gens)
+			rowsDifferNow(f.gens)
 		}
 		// Another set of replies, or a step that cannot be launched: the
 		// one in flight is this call's step. A reply it ended goes back to
