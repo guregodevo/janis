@@ -129,6 +129,12 @@ var asyncPrompt = envvar.Getenv("MEMDOORLLM_ASYNC_PROMPT") == "1"
 // token p50 0.54 -> 0.70 s, a stream's longest gap 0.49 -> 0.24 s).
 var asyncPromptFirst = envvar.Getenv("MEMDOORLLM_ASYNC_PROMPT_PRIORITY") != "0"
 
+// asyncPromptGap (MEMDOORLLM_ASYNC_PROMPT_GAP_MS=N) spaces the decode steps
+// at least N ms apart while a prompt is read on the second backend, giving
+// the prompt more of the GPU: the replies decoding slow more, its first
+// token comes sooner. 0 (the default): the steps run as they come.
+var asyncPromptGap = time.Duration(envInt("MEMDOORLLM_ASYNC_PROMPT_GAP_MS", 0)) * time.Millisecond
+
 // asyncOn is whether this prompt is read on the second backend.
 func (e *Engine) asyncOn() bool {
 	if !asyncPrompt || e.q35 == nil || !e.moveRowsOn() || e.fixedRowsOn() || beginLate || prefillSlice > 0 || ggmlBackend == nil {
@@ -653,6 +659,12 @@ func (e *Engine) stepChats(rs []Reply) {
 		if len(rs) == 0 {
 			return
 		}
+		if asyncPromptGap > 0 && slices.Contains(e.slotPending, true) {
+			if wait := asyncPromptGap - time.Since(e.lastStep); wait > 0 {
+				time.Sleep(wait)
+			}
+		}
+		e.lastStep = time.Now()
 	}
 	e.stepReplies = rs
 	gens := make([]*qwen.Gen, 0, len(rs))
