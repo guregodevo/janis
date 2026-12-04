@@ -532,3 +532,69 @@ func joinAndLeave(t *testing.T, maxTokens int, fixed bool) map[string]int {
 	}
 	return kinds
 }
+
+// REPLIES BEGUN ON THE SECOND STREAM ARE THE REPLIES BEGUN INLINE.
+//
+// MEMDOORLLM_ASYNC_PROMPT=1: a prompt is read on a second backend instance
+// (its own CUDA stream) by a goroutine while the replies decoding step on,
+// and joins the batch once read. Three greedy prompts arrive one after
+// another, four steps apart; each text equals the one begun as before (the
+// prompt read on the engine's thread). Up to 3 rows ggml keeps one matmul
+// family whatever the rows; launch-ahead is off, so the joins' timing does
+// not change a row's rounding. Skipped where the second backend is not
+// used (not CUDA).
+func TestRepliesBegunOnTheSecondStreamAreTheRepliesBegunInline(t *testing.T) {
+	prompts := [][]Message{
+		userPrompt("Name three prime numbers and say why each is prime."),
+		userPrompt("Write two sentences about the sea."),
+		userPrompt("What is 12 times 12? Explain how you got it."),
+	}
+	opts := Options{Temp: 0, MaxTokens: 64}
+	run := func(async bool) []string {
+		was, pipe, sample := asyncPrompt, engine.GPUPipe, engine.GPUSample
+		asyncPrompt, engine.GPUPipe, engine.GPUSample = async, false, false
+		defer func() { asyncPrompt, engine.GPUPipe, engine.GPUSample = was, pipe, sample }()
+		e := batchEngine(t, len(prompts))
+		sameKernels(t)
+		engine.GPUPipe, engine.GPUSample = false, false
+		if async && !e.asyncOn() {
+			t.Skip("the second backend is not used here (not CUDA)")
+		}
+		out := make([]string, len(prompts))
+		var live []Reply
+		var at []int
+		for i, p := range prompts {
+			r, err := e.BeginChat(p, opts, nil)
+			if err != nil || r == nil {
+				t.Fatalf("BeginChat %d: %v %v", i, r, err)
+			}
+			live, at = append(live, r), append(at, i)
+			for n := 0; n < 4 && len(live) > 0; n++ {
+				e.StepChats(live)
+				for j := len(live) - 1; j >= 0; j-- {
+					if live[j].Done() {
+						out[at[j]] = e.FinishChat(live[j])
+						live, at = slices.Delete(live, j, j+1), slices.Delete(at, j, j+1)
+					}
+				}
+			}
+		}
+		for len(live) > 0 {
+			e.StepChats(live)
+			for j := len(live) - 1; j >= 0; j-- {
+				if live[j].Done() {
+					out[at[j]] = e.FinishChat(live[j])
+					live, at = slices.Delete(live, j, j+1), slices.Delete(at, j, j+1)
+				}
+			}
+		}
+		return out
+	}
+	inline, async := run(false), run(true)
+	for i := range prompts {
+		if inline[i] != async[i] {
+			t.Errorf("prompt %d: begun on the second stream %q, inline %q", i, async[i], inline[i])
+		}
+	}
+	t.Logf("prompt 0: %q", async[0])
+}
