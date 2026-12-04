@@ -139,9 +139,11 @@ func (e *Engine) asyncOn() bool {
 	}
 	if e.bk2 == nil {
 		e.bk2 = ggmlBackend()
+		first := false
 		if hp, ok := e.bk2.(interface{ HighPriority() bool }); ok && asyncPromptFirst {
-			hp.HighPriority()
+			first = hp.HighPriority()
 		}
+		log.Printf("memdoorllm: prompts read on a second backend instance beside the steps (MEMDOORLLM_ASYNC_PROMPT); its stream first: %v", first)
 	}
 	return true
 }
