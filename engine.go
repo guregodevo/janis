@@ -149,6 +149,7 @@ type Engine struct {
 	// slotPending marks a slot whose prompt a goroutine reads on bk2
 	// (asyncPrompt): its session is the goroutine's until it joins.
 	slotPending []bool
+	lastStep    time.Time // when the last step began (asyncPromptGap)
 	slotClock   int
 	slotPacks   int // replies moved to a free slot before them (packSlots)
 	poolGrows   int // times the pools were given more room (growPools)
