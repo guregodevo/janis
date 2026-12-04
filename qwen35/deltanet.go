@@ -77,6 +77,9 @@ var hostMarks = envvar.Getenv("MEMDOORLLM_HOST_MARKS") == "1"
 // default memdoorllm resolves at start (memdoorllm.Open).
 func SetHostMarks(on bool) { hostMarks = on }
 
+// HostMarks is whether marks made from now on go to host memory.
+func HostMarks() bool { return hostMarks }
+
 // at is the mark's conv tail and state on the device, made again from host
 // memory when it was kept there.
 func (m linearMark) at(b engine.Backend) (engine.Tensor, engine.Tensor) {
