@@ -453,7 +453,7 @@ func (e *Engine) StepChats(rs []Reply) {
 // calls it between two slices (stepBetween).
 func (e *Engine) stepChats(rs []Reply) {
 	for _, r := range rs {
-		if r.Done() {
+		if engine.GPUPipe && r.Done() {
 			// A step launched ahead (engine.GPUPipe), collected by another
 			// call, ended this reply: the caller finishes it, and settles its
 			// row, before the batch steps again. A step over the replies
