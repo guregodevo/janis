@@ -26,7 +26,17 @@ func NewMover(sw engine.Sweeper) *Mover { return &Mover{sw: sw} }
 func (m *Mover) Moved(old, kept []engine.Tensor) {
 	m.sw.Pin(kept...)
 	m.old, m.kept = append(m.old, old...), append(m.kept, kept...)
+	// Only what was copied counts toward MoveChunk, once: the rows of a
+	// layer each name the layer's one stack, and their marks, which stay.
+	counted := make(map[engine.Tensor]bool, len(old)+len(kept))
+	for _, t := range old {
+		counted[t] = true
+	}
 	for _, t := range kept {
+		if counted[t] {
+			continue
+		}
+		counted[t] = true
 		n := 1
 		for _, d := range t.Shape() {
 			n *= d
