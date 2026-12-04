@@ -111,25 +111,35 @@ var pinnedBudget = func() int64 {
 	return int64(mb) << 20
 }()
 
-// pinnedSlabSize is a slab of pinned memory: cudaMallocHost took 111 ms for
-// 256 MiB on an RTX 5090 host, so the slabs are made in the background.
+// pinnedSlabSize is a slab of pinned memory, made when the model opens
+// (PrepareHostCopies).
 const pinnedSlabSize = 256 << 20
 
 // copier queues copies to host memory on a backend instance of its own on
-// the same device (its own stream), each after an event recorded on the
-// compute stream, so the copy engine runs them beside the next prompt or
-// step. The device tensors they read are held (tensor.copying) until the
-// stream has run them; their pinned spans come from slabs made in the
-// background up to pinnedBudget.
+// the device (its own stream), each after an event recorded on the stream
+// of the backend that made the tensor, so the copy engine runs them beside
+// the next prompt or step. The device tensors they read are held
+// (tensor.copying) until the stream has run them; their pinned spans come
+// from slabs made when the model opens, up to pinnedBudget.
 type copier struct {
-	be       C.ggml_backend_t
-	ev       C.ggml_backend_event_t
-	reading  []*tensor // queued copies' sources, held until settle
-	pending  bool
-	mu       sync.Mutex // guards slabs (the background maker) and released (finalizers)
-	slabs    []*pinnedSlab
+	be C.ggml_backend_t
+	ev C.ggml_backend_event_t
+	// mu guards the queue, the slabs and their spans: backend instances of
+	// one device share the copier (copiers).
+	mu      sync.Mutex
+	reading []*tensor // queued copies' sources, held until settle
+	pending bool
+	slabs   []*pinnedSlab
+	// relMu guards released, which finalizers append to.
+	relMu    sync.Mutex
 	released []*pinnedSpan
 }
+
+// copiers is the copier of each device, made once (copierFor).
+var copiers = struct {
+	sync.Mutex
+	m map[C.ggml_backend_dev_t]*copier
+}{m: map[C.ggml_backend_dev_t]*copier{}}
 
 // maxHeldPerMark is the tensors one mark of the 27B copies (a conv and a
 // state for each of its 48 recurrent layers): the copier lets the sources
@@ -152,8 +162,8 @@ type pinnedSpan struct {
 	cp   *copier
 }
 
-// copier is the backend's copier, made the first time on CUDA (nil
-// elsewhere, or with MEMDOORLLM_PINNED_MB=0).
+// copier is the device's copier (copierFor), nil off CUDA or with
+// MEMDOORLLM_PINNED_MB=0.
 func (b *Backend) copier() *copier {
 	if b.cp != nil || b.cpOff {
 		return b.cp
@@ -162,40 +172,56 @@ func (b *Backend) copier() *copier {
 	if !b.IsCUDA() || pinnedBudget <= 0 {
 		return nil
 	}
-	buft := C.memdoorllm_host_buft(b.be)
-	dev := C.ggml_backend_get_device(b.be)
+	b.cp = copierFor(b.be)
+	return b.cp
+}
+
+// PrepareHostCopies makes the device's copier and its pinned memory now,
+// when the model opens: cudaMallocHost took 111 ms for 256 MiB on an RTX
+// 5090 host and holds up the device's other calls while it runs, so made
+// beside the first requests it slowed them (4 GiB: ~1.8 s).
+func (b *Backend) PrepareHostCopies() { b.copier() }
+
+// copierFor is the copier of be's device, made with its slabs the first
+// time: a backend instance of its own on the device (its own stream), an
+// event, and pinned memory up to pinnedBudget.
+func copierFor(be C.ggml_backend_t) *copier {
+	buft := C.memdoorllm_host_buft(be)
+	dev := C.ggml_backend_get_device(be)
 	if buft == nil || dev == nil {
 		return nil
 	}
-	be := C.ggml_backend_dev_init(dev, nil)
+	copiers.Lock()
+	defer copiers.Unlock()
+	if cp, ok := copiers.m[dev]; ok {
+		return cp
+	}
+	cbe := C.ggml_backend_dev_init(dev, nil)
 	ev := C.ggml_backend_event_new(dev)
-	if be == nil || ev == nil {
+	if cbe == nil || ev == nil {
 		return nil
 	}
-	cp := &copier{be: be, ev: ev}
-	go func() {
-		for made := int64(0); made+pinnedSlabSize <= pinnedBudget; made += pinnedSlabSize {
-			buf := C.ggml_backend_buft_alloc_buffer(buft, C.size_t(pinnedSlabSize))
-			if buf == nil {
-				return
-			}
-			s := &pinnedSlab{base: C.ggml_backend_buffer_get_base(buf), free: []pinnedRange{{0, pinnedSlabSize}}}
-			cp.mu.Lock()
-			cp.slabs = append(cp.slabs, s)
-			cp.mu.Unlock()
+	cp := &copier{be: cbe, ev: ev}
+	for made := int64(0); made+pinnedSlabSize <= pinnedBudget; made += pinnedSlabSize {
+		buf := C.ggml_backend_buft_alloc_buffer(buft, C.size_t(pinnedSlabSize))
+		if buf == nil {
+			break
 		}
-	}()
-	b.cp = cp
+		cp.slabs = append(cp.slabs, &pinnedSlab{base: C.ggml_backend_buffer_get_base(buf), free: []pinnedRange{{0, pinnedSlabSize}}})
+	}
+	copiers.m[dev] = cp
 	return cp
 }
 
 // queue queues x's copy into a pinned span and returns the span, or nil
 // when no span is free (the caller copies synchronously).
 func (cp *copier) queue(b *Backend, x *tensor) *pinnedSpan {
+	cp.mu.Lock()
+	defer cp.mu.Unlock()
 	if len(cp.reading) >= 2*maxHeldPerMark {
 		// Two marks' copies queued: those of the one before have run by
 		// now, and their sources may go.
-		cp.settle()
+		cp.settleLocked()
 	}
 	n := int(C.ggml_nbytes(x.t))
 	sp := cp.alloc(n)
@@ -216,7 +242,17 @@ func (cp *copier) queue(b *Backend, x *tensor) *pinnedSpan {
 // settle waits for the queued copies, then lets their sources go: a
 // source freed meanwhile is freed now.
 func (cp *copier) settle() {
-	if cp == nil || !cp.pending {
+	if cp == nil {
+		return
+	}
+	cp.mu.Lock()
+	defer cp.mu.Unlock()
+	cp.settleLocked()
+}
+
+// settleLocked is settle with cp.mu held.
+func (cp *copier) settleLocked() {
+	if !cp.pending {
 		return
 	}
 	C.ggml_backend_synchronize(cp.be)
@@ -242,21 +278,18 @@ func (cp *copier) alloc(n int) *pinnedSpan {
 	if n <= 0 || n > pinnedSlabSize {
 		return nil
 	}
-	cp.mu.Lock()
+	cp.relMu.Lock()
 	rel := cp.released
 	cp.released = nil
-	cp.mu.Unlock()
+	cp.relMu.Unlock()
 	if len(rel) > 0 {
-		cp.settle()
+		cp.settleLocked()
 		for _, sp := range rel {
 			sp.slab.give(sp.off, sp.n16)
 		}
 	}
 	n16 := (n + 15) &^ 15
-	cp.mu.Lock()
-	slabs := cp.slabs
-	cp.mu.Unlock()
-	for _, s := range slabs {
+	for _, s := range cp.slabs {
 		if off, ok := s.take(n16); ok {
 			return &pinnedSpan{slab: s, off: off, n16: n16, n: n, ptr: unsafe.Add(s.base, off), cp: cp}
 		}
@@ -298,7 +331,7 @@ func (s *pinnedSlab) give(off, n int) {
 // release gives the span back, from a finalizer: queued, and returned to
 // its slab at the next alloc on the engine's thread.
 func (sp *pinnedSpan) release() {
-	sp.cp.mu.Lock()
+	sp.cp.relMu.Lock()
 	sp.cp.released = append(sp.cp.released, sp)
-	sp.cp.mu.Unlock()
+	sp.cp.relMu.Unlock()
 }

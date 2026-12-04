@@ -190,6 +190,11 @@ func Open(modelDir string) (*Engine, error) {
 	resolveStreams(b, a, modelDir)
 	resolveTokenBudget(b, a, cfg, modelDir)
 	resolveFastPaths(b, a, cfg.ModelType)
+	if qwen35.HostMarks() {
+		if p, ok := b.(interface{ PrepareHostCopies() }); ok {
+			p.PrepareHostCopies() // pinned memory for the marks' copies, before any request (finding 117)
+		}
+	}
 
 	st, err := safetensors.OpenModel(modelDir)
 	if err != nil {
