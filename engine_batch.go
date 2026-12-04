@@ -122,6 +122,13 @@ func (c *chatGen) Done() bool { return c.pend == nil && (c.g == nil || c.g.Done(
 // ~404 -> ~166 ms, the prompt 404 -> 591 ms, the two together 16% sooner).
 var asyncPrompt = envvar.Getenv("MEMDOORLLM_ASYNC_PROMPT") == "1"
 
+// asyncPromptFirst (MEMDOORLLM_ASYNC_PROMPT_PRIORITY, default on) makes the
+// second backend's stream the device's highest priority: the prompt's
+// kernels go first, the steps' fill the gaps. Off, the two share the GPU
+// evenly and a new request's first token waits longer (staggered first
+// token p50 0.54 -> 0.70 s, a stream's longest gap 0.49 -> 0.24 s).
+var asyncPromptFirst = envvar.Getenv("MEMDOORLLM_ASYNC_PROMPT_PRIORITY") != "0"
+
 // asyncOn is whether this prompt is read on the second backend.
 func (e *Engine) asyncOn() bool {
 	if !asyncPrompt || e.q35 == nil || !e.moveRowsOn() || e.fixedRowsOn() || beginLate || prefillSlice > 0 || ggmlBackend == nil {
@@ -132,6 +139,9 @@ func (e *Engine) asyncOn() bool {
 	}
 	if e.bk2 == nil {
 		e.bk2 = ggmlBackend()
+		if hp, ok := e.bk2.(interface{ HighPriority() bool }); ok && asyncPromptFirst {
+			hp.HighPriority()
+		}
 	}
 	return true
 }
