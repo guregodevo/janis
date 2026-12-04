@@ -45,6 +45,9 @@ func TestRepliesDrawnOnTheDeviceAreTheRepliesDrawnOnTheHost(t *testing.T) {
 			defer func() { engine.GPUPipe = old }()
 			before := ggml.SampledSteps()
 			e := batchEngine(t, len(prompts))
+			// Every matmul on MMQ: the replies end one by one, and ggml picks
+			// a kernel by the rows (TestTwentyReplies…).
+			defer ggml.SetMMQOnly(ggml.SetMMQOnly(true))
 			out[a.name] = decodeTogether(t, e, prompts, opts)
 			steps[a.name] = ggml.SampledSteps() - before
 			// A session holds in its caches its tokens, or all but the
