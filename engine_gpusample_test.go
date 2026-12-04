@@ -67,9 +67,7 @@ func compareLaunched(t *testing.T, prompts [][]Message, opts Options) {
 		sample, pipe bool
 	}{{"host", false, false}, {"device", true, false}, {"launched ahead", true, true}}
 	out := map[string][]string{}
-	differ := map[string][]int{}
 	steps := map[string]int{}
-	var e *Engine
 	for _, a := range arms {
 		t.Run(a.name, func(t *testing.T) {
 			defer ggml.SetGPUSample(ggml.SetGPUSample(a.sample))
@@ -77,9 +75,13 @@ func compareLaunched(t *testing.T, prompts [][]Message, opts Options) {
 			engine.GPUPipe = a.pipe
 			defer func() { engine.GPUPipe = old }()
 			before := ggml.SampledSteps()
-			e = batchEngine(t, len(prompts))
-			out[a.name], differ[a.name] = decodeTogetherAt(t, e, prompts, opts)
+			e := batchEngine(t, len(prompts))
+			var differ []int
+			out[a.name], differ = decodeTogetherAt(t, e, prompts, opts)
 			steps[a.name] = ggml.SampledSteps() - before
+			if a.pipe {
+				checkParting(t, e, out["host"], out[a.name], differ)
+			}
 			// A session holds in its caches its tokens, or all but the
 			// last when no step read it: never more.
 			for i, s := range e.slots {
@@ -92,17 +94,27 @@ func compareLaunched(t *testing.T, prompts [][]Message, opts Options) {
 			}
 		})
 	}
-	host := out["host"]
 	for _, a := range arms[1:] {
 		if steps[a.name] == 0 {
 			t.Fatalf("%s: no step drew on the device: the patch is not in, or the steps were not replayed", a.name)
 		}
 	}
-	for i, want := range host {
+	for i, want := range out["host"] {
 		if got := out["device"][i]; got != want {
 			t.Errorf("prompt %d: drawn on the device %q, on the host %q", i, got, want)
 		}
-		got := out["launched ahead"][i]
+	}
+}
+
+// checkParting checks each reply launched ahead against the host's: equal,
+// or parting no earlier than its first token drawn by a step whose rows
+// differed (differ, -1 for none), one token earlier allowed for where the
+// parting byte falls in the tokens. e is the engine that decoded them: its
+// tokenizer counts the tokens.
+func checkParting(t *testing.T, e *Engine, host, launched []string, differ []int) {
+	t.Helper()
+	for i, want := range host {
+		got := launched[i]
 		if got == want {
 			continue
 		}
@@ -110,7 +122,7 @@ func compareLaunched(t *testing.T, prompts [][]Message, opts Options) {
 		for at < len(got) && at < len(want) && got[at] == want[at] {
 			at++
 		}
-		tok, from := len(e.tok.Encode(want[:at])), differ["launched ahead"][i]
+		tok, from := len(e.tok.Encode(want[:at])), differ[i]
 		t.Logf("launched ahead, prompt %d parts at token %d; its rows first differed at token %d", i, tok, from)
 		if from < 0 || tok < from-1 {
 			t.Errorf("launched ahead, prompt %d parts at token %d, before a step's rows differed (%d): %q / %q", i, tok, from,
