@@ -487,6 +487,14 @@ func (e *Engine) beginAsync(slot int, ids []int32, maxTok int, p qwen.SamplePara
 			if r := recover(); r != nil {
 				pb.failed = r
 			}
+			// What the prompt made is the engine's backend's from here,
+			// before another prompt reads on this one: the second backend
+			// only ever tracks the prompt it reads, which the engine's
+			// thread never touches, and only that thread pins and frees
+			// the rest.
+			if h, ok := bk2.(interface{ HandOver(engine.Backend) }); ok {
+				h.HandOver(e.bk)
+			}
 		}()
 		pb.g = s.Begin(bk2, ids, maxTok, p)
 	}()
@@ -509,14 +517,6 @@ func (e *Engine) joinPending(c *chatGen) {
 		return
 	}
 	c.g = pb.g
-	// The prompt's caches, and whatever else the second backend holds, are
-	// the engine's backend's from here: only this thread pins and frees
-	// them. No other prompt reads on the second backend meanwhile.
-	e.bk2Mu.Lock()
-	if h, ok := e.bk2.(interface{ HandOver(engine.Backend) }); ok {
-		h.HandOver(e.bk)
-	}
-	e.bk2Mu.Unlock()
 }
 
 // beginSlotOrNoRoom is beginSlot, or ErrNoRoom when the device had no room

@@ -53,6 +53,7 @@ import "C"
 import (
 	"github.com/guregodevo/memdoorllm/envvar"
 	"math"
+	"sync/atomic"
 
 	"github.com/guregodevo/memdoorllm/engine"
 )
@@ -157,15 +158,15 @@ func (b *Backend) GatedDeltaPrompt(whole, tail, newTail, w engine.Tensor, offA, 
 		gdnTiled(r, S)
 		return r
 	})
-	gdnFused++
+	gdnFused.Add(1)
 	return b.Reshape(b.Slice(res, 0, 0, S), 1, S, Hv, D), b.Reshape(b.Slice(res, 0, S, rows), 1, Hv, D, D), true
 }
 
 // gdnFused counts the fused decode ops built: for tests.
-var gdnFused int
+var gdnFused atomic.Int64
 
 // GDNFused is how many fused decode ops have been built since the start.
-func GDNFused() int { return gdnFused }
+func GDNFused() int { return int(gdnFused.Load()) }
 
 // GDNFuses reports whether this backend runs the fused decode ops (its
 // ggml has the patch), whatever MEMDOORLLM_GGML_GDN_FUSE says: for tests.
@@ -211,7 +212,7 @@ func (b *Backend) GatedDeltaDecode(conv, whole engine.Tensor, offA, offB int, dt
 		tc.dt != engine.F32 || tx.dt != engine.F32 || td.dt != engine.F32 || tn.dt != engine.F32 || ts.shape[0] < B {
 		return nil, nil, false
 	}
-	gdnFused++
+	gdnFused.Add(1)
 	per := 2*Hv*D + 2*Hv
 	prepIn := []*tensor{tc, tx, td, tn}
 	if to != nil {
@@ -287,7 +288,7 @@ func (b *Backend) GatedDeltaOutput(y, whole engine.Tensor, offZ int, w engine.Te
 		ty.dt != engine.F32 || tx.dt != engine.F32 || tw.dt != engine.F32 {
 		return nil
 	}
-	gdnFused++
+	gdnFused.Add(1)
 	return b.op(engine.F32, []int{1, B, Hv, D}, []*tensor{ty, tx, tw}, func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor {
 		y3 := C.ggml_reshape_3d(ctx, contig(ctx, ty.t), C.int64_t(D), C.int64_t(Hv), C.int64_t(B))
 		x2 := C.ggml_reshape_2d(ctx, contig(ctx, tx.t), C.int64_t(inner), C.int64_t(B))
