@@ -131,6 +131,12 @@ func TestAReportSurvivesTheEndpointDownAndARestart(t *testing.T) {
 	first.mu.Lock()
 	first.pending = nil
 	first.mu.Unlock()
+	// The first reporter's loop may hold the two reports it read before
+	// they were taken from it: it is left the time of a few retries, with
+	// the endpoint still down, to fail them, find nothing and wait. Brought
+	// up at once, the endpoint took one of them twice and the test waited
+	// for three reports forever (CI, 2026-12-05).
+	time.Sleep(10 * first.retry)
 	again, err := NewReporter(endpoint.URL, in.secret, spool, t.Logf)
 	if err != nil {
 		t.Fatal(err)
