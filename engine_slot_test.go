@@ -3,6 +3,7 @@ package llm
 import (
 	"testing"
 
+	"github.com/guregodevo/memdoorllm/engine"
 	"github.com/guregodevo/memdoorllm/qwen"
 )
 
@@ -76,5 +77,57 @@ func TestWithNoEmptySlotTheLeastRecentlyUsedGoes(t *testing.T) {
 	e.slotBusy[1] = true
 	if got := e.pickSlot(b); got != -1 {
 		t.Fatalf("every slot busy: %d, want -1", got)
+	}
+}
+
+type heldTensor []int
+
+func (h *heldTensor) Shape() []int { return *h }
+
+// oneCache is a cache of one tensor, a row of a stack or its own.
+type oneCache struct {
+	t    *heldTensor
+	lent bool
+}
+
+func (c *oneCache) Len() int                     { return 1 }
+func (c *oneCache) CanTruncate(int) bool         { return true }
+func (c *oneCache) Truncate(engine.Backend, int) {}
+func (c *oneCache) Mark()                        {}
+func (c *oneCache) Forget(int)                   {}
+func (c *oneCache) Tensors() []engine.Tensor     { return []engine.Tensor{c.t} }
+func (c *oneCache) Lent() bool                   { return c.lent }
+
+// A backend out of room is given the least recently used conversation that
+// waits for its next call: not a reply decoding, not the slot a prompt is
+// read on, not a conversation whose caches are rows of a stack. With none
+// left it is given nothing, and the allocation fails as before.
+func TestABackendOutOfRoomIsGivenTheLeastRecentlyUsedWaitingConversation(t *testing.T) {
+	e := slotsOf([][]int32{seq(0, 10), seq(100, 10), seq(200, 10), seq(300, 10), seq(400, 10)}, []int{5, 5, 5, 5, 5})
+	held := make([]*heldTensor, len(e.slots))
+	for i, s := range e.slots {
+		held[i] = &heldTensor{i}
+		s.Caches = []qwen.LayerCache{&oneCache{t: held[i], lent: i == 1}}
+	}
+	e.slotUsed = []int{1, 2, 3, 4, 5}
+	e.slotBusy[0] = true // the oldest decodes
+	e.beginning = 2      // a prompt is read on the third
+	// Slot 1 is a row of a stack: slot 3 goes, then slot 4, then nothing.
+	for _, want := range []int{3, 4} {
+		ts := e.giveUpWaiting()
+		if len(ts) != 1 || ts[0] != engine.Tensor(held[want]) {
+			t.Fatalf("given %v, want the caches of slot %d", ts, want)
+		}
+		if e.slots[want].Caches != nil || len(e.slots[want].IDs) != 0 || e.slotFirst[want] != 0 {
+			t.Fatalf("slot %d still holds its conversation", want)
+		}
+	}
+	if ts := e.giveUpWaiting(); ts != nil {
+		t.Fatalf("given %v with no conversation left to give", ts)
+	}
+	for _, i := range []int{0, 1, 2} {
+		if e.slots[i].Caches == nil || len(e.slots[i].IDs) != 10 {
+			t.Errorf("slot %d lost its conversation", i)
+		}
 	}
 }

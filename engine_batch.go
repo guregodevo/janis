@@ -164,6 +164,10 @@ func (e *Engine) slotSessions() {
 	e.slotTokens = make([]int, n)
 	e.slotUsed = make([]int, n)
 	e.slotFirst = make([]int, n)
+	e.beginning = -1
+	if rm, ok := e.bk.(engine.RoomMaker); ok {
+		rm.OnNoRoom(e.giveUpWaiting)
+	}
 	newSession := e.newSlotSession()
 	e.slots[0] = e.session
 	if e.ink2 != nil && (e.vision != nil || e.session.Speculator != nil) {
@@ -311,6 +315,45 @@ func (e *Engine) pickSlot(ids []int32) int {
 	return other
 }
 
+// giveUpWaiting gives the backend, out of room in the middle of an
+// allocation, the caches of the least recently used conversation that waits
+// for its next call (engine.RoomMaker); none when no conversation waits.
+// That conversation is read again at its next call. Without it a step that
+// found no room failed every reply and dropped every conversation: 8
+// agents' conversations of 10k to 25k tokens fill an RTX 5090 beside the
+// replies the token budget lets in, which counts the replies decoding and
+// not the conversations waiting (2026-12-05). Called by the backend, inside
+// one of its calls: it calls nothing of the backend.
+func (e *Engine) giveUpWaiting() []engine.Tensor {
+	kept := map[int]bool{} // caches that are rows of a stack: left as they are
+	for {
+		lru := -1
+		for i, s := range e.slots {
+			if e.slotBusy[i] || i == e.beginning || kept[i] || s == nil || s.Caches == nil {
+				continue
+			}
+			if lru < 0 || e.slotUsed[i] < e.slotUsed[lru] {
+				lru = i
+			}
+		}
+		if lru < 0 {
+			return nil
+		}
+		tokens := len(e.slots[lru].IDs)
+		ts := e.slots[lru].GiveUp()
+		if ts == nil {
+			kept[lru] = true
+			continue
+		}
+		e.slotFirst[lru] = 0
+		if e.slotStats != nil {
+			e.slotStats.dropped++
+		}
+		log.Printf("memdoorllm: no room on the device: the conversation waiting on slot %d (%d tokens) is dropped, and read again at its next call", lru, tokens)
+		return ts
+	}
+}
+
 // sameConversation is whether a prompt that shares n tokens with slot i is
 // the conversation the slot holds, further on or cut back (its next turn, a
 // reply made again, an edited or rewound turn): it shares the prompt that
@@ -354,6 +397,8 @@ func (e *Engine) BeginChat(msgs []Message, opts Options, onDelta func(string)) (
 		return nil, ErrNoSlot
 	}
 	began := !e.sameConversation(slot, sharedPrefix(e.slots[slot].IDs, ids))
+	e.beginning = slot
+	defer func() { e.beginning = -1 }()
 	need := len(ids) + maxTok
 	if held := e.tokensHeld(); tokenBudget > 0 && held > 0 && held+need > tokenBudget {
 		// Beside the replies decoding, this one's tokens would pass what

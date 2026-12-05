@@ -192,12 +192,13 @@ type Backend struct {
 	// ops (scripts/ggml-patches/gdn-decode.py).
 	gdnFuseOnce      sync.Once
 	gdnFusePatched   bool
-	gdnFuseHolds     bool // the patch takes the rows on and held (memdoorllm_gdn_decode_v2)
-	gdnPromptPatched bool // scripts/ggml-patches/gdn-prompt.py is in
-	gdnMMAPatched    bool // scripts/ggml-patches/gdn-mma.py is in
-	samplePatched    bool // scripts/ggml-patches/sample.py is in
-	rowsHeld         int  // WriteRowsTogether: row writes wait for one flush
-	convSkips        bool // the patch skips rows (memdoorllm_conv_update_v2)
+	gdnFuseHolds     bool                   // the patch takes the rows on and held (memdoorllm_gdn_decode_v2)
+	gdnPromptPatched bool                   // scripts/ggml-patches/gdn-prompt.py is in
+	gdnMMAPatched    bool                   // scripts/ggml-patches/gdn-mma.py is in
+	samplePatched    bool                   // scripts/ggml-patches/sample.py is in
+	rowsHeld         int                    // WriteRowsTogether: row writes wait for one flush
+	noRoom           func() []engine.Tensor // OnNoRoom
+	convSkips        bool                   // the patch skips rows (memdoorllm_conv_update_v2)
 	gdnInPlaceOK     bool
 	// kvQ8 is MEMDOORLLM_KV=q8_0, read at New: the caches that can be are Q8_0
 	// (cacheType).
@@ -780,7 +781,7 @@ func (b *Backend) newFrom(dt engine.DType, shape []int, raw unsafe.Pointer, size
 	ctx := C.memdoorllm_ctx(ctxMem)
 	n := ne(shape)
 	t := C.memdoorllm_new(ctx, ggmlType(dt), n[0], n[1], n[2], n[3])
-	buf := C.ggml_backend_alloc_ctx_tensors(ctx, b.be)
+	buf := b.allocCtx(ctx)
 	if buf == nil {
 		C.ggml_free(ctx)
 		panic(fmt.Sprintf("ggml: no room on the device for a leaf of %v", shape))
@@ -1153,11 +1154,16 @@ func (b *Backend) flushLocked() {
 		fmt.Fprintf(os.Stderr, "ggml: no room for a batch of %d results: %.1f MiB free after a reclaim, %.1f before\n",
 			len(pending), float64(b.devFree())/(1<<20), float64(before)/(1<<20))
 	}
-	if !allocGraph(galloc, g) {
+	for !allocGraph(galloc, g) {
+		C.ggml_gallocr_free(galloc)
+		if b.moreRoom() {
+			// A waiting conversation was given up for the room (OnNoRoom).
+			galloc = C.ggml_gallocr_new(b.buft)
+			continue
+		}
 		// Out of device memory. Computing the graph over unallocated
 		// tensors was a SIGSEGV that took the server down; the server
 		// recovers the panic and answers the next request.
-		C.ggml_gallocr_free(galloc)
 		C.ggml_free(ctx)
 		panic(fmt.Sprintf("ggml: no room on the device for a batch of %d results, %d of them held (%.1f MiB without reuse)", len(pending), len(live), float64(total)/(1<<20)))
 	}
@@ -1331,6 +1337,42 @@ func (b *Backend) reclaim() {
 	memMu.Lock()
 	drainOwned(b.buft)
 	memMu.Unlock()
+}
+
+// OnNoRoom sets what gives up tensors when an allocation finds no room
+// (engine.RoomMaker).
+func (b *Backend) OnNoRoom(f func() []engine.Tensor) { b.noRoom = f }
+
+// moreRoom frees what OnNoRoom's function gives up, and the buffers kept
+// for reuse with it; false when it gives nothing.
+func (b *Backend) moreRoom() bool {
+	if b.noRoom == nil {
+		return false
+	}
+	ts := b.noRoom()
+	if len(ts) == 0 {
+		return false
+	}
+	for _, t := range ts {
+		if x, ok := t.(*tensor); ok && x != nil {
+			x.pin = false
+			x.free()
+		}
+	}
+	memMu.Lock()
+	drainOwned(b.buft)
+	memMu.Unlock()
+	return true
+}
+
+// allocCtx allocates ctx's tensors on the device, again after each thing
+// OnNoRoom's function gives up; nil when there is still no room.
+func (b *Backend) allocCtx(ctx *C.struct_ggml_context) C.ggml_backend_buffer_t {
+	buf := C.ggml_backend_alloc_ctx_tensors(ctx, b.be)
+	for buf == nil && b.moreRoom() {
+		buf = C.ggml_backend_alloc_ctx_tensors(ctx, b.be)
+	}
+	return buf
 }
 
 // failAllocs is how many graph layouts fail as on a full device: for tests.
@@ -2050,7 +2092,7 @@ func (b *Backend) newCacheBufferSpare(shape []int, axis int, vt bool, off, spare
 		cne[0], cne[1] = cne[1], cne[0]
 	}
 	base := C.memdoorllm_new(ctx, typ, cne[0], cne[1], cne[2], cne[3])
-	buf := C.ggml_backend_alloc_ctx_tensors(ctx, b.be)
+	buf := b.allocCtx(ctx)
 	if buf == nil {
 		C.ggml_free(ctx)
 		panic("ggml: no room on the device for the cache")
@@ -2072,7 +2114,7 @@ func (b *Backend) poolBuffer(shape []int, vt bool, typ C.enum_ggml_type) *tensor
 		cne[0], cne[1] = cne[1], cne[0]
 	}
 	base := C.memdoorllm_new(ctx, typ, cne[0], cne[1], cne[2], cne[3])
-	buf := C.ggml_backend_alloc_ctx_tensors(ctx, b.be)
+	buf := b.allocCtx(ctx)
 	if buf == nil {
 		C.ggml_free(ctx)
 		panic("ggml: no room on the device for a key and value pool")

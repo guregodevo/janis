@@ -249,6 +249,16 @@ type HeldStep interface {
 	RunRowsOn(toks []int32, offsets []int, on []bool) []float32
 }
 
+// RoomMaker is a backend that asks for room before it fails an allocation.
+// f gives up tensors nothing needs more than the allocation (the caches of a
+// conversation that waits for its next call) and the backend frees them and
+// tries again; f returns none when it has nothing to give, and the
+// allocation fails as before. f is called in the middle of a backend call
+// and must call nothing of the backend.
+type RoomMaker interface {
+	OnNoRoom(f func() []Tensor)
+}
+
 // RowWriter is a backend that writes into a row of a tensor in place: a
 // conversation joining a batch's stack at its row.
 type RowWriter interface {

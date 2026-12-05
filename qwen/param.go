@@ -29,3 +29,30 @@ func (s *Session) Reset(b engine.Backend) {
 	}
 	s.IDs, s.Caches, s.marks, s.uses = nil, nil, nil, 0
 }
+
+// GiveUp drops the conversation and returns the tensors its caches held, for
+// a backend out of room to free (engine.RoomMaker). Unlike Reset it calls
+// nothing of the backend, which is in the middle of an allocation. It gives
+// nothing, and keeps the conversation, when the session holds none or a
+// cache of its is a row of a batch's stack or pool.
+func (s *Session) GiveUp() []engine.Tensor {
+	if s.Caches == nil {
+		return nil
+	}
+	for _, c := range s.Caches {
+		if c == nil {
+			continue
+		}
+		if l, ok := c.(interface{ Lent() bool }); ok && l.Lent() {
+			return nil
+		}
+		if kv, ok := c.(*KVCache); ok {
+			if p, _ := kv.Lent(); p != nil {
+				return nil
+			}
+		}
+	}
+	ts := cacheTensors(s.Caches)
+	s.IDs, s.Caches, s.marks, s.uses = nil, nil, nil, 0
+	return ts
+}
