@@ -222,3 +222,45 @@ func TestAWaitingConversationIsMovedToHostMemoryForRoom(t *testing.T) {
 		t.Errorf("slot 1 after Unpark: parked %v, tensors %v", e.slots[1].Parked(), e.slots[1].Caches[0].Tensors())
 	}
 }
+
+// failingSweeper is a Sweeper whose first sweeps find no room (or fail
+// another way).
+type failingSweeper struct {
+	sweepCounter
+	fail []any // what each sweep panics with, nil for none
+}
+
+type sweepCounter struct{ sweeps int }
+
+func (s *sweepCounter) PinAll()                {}
+func (s *sweepCounter) Pin(...engine.Tensor)   {}
+func (s *sweepCounter) Unpin(...engine.Tensor) {}
+
+func (s *failingSweeper) Sweep() {
+	s.sweeps++
+	if s.sweeps <= len(s.fail) && s.fail[s.sweeps-1] != nil {
+		panic(s.fail[s.sweeps-1])
+	}
+}
+
+// After a prompt found no room the sweep computes what the prompt recorded,
+// and may find no room again: it is made once more, with nothing left to
+// compute. A failure of another kind is not hidden.
+func TestTheSweepAfterAPromptWithNoRoomIsMadeAgainWhenItFindsNoRoomToo(t *testing.T) {
+	ok := &failingSweeper{}
+	sweepAfterNoRoom(ok)
+	if ok.sweeps != 1 {
+		t.Errorf("a sweep with room: %d sweeps, want 1", ok.sweeps)
+	}
+	full := &failingSweeper{fail: []any{"ggml: no room on the device for a batch of 1235 results, 0 of them held (9093.8 MiB without reuse)"}}
+	sweepAfterNoRoom(full)
+	if full.sweeps != 2 {
+		t.Errorf("a sweep with no room: %d sweeps, want 2", full.sweeps)
+	}
+	defer func() {
+		if r := recover(); r != "ggml: compute failed (3)" {
+			t.Errorf("another failure: recovered %v, want it to go on up", r)
+		}
+	}()
+	sweepAfterNoRoom(&failingSweeper{fail: []any{"ggml: compute failed (3)"}})
+}
