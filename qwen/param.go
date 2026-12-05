@@ -84,6 +84,10 @@ func (s *Session) ForkFrom(b engine.Backend, src *Session, prefix []int32) bool 
 	return true
 }
 
+// Lent is whether one of the session's caches is a row of a batch's stack or
+// pool.
+func (s *Session) Lent() bool { return lentAny(s.Caches) }
+
 // lentAny is whether a cache is a row of a batch's stack or pool.
 func lentAny(caches []LayerCache) bool {
 	for _, c := range caches {

@@ -34,14 +34,45 @@ var fixedRows = envvar.Getenv("MEMDOORLLM_FIXED_ROWS") == "1"
 // RTX 5090, 0.54 s at an arrival against vLLM's 0.17, which reads prompt
 // chunks in the forwards that decode (r61). Fixed rows keep the batch's
 // stacks and its recorded step while a slot is prefilled, which is what a
-// step between slices needs. 0, unset: the prompt in one piece.
+// step between slices needs; moving rows keep them when the slot is no row
+// of the batch (keepsStepFor), and there N caps the chunk the backend
+// chose. 0, unset: the prompt in one piece.
 var prefillSlice = envInt("MEMDOORLLM_PREFILL_SLICE", 0)
 
+// slicesOn: on moving rows a prompt is read in slices of at most
+// prefillSlice tokens with a step of the replies decoding between them.
+func (e *Engine) slicesOn() bool {
+	return prefillSlice > 0 && e.q35 != nil && e.moveRowsOn()
+}
+
+// keepsStepFor: the batch's recorded step stays while slot reads a prompt
+// in slices (slicesOn), so that a step between two slices is the step
+// replayed, ~20 ms at 20 rows of the 27B, not a step run plain and recorded
+// again, ~120 ms (finding 113: the first token 0.12 s later, a burst 4.5%
+// lower). Only when slot is no row of the batch and none of its caches is a
+// row of a stack; else the step is settled as before.
+func (e *Engine) keepsStepFor(slot int) bool {
+	return e.slicesOn() && e.slotStep != nil && !slices.Contains(e.slotStep, slot) && !e.slots[slot].Lent()
+}
+
 // stepBetween decodes one token of the replies of the last StepChats that
-// are not done, between two slices of a prompt (prefillSlice).
+// are not done, between two slices of a prompt (prefillSlice). On moving
+// rows it steps nothing while one of them is done and not finished: its row
+// is in the batch's stacks until the server finishes it, and a step of the
+// others alone rebuilt the stacks without it (finding 113: "a reused slot's
+// row read past a stack rebuilt smaller between slices").
 func (e *Engine) stepBetween() {
 	var live []Reply
 	for _, r := range e.stepReplies {
+		c, isChat := r.(*chatGen)
+		if isChat && !e.fixedRowsOn() {
+			if !e.slotBusy[c.slot] {
+				continue // finished since the last step
+			}
+			if r.Done() {
+				return
+			}
+		}
 		if !r.Done() {
 			live = append(live, r)
 		}
@@ -51,6 +82,9 @@ func (e *Engine) stepBetween() {
 	}
 	t := time.Now()
 	e.stepChats(live)
+	// A step launched ahead (engine.GPUPipe) is collected before the prompt
+	// goes on: nothing but StepChats runs beside a step in flight.
+	e.drainSteps()
 	e.stepsBetween += time.Since(t)
 }
 
@@ -597,8 +631,10 @@ func (e *Engine) beginSlot(slot int, ids []int32, maxTok int, p qwen.SampleParam
 		qwen.Reclaim(e.bk, e.slots, slot) // the prefill uses the slot alone
 		e.slotStats.add("reclaim", time.Since(t))
 	} else if e.moveRowsOn() {
-		e.settleStep(slot) // the prefill uses the slot alone; the others stay stacked
-		e.slotStats.add("settle", time.Since(t))
+		if !e.keepsStepFor(slot) {
+			e.settleStep(slot) // the prefill uses the slot alone; the others stay stacked
+			e.slotStats.add("settle", time.Since(t))
+		}
 	} else {
 		e.settleSlots() // the prefill uses the slot alone
 		e.slotStats.add("settle", time.Since(t))
@@ -630,6 +666,16 @@ func (e *Engine) beginSlot(slot int, ids []int32, maxTok int, p qwen.SampleParam
 			defer func() { s.PrefillChunk, s.BetweenChunks = chunk, between }()
 		}
 		g = s.BeginLate(e.bk, ids, maxTok, p) // the last token in the next step
+	} else if s := e.slots[slot]; e.slicesOn() {
+		maxChunk, between := s.MaxChunk, s.BetweenChunks
+		s.MaxChunk, s.BetweenChunks = prefillSlice, e.stepBetween
+		e.stepsBetween = 0
+		g = s.Begin(e.bk, ids, maxTok, p)
+		s.MaxChunk, s.BetweenChunks = maxChunk, between
+		// One more token for the replies decoding before this one joins
+		// them: the join and the step after it then make a gap of their
+		// own, not one with the prompt's last slice.
+		e.stepBetween()
 	} else {
 		g = e.slots[slot].Begin(e.bk, ids, maxTok, p)
 	}

@@ -398,6 +398,74 @@ func TestMovingRowsRepliesThatJoinAndLeaveAreTheRepliesAlone(t *testing.T) {
 	joinAndLeave(t, 24, false)
 }
 
+// MOVING ROWS, A PROMPT READ IN SLICES WITH STEPS BETWEEN GIVES THE REPLIES
+// ALONE.
+//
+// MEMDOORLLM_PREFILL_SLICE on moving rows: a prompt is read 4 tokens at a time
+// and the reply decoding takes a step between two slices, on the batch's
+// recorded step, kept while the other slot reads. The join-and-leave
+// scenario: each text equals the one Chat gives alone, its prompt read in
+// the same slices.
+func TestMovingRowsAPromptReadInSlicesWithStepsBetweenGivesTheRepliesAlone(t *testing.T) {
+	moveRowsOn(t)
+	slice := prefillSlice
+	prefillSlice = 4
+	t.Cleanup(func() { prefillSlice = slice })
+	joinAndLeave(t, 24, false)
+}
+
+// MOVING ROWS, A REPLY THAT ENDS WHILE A PROMPT IS READ IN SLICES IS
+// FINISHED AFTER IT.
+//
+// A reply of 4 tokens decodes; a second prompt is read 4 tokens at a time,
+// and the steps between its slices end the first reply. The first reply's
+// row stays in the batch's stacks until the server finishes it, so no step
+// runs for the rest of the prompt. Both texts are the ones Chat gives alone.
+func TestMovingRowsAReplyThatEndsWhileAPromptIsReadInSlicesIsFinishedAfterIt(t *testing.T) {
+	moveRowsOn(t)
+	slice := prefillSlice
+	prefillSlice = 4
+	t.Cleanup(func() { prefillSlice = slice })
+	e := batchEngine(t, 3)
+	sameKernels(t)
+	short, long := Options{Temp: 0, MaxTokens: 4}, Options{Temp: 0, MaxTokens: 12}
+	a := userPrompt("Name three prime numbers.")
+	b := userPrompt("Write one sentence about the sea, and nothing else. Keep it under twenty words, and do not use the word blue.")
+	fresh := func() {
+		if e.slotDecoder != nil {
+			e.slotDecoder.Settle()
+		}
+		e.session, e.slots = e.q35.NewSession(), nil
+		e.session.PrefillChunk = prefillSlice
+	}
+	fresh()
+	aloneA := e.Chat(a, short)
+	fresh()
+	aloneB := e.Chat(b, long)
+	fresh()
+	ra, err := e.BeginChat(a, short, nil)
+	if err != nil || ra == nil {
+		t.Fatalf("BeginChat a: %v %v", ra, err)
+	}
+	e.StepChats([]Reply{ra})
+	rb, err := e.BeginChat(b, long, nil) // its slices' steps end a
+	if err != nil || rb == nil {
+		t.Fatalf("BeginChat b: %v %v", rb, err)
+	}
+	if !ra.Done() {
+		t.Fatalf("the first reply did not end while the second prompt was read: the test wants a longer prompt")
+	}
+	togetherA := e.FinishChat(ra)
+	live := []Reply{rb}
+	for !rb.Done() {
+		e.StepChats(live)
+	}
+	togetherB := e.FinishChat(rb)
+	if togetherA != aloneA || togetherB != aloneB {
+		t.Errorf("a %q, alone %q\nb %q, alone %q", togetherA, aloneA, togetherB, aloneB)
+	}
+}
+
 // MOVING ROWS, A ROW THAT FILLS ITS POOL IS POOLED AGAIN.
 //
 // MEMDOORLLM_MOVE_ROWS=1, replies 600 tokens long in pools with 256 tokens of
