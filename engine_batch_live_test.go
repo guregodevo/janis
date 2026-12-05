@@ -12,6 +12,7 @@ import (
 
 	"github.com/guregodevo/memdoorllm/engine"
 	"github.com/guregodevo/memdoorllm/hostfit"
+	"github.com/guregodevo/memdoorllm/qwen"
 )
 
 // batchEngine opens MEMDOORLLM_BATCH_MODEL (Qwen3.5-0.8B-MLX-4bit by default)
@@ -761,6 +762,85 @@ func TestAConversationGivenUpForRoomLeavesTheRepliesDecodingAsTheyWere(t *testin
 		t.Errorf("dropped: %d conversations on the device, %d in host memory, want 2 and 0", onDevice, inHost)
 	}
 	same("dropped", w, ra, rb, next)
+}
+
+// THE CONVERSATION A PROMPT STARTED FROM STAYS ON THE DEVICE WHILE THAT
+// PROMPT IS READ.
+//
+// Three conversations share a system prompt. The first two read it, the
+// first takes another turn, so the second, marked where the two part, is
+// the least recently used. The third starts from the second's mark, its
+// keys and values slices of the second's, and the backend's layouts fail as
+// on a full device while its prompt is read. The backend was given the
+// second, the least recently used waiting conversation, and freed what the
+// third's prompt had recorded and not computed: on an RTX 5090, 8 agents of
+// the 27B, "CUDA error: an illegal memory access" and the server gone
+// (2026-12-05). It is given the first instead: the second is still on the
+// device, and the third's reply is the one it gives with room.
+func TestTheConversationAPromptStartedFromStaysOnTheDeviceWhileThePromptIsRead(t *testing.T) {
+	e := batchEngine(t, 4)
+	fail, ok := e.bk.(interface{ FailAllocs(int) })
+	if !ok {
+		t.Skip("the backend's layouts cannot be failed")
+	}
+	if _, ok := e.bk.(engine.RoomMaker); !ok {
+		t.Skip("the backend asks nobody for room")
+	}
+	if _, ok := e.bk.(engine.HostKeeper); !ok {
+		t.Skip("the backend keeps no mark in host memory")
+	}
+	system := strings.Repeat("You are a careful assistant. Answer briefly, in one short line, and never explain. ", 30)
+	conv := func(user string) []Message {
+		return []Message{{Role: "system", Content: system}, {Role: "user", Content: user}}
+	}
+	opts := Options{Temp: 0, MaxTokens: 16}
+	was := forkPrefix
+	forkPrefix = true
+	t.Cleanup(func() { forkPrefix = was })
+	run := func(failing bool) (third string, forked int, second *qwen.Session) {
+		e.ResetSessions()
+		e.forked = 0
+		first := conv("Name three prime numbers.")
+		a := decodeTogether(t, e, [][]Message{first}, opts)[0]
+		held := map[*qwen.Session]bool{}
+		for _, s := range e.slots {
+			held[s] = s != nil && s.Caches != nil
+		}
+		decodeTogether(t, e, [][]Message{conv("Name three colours of the rainbow.")}, opts)
+		for _, s := range e.slots {
+			if s != nil && s.Caches != nil && !held[s] {
+				second = s
+			}
+		}
+		decodeTogether(t, e, [][]Message{append(first, Message{Role: "assistant", Content: a}, Message{Role: "user", Content: "Name three more."})}, opts)
+		if failing {
+			fail.FailAllocs(2) // the layout, and the layout after the reclaim
+		}
+		r, err := e.BeginChat(conv("Name three days of the week."), opts, nil)
+		fail.FailAllocs(0)
+		if err != nil || r == nil {
+			t.Fatalf("BeginChat of the third (failing: %v): %v %v", failing, r, err)
+		}
+		live := []Reply{r}
+		for !r.Done() {
+			e.StepChats(live)
+		}
+		return e.FinishChat(r), e.forked, second
+	}
+	want, forked, _ := run(false)
+	if forked != 1 {
+		t.Fatalf("with room: %d conversations started from another, want 1 (the third, from the second)", forked)
+	}
+	got, forked, second := run(true)
+	if forked != 1 {
+		t.Fatalf("with no room: %d conversations started from another, want 1", forked)
+	}
+	if second == nil || second.Caches == nil || second.Parked() {
+		t.Errorf("the conversation the third started from was given up while the third's prompt was read")
+	}
+	if got != want {
+		t.Errorf("the third's reply with no room: %q, want %q", got, want)
+	}
 }
 
 // A CONVERSATION THAT BEGINS WITH THE SYSTEM PROMPT ANOTHER READ STARTS

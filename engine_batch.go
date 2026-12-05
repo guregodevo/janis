@@ -474,7 +474,8 @@ func (e *Engine) pickSlot(ids []int32) int {
 // found no room failed every reply and dropped every conversation: 8
 // agents' conversations of 10k to 25k tokens fill an RTX 5090 beside the
 // replies the token budget lets in, which counts the replies decoding and
-// not the conversations waiting (2026-12-05). Called by the backend, inside
+// not the conversations waiting (2026-12-05). Never the conversation the
+// prompt being read started from (startsFrom). Called by the backend, inside
 // one of its calls: it calls nothing of the backend.
 func (e *Engine) giveUpWaiting() []engine.Tensor {
 	keeper, _ := e.bk.(engine.HostNower)
@@ -483,6 +484,14 @@ func (e *Engine) giveUpWaiting() []engine.Tensor {
 		lru := -1
 		for i, s := range e.slots {
 			if e.slotBusy[i] || i == e.beginning || kept[i] || s == nil || s.Caches == nil || s.Parked() {
+				continue
+			}
+			if s == e.startsFrom {
+				// The prompt being read started from this conversation: its
+				// keys and values are slices of this one's, recorded and not
+				// computed yet. Freed now, the prompt's next flush read freed
+				// memory (8 agents of the 27B: "CUDA error: an illegal memory
+				// access", the server gone, 2026-12-05).
 				continue
 			}
 			if lru < 0 || e.slotUsed[i] < e.slotUsed[lru] {
@@ -594,6 +603,7 @@ func (e *Engine) startFromShared(slot int, ids []int32) {
 	if src >= 0 {
 		t := time.Now()
 		if dst.ForkFrom(e.bk, e.slots[src], ids[:at]) {
+			e.startsFrom = e.slots[src]
 			e.forked++
 			e.slotStats.add("from a shared prefix", time.Since(t))
 			return
@@ -648,7 +658,7 @@ func (e *Engine) BeginChat(msgs []Message, opts Options, onDelta func(string)) (
 	}
 	began := !e.sameConversation(slot, sharedPrefix(e.slots[slot].IDs, ids))
 	e.beginning = slot
-	defer func() { e.beginning = -1 }()
+	defer func() { e.beginning, e.startsFrom = -1, nil }()
 	need := len(ids) + maxTok
 	if held := e.tokensHeld(); tokenBudget > 0 && held > 0 && held+need > tokenBudget {
 		// Beside the replies decoding, this one's tokens would pass what
