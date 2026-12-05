@@ -83,6 +83,31 @@ type Parker interface {
 	ParkedBytes() int
 }
 
+// Forker is a cache that starts another conversation's cache from its first
+// n tokens, a length it can return to (CanTruncate): a conversation that
+// begins with the system prompt another one read starts from it, not from
+// its first token (Session.ForkFrom). The cache it is taken from stays as
+// it is. False when it cannot: nothing kept at n, or the cache parked.
+type Forker interface {
+	Fork(b engine.Backend, n int) (LayerCache, bool)
+}
+
+// Fork is a cache of the first n tokens' keys and values (Forker): a copy of
+// the pool's row while the conversation decodes in a batch, else a slice,
+// which the first append moves into a buffer of its own.
+func (c *KVCache) Fork(b engine.Backend, n int) (LayerCache, bool) {
+	switch {
+	case n <= 0 || n > c.Len() || c.hk != nil:
+		return nil, false
+	case c.pool != nil:
+		k, v := c.pool.Row(c.row, n)
+		return &KVCache{K: k, V: v}, true
+	case c.K == nil:
+		return nil, false
+	}
+	return &KVCache{K: b.Slice(c.K, 2, 0, n), V: b.Slice(c.V, 2, 0, n)}, true
+}
+
 // Park moves the keys and values to host memory (Parker).
 func (c *KVCache) Park(keep func(engine.Tensor) engine.HostCopy) ([]engine.Tensor, bool) {
 	if c.pool != nil {

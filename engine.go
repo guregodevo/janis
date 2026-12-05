@@ -153,7 +153,13 @@ type Engine struct {
 	slotClock int
 	// beginning is the slot BeginChat reads a prompt on, -1 for none: it is
 	// not busy yet, and not given up for room (giveUpWaiting).
-	beginning   int
+	beginning int
+	// forked counts the conversations started from another's shared prefix
+	// (startFromShared).
+	forked int
+	// slotPrompt is the prompt each busy slot's reply answers: until the
+	// reply ends its session's IDs are still the turn before.
+	slotPrompt  [][]int32
 	slotPacks   int // replies moved to a free slot before them (packSlots)
 	poolGrows   int // times the pools were given more room (growPools)
 	slotDecoder slotDecoder

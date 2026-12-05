@@ -172,6 +172,11 @@ type Session struct {
 	// took on the device while the conversation waits for its next call
 	// (Park); the next prompt brings them back (Unpark).
 	parked bool
+	// MarkAt is a length inside the next prompt to mark at, 0 for none:
+	// where the prompt and another conversation part, their system prompt,
+	// so that the next conversation that shares it starts from this one
+	// (ForkFrom). Set by the engine for one prefill.
+	MarkAt int
 }
 
 type sessionMark struct{ at, used int }
@@ -394,6 +399,10 @@ func (s *Session) prefill(b engine.Backend, newIDs []int32, cancel func() bool, 
 		old = nil
 	}
 
+	if want == 0 && s.MarkAt >= markMinTokens && s.MarkAt > P && s.MarkAt < len(newIDs)-1 {
+		want = s.MarkAt
+	}
+	s.MarkAt = 0
 	suffix := newIDs[P:]
 	offset := P
 	clk.lap(fmt.Sprintf("setup (reuse %d of %d)", P, len(newIDs)))

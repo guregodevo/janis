@@ -272,6 +272,11 @@ func defaultTokenBudget(a arch, cfg qwen.Config, device, weights int64) int {
 	return int(left / (3 * perToken))
 }
 
+// forkPrefix: a new conversation starts from the prefix another conversation
+// shares with it and is marked at (Engine.startFromShared).
+// MEMDOORLLM_FORK_PREFIX=0 turns it off.
+var forkPrefix = envvar.Getenv("MEMDOORLLM_FORK_PREFIX") != "0"
+
 // parkBudget is the host memory the conversations moved off the device for
 // room may take (Engine.giveUpWaiting), 0 for none: a conversation given
 // up is then dropped and read again. MEMDOORLLM_PARK_MB sets it; a quarter of

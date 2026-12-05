@@ -633,3 +633,86 @@ func TestAConversationGivenUpForRoomLeavesTheRepliesDecodingAsTheyWere(t *testin
 	}
 	same("dropped", w, ra, rb, next)
 }
+
+// A CONVERSATION THAT BEGINS WITH THE SYSTEM PROMPT ANOTHER READ STARTS
+// FROM IT.
+//
+// Three conversations share a system prompt of a few hundred tokens. The
+// first reads it. The second reads it too, and is marked where it parts from
+// the first. The third starts from the second's mark, its keys and values
+// copied, and reads only what follows: its reply and its next turn are the
+// ones it gives when it reads the whole prompt itself (MEMDOORLLM_FORK_PREFIX=0),
+// and so are the others'. Once with each conversation waiting on its slot
+// when the next begins, once with the second still decoding in its batch
+// when the third starts from it.
+func TestAConversationStartsFromTheSystemPromptAnotherConversationRead(t *testing.T) {
+	e := batchEngine(t, 4)
+	if _, ok := e.bk.(engine.HostKeeper); !ok {
+		t.Skip("the backend keeps no mark in host memory")
+	}
+	system := strings.Repeat("You are a careful assistant. Answer briefly, in one short line, and never explain. ", 30)
+	conv := func(user string) []Message {
+		return []Message{{Role: "system", Content: system}, {Role: "user", Content: user}}
+	}
+	users := []string{"Name three prime numbers.", "Name three colours of the rainbow.", "Name three days of the week."}
+	opts := Options{Temp: 0, MaxTokens: 16}
+	run := func(fork, together bool) (out []string, forked int) {
+		was := forkPrefix
+		forkPrefix = fork
+		defer func() { forkPrefix = was }()
+		e.ResetSessions()
+		e.forked = 0
+		if together {
+			var live []Reply
+			replies := map[Reply]int{}
+			out = make([]string, len(users))
+			for i, u := range users {
+				r, err := e.BeginChat(conv(u), opts, nil)
+				if err != nil || r == nil {
+					t.Fatalf("BeginChat %d: %v %v", i, r, err)
+				}
+				replies[r] = i
+				live = append(live, r)
+				e.StepChats(live) // the ones begun decode a step before the next begins
+			}
+			for len(live) > 0 {
+				for j := len(live) - 1; j >= 0; j-- {
+					if live[j].Done() {
+						out[replies[live[j]]] = e.FinishChat(live[j])
+						live = slices.Delete(live, j, j+1)
+					}
+				}
+				if len(live) > 0 {
+					e.StepChats(live)
+				}
+			}
+		} else {
+			for _, u := range users {
+				out = append(out, decodeTogether(t, e, [][]Message{conv(u)}, opts)[0])
+			}
+		}
+		next := append(conv(users[2]), Message{Role: "assistant", Content: out[2]}, Message{Role: "user", Content: "Name three more."})
+		out = append(out, decodeTogether(t, e, [][]Message{next}, opts)[0])
+		return out, e.forked
+	}
+	for _, together := range []bool{false, true} {
+		name := "one after another"
+		if together {
+			name = "the second still decoding"
+		}
+		want, n := run(false, together)
+		if n != 0 {
+			t.Fatalf("%s, turned off: %d conversations started from another", name, n)
+		}
+		got, n := run(true, together)
+		if n != 1 {
+			t.Errorf("%s: %d conversations started from another's system prompt, want 1 (the third, from the second)", name, n)
+		}
+		for i := range want {
+			if got[i] != want[i] {
+				t.Errorf("%s, reply %d: %q, want %q", name, i, got[i], want[i])
+			}
+		}
+		t.Logf("%s: %q", name, got)
+	}
+}
