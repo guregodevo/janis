@@ -40,6 +40,70 @@ type LinearCache struct {
 	// same order reads the stack as it is; anything else takes the row back
 	// first (own).
 	lent *lentRow
+
+	// parked holds the tail and the state in host memory while the
+	// conversation is parked (qwen.Parker); Conv and State are then nil.
+	parked *linearMark
+}
+
+// Park moves the tail and the state to host memory, and with them the marks
+// still on the device; a mark that cannot move goes (qwen.Parker).
+func (c *LinearCache) Park(keep func(engine.Tensor) engine.HostCopy) ([]engine.Tensor, bool) {
+	if c.lent != nil {
+		return nil, false
+	}
+	if c.parked != nil || c.Conv == nil || c.State == nil {
+		return nil, true
+	}
+	kept := map[engine.Tensor]engine.HostCopy{}
+	keepOnce := func(t engine.Tensor) engine.HostCopy {
+		if h, ok := kept[t]; ok {
+			return h
+		}
+		h := keep(t)
+		kept[t] = h
+		return h
+	}
+	hconv, hstate := keepOnce(c.Conv), keepOnce(c.State)
+	if hconv == nil || hstate == nil {
+		return nil, false
+	}
+	for at, m := range c.marks {
+		if m.state == nil || m.conv == nil {
+			continue // in host memory already
+		}
+		mc, ms := keepOnce(m.conv), keepOnce(m.state)
+		if mc == nil || ms == nil {
+			delete(c.marks, at)
+			continue
+		}
+		c.marks[at] = linearMark{hconv: mc, hstate: ms}
+	}
+	freed := make([]engine.Tensor, 0, len(kept))
+	for t := range kept {
+		freed = append(freed, t)
+	}
+	c.parked = &linearMark{hconv: hconv, hstate: hstate}
+	c.Conv, c.State = nil, nil
+	return freed, true
+}
+
+// Unpark makes the tail and the state on the device again (qwen.Parker).
+func (c *LinearCache) Unpark(b engine.Backend) {
+	if c.parked == nil {
+		return
+	}
+	c.Conv, c.State = c.parked.at(b)
+	c.parked = nil
+}
+
+// ParkedBytes is the host memory the parked tail and state take
+// (qwen.Parker).
+func (c *LinearCache) ParkedBytes() int {
+	if c.parked == nil {
+		return 0
+	}
+	return c.parked.hconv.Size() + c.parked.hstate.Size()
 }
 
 type lentRow struct {

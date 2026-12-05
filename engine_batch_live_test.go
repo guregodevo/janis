@@ -533,14 +533,18 @@ func joinAndLeave(t *testing.T, maxTokens int, fixed bool) map[string]int {
 	return kinds
 }
 
-// A CONVERSATION GIVEN UP FOR ROOM LEAVES THE REPLIES DECODING AS THEY WERE.
+// A CONVERSATION MOVED OFF THE DEVICE FOR ROOM LEAVES THE REPLIES DECODING
+// AS THEY WERE, AND GOES ON AS IF IT HAD STAYED.
 //
 // A conversation waits on its slot for its next call. A reply decodes and a
 // second prompt is read beside it; the second time, the backend's layouts
 // fail as on a full device while that prompt is read. The backend is given
 // the waiting conversation, the least recently used, and goes on: both
-// replies are the replies of the first time, the waiting conversation's slot
-// is empty, and its next call is answered as its first was.
+// replies are the replies of the first time. On a backend that copies to
+// host memory the conversation is there, its slot still its own, and its
+// next turn is the turn it gives when it never left the device. With no host
+// memory to take (MEMDOORLLM_PARK_MB=0) it is dropped, its slot empty, and
+// its next turn is read from its first token and is the same turn.
 func TestAConversationGivenUpForRoomLeavesTheRepliesDecodingAsTheyWere(t *testing.T) {
 	e := batchEngine(t, 4)
 	fail, ok := e.bk.(interface{ FailAllocs(int) })
@@ -550,29 +554,33 @@ func TestAConversationGivenUpForRoomLeavesTheRepliesDecodingAsTheyWere(t *testin
 	if _, ok := e.bk.(engine.RoomMaker); !ok {
 		t.Skip("the backend asks nobody for room")
 	}
+	_, parks := e.bk.(engine.HostNower)
 	opts := Options{Temp: 0, MaxTokens: 24}
 	waiting := userPrompt("Name three colours of the rainbow, in one line.")
 	a := userPrompt("Count from 1 to 30, one number per line.")
 	b := userPrompt("List the days of the week, one per line.")
-	run := func(failing bool) (string, string, string) {
+	// run returns the waiting conversation's reply, the two replies decoded
+	// beside it, its next turn, and how many conversations were on the
+	// device and in host memory when the two replies ended.
+	run := func(failing bool) (w, ra, rb, next string, onDevice, inHost int) {
 		e.ResetSessions()
-		w := decodeTogether(t, e, [][]Message{waiting}, opts)[0]
-		ra, err := e.BeginChat(a, opts, nil)
-		if err != nil || ra == nil {
-			t.Fatalf("BeginChat a: %v %v", ra, err)
+		w = decodeTogether(t, e, [][]Message{waiting}, opts)[0]
+		ga, err := e.BeginChat(a, opts, nil)
+		if err != nil || ga == nil {
+			t.Fatalf("BeginChat a: %v %v", ga, err)
 		}
 		for i := 0; i < 3; i++ {
-			e.StepChats([]Reply{ra})
+			e.StepChats([]Reply{ga})
 		}
 		if failing {
 			fail.FailAllocs(2) // the layout, and the layout after the reclaim
-			defer fail.FailAllocs(0)
 		}
-		rb, err := e.BeginChat(b, opts, nil)
-		if err != nil || rb == nil {
-			t.Fatalf("BeginChat b (failing: %v): %v %v", failing, rb, err)
+		gb, err := e.BeginChat(b, opts, nil)
+		fail.FailAllocs(0)
+		if err != nil || gb == nil {
+			t.Fatalf("BeginChat b (failing: %v): %v %v", failing, gb, err)
 		}
-		live := []Reply{ra, rb}
+		live := []Reply{ga, gb}
 		out := map[Reply]string{}
 		for len(live) > 0 {
 			e.StepChats(live)
@@ -583,29 +591,45 @@ func TestAConversationGivenUpForRoomLeavesTheRepliesDecodingAsTheyWere(t *testin
 				}
 			}
 		}
-		return w, out[ra], out[rb]
-	}
-	holding := func() int {
-		n := 0
 		for _, s := range e.slots {
-			if s != nil && s.Caches != nil {
-				n++
+			switch {
+			case s == nil || s.Caches == nil:
+			case s.Parked():
+				inHost++
+			default:
+				onDevice++
 			}
 		}
-		return n
+		turn := append(append([]Message{}, waiting...), Message{Role: "assistant", Content: w}, Message{Role: "user", Content: "Now name three more, in one line."})
+		next = decodeTogether(t, e, [][]Message{turn}, opts)[0]
+		return w, out[ga], out[gb], next, onDevice, inHost
 	}
-	w0, a0, b0 := run(false)
-	if got := holding(); got != 3 {
-		t.Fatalf("with room %d slots hold a conversation, want 3", got)
+	w0, a0, b0, next0, onDevice, inHost := run(false)
+	if onDevice != 3 || inHost != 0 {
+		t.Fatalf("with room: %d conversations on the device, %d in host memory, want 3 and 0", onDevice, inHost)
 	}
-	w1, a1, b1 := run(true)
-	if got := holding(); got != 2 {
-		t.Errorf("after layouts failed %d slots hold a conversation, want 2: the waiting one given up", got)
+	same := func(name string, w, ra, rb, next string) {
+		t.Helper()
+		if w != w0 || ra != a0 || rb != b0 {
+			t.Errorf("%s, the replies:\n waiting %q / %q\n a %q / %q\n b %q / %q", name, w0, w, a0, ra, b0, rb)
+		}
+		if next != next0 {
+			t.Errorf("%s, the waiting conversation's next turn: %q, want %q", name, next, next0)
+		}
 	}
-	if w1 != w0 || a1 != a0 || b1 != b0 {
-		t.Errorf("replies with a conversation given up:\n waiting %q / %q\n a %q / %q\n b %q / %q", w0, w1, a0, a1, b0, b1)
+	if parks && parkBudget > 0 {
+		w, ra, rb, next, onDevice, inHost := run(true)
+		if onDevice != 2 || inHost != 1 {
+			t.Errorf("moved to host memory: %d conversations on the device, %d in host memory, want 2 and 1", onDevice, inHost)
+		}
+		same("moved to host memory", w, ra, rb, next)
 	}
-	if again := decodeTogether(t, e, [][]Message{waiting}, opts)[0]; again != w0 {
-		t.Errorf("the conversation given up, at its next call: %q, want %q", again, w0)
+	was := parkBudget
+	parkBudget = 0
+	defer func() { parkBudget = was }()
+	w, ra, rb, next, onDevice, inHost := run(true)
+	if onDevice != 2 || inHost != 0 {
+		t.Errorf("dropped: %d conversations on the device, %d in host memory, want 2 and 0", onDevice, inHost)
 	}
+	same("dropped", w, ra, rb, next)
 }

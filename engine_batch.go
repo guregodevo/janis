@@ -167,6 +167,7 @@ func (e *Engine) slotSessions() {
 	e.beginning = -1
 	if rm, ok := e.bk.(engine.RoomMaker); ok {
 		rm.OnNoRoom(e.giveUpWaiting)
+		resolveParkBudget()
 	}
 	newSession := e.newSlotSession()
 	e.slots[0] = e.session
@@ -325,11 +326,12 @@ func (e *Engine) pickSlot(ids []int32) int {
 // not the conversations waiting (2026-12-05). Called by the backend, inside
 // one of its calls: it calls nothing of the backend.
 func (e *Engine) giveUpWaiting() []engine.Tensor {
-	kept := map[int]bool{} // caches that are rows of a stack: left as they are
+	keeper, _ := e.bk.(engine.HostNower)
+	kept := map[int]bool{} // rows of a stack, or nothing on the device: left as they are
 	for {
 		lru := -1
 		for i, s := range e.slots {
-			if e.slotBusy[i] || i == e.beginning || kept[i] || s == nil || s.Caches == nil {
+			if e.slotBusy[i] || i == e.beginning || kept[i] || s == nil || s.Caches == nil || s.Parked() {
 				continue
 			}
 			if lru < 0 || e.slotUsed[i] < e.slotUsed[lru] {
@@ -339,9 +341,25 @@ func (e *Engine) giveUpWaiting() []engine.Tensor {
 		if lru < 0 {
 			return nil
 		}
-		tokens := len(e.slots[lru].IDs)
-		ts := e.slots[lru].GiveUp()
-		if ts == nil {
+		s := e.slots[lru]
+		tokens := len(s.IDs)
+		var ts []engine.Tensor
+		if keeper != nil && parkBudget > 0 {
+			t := time.Now()
+			var parked bool
+			ts, parked = s.Park(keeper.ToHostNow)
+			if parked && len(ts) > 0 {
+				if e.slotStats != nil {
+					e.slotStats.parked++
+				}
+				log.Printf("memdoorllm: no room on the device: the conversation waiting on slot %d (%d tokens) is moved to host memory (%d MiB, %d ms), and brought back at its next call",
+					lru, tokens, s.ParkedBytes()>>20, time.Since(t).Milliseconds())
+				return append(ts, e.forgetParkedOver(lru)...)
+			}
+		} else {
+			ts = s.GiveUp()
+		}
+		if len(ts) == 0 {
 			kept[lru] = true
 			continue
 		}
@@ -351,6 +369,39 @@ func (e *Engine) giveUpWaiting() []engine.Tensor {
 		}
 		log.Printf("memdoorllm: no room on the device: the conversation waiting on slot %d (%d tokens) is dropped, and read again at its next call", lru, tokens)
 		return ts
+	}
+}
+
+// forgetParkedOver drops parked conversations, the least recently used
+// first and never the one on slot keep, while they take more host memory
+// than parkBudget; it returns the device tensors they still held. Called
+// from giveUpWaiting: it calls nothing of the backend.
+func (e *Engine) forgetParkedOver(keep int) []engine.Tensor {
+	var ts []engine.Tensor
+	for {
+		total, lru := int64(0), -1
+		for i, s := range e.slots {
+			if s == nil || !s.Parked() {
+				continue
+			}
+			total += int64(s.ParkedBytes())
+			if i == keep || i == e.beginning || e.slotBusy[i] {
+				continue
+			}
+			if lru < 0 || e.slotUsed[i] < e.slotUsed[lru] {
+				lru = i
+			}
+		}
+		if total <= parkBudget || lru < 0 {
+			return ts
+		}
+		tokens := len(e.slots[lru].IDs)
+		ts = append(ts, e.slots[lru].Forget()...)
+		e.slotFirst[lru] = 0
+		if e.slotStats != nil {
+			e.slotStats.dropped++
+		}
+		log.Printf("memdoorllm: parked conversations pass %d MiB of host memory (MEMDOORLLM_PARK_MB): the one on slot %d (%d tokens) is dropped, and read again at its next call", parkBudget>>20, lru, tokens)
 	}
 }
 
@@ -471,6 +522,18 @@ func (e *Engine) beginSlot(slot int, ids []int32, maxTok int, p qwen.SampleParam
 	} else {
 		e.settleSlots() // the prefill uses the slot alone
 		e.slotStats.add("settle", time.Since(t))
+	}
+	if s := e.slots[slot]; s.Parked() {
+		// The conversation was moved to host memory for room (giveUpWaiting):
+		// back before its prompt is read, unless the prompt shares nothing
+		// with it.
+		t = time.Now()
+		if sharedPrefix(s.IDs, ids) == 0 {
+			s.Reset(e.bk)
+		} else {
+			s.Unpark(e.bk)
+		}
+		e.slotStats.add("from host", time.Since(t))
 	}
 	if e.slotStats != nil {
 		e.slotStats.prefill += len(ids) - sharedPrefix(e.slots[slot].IDs, ids)

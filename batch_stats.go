@@ -21,6 +21,7 @@ type batchStats struct {
 	decoded int // tokens decoded by steps
 	changes int // steps whose rows were not the last step's
 	dropped int // waiting conversations given up for room (Engine.giveUpWaiting)
+	parked  int // waiting conversations moved to host memory for room
 }
 
 type phaseStat struct {
@@ -91,6 +92,9 @@ func (s *batchStats) flush() {
 	b.WriteString(" | steps by rows")
 	for _, n := range sz {
 		fmt.Fprintf(&b, " %d:%d", n, s.sizes[n])
+	}
+	if s.parked > 0 {
+		fmt.Fprintf(&b, " | waiting conversations moved to host memory %d", s.parked)
 	}
 	if s.dropped > 0 {
 		fmt.Fprintf(&b, " | waiting conversations dropped for room %d", s.dropped)

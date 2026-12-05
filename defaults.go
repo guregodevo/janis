@@ -8,8 +8,10 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/guregodevo/memdoorllm/engine"
+	"github.com/guregodevo/memdoorllm/hostfit"
 	"github.com/guregodevo/memdoorllm/inkling2"
 	"github.com/guregodevo/memdoorllm/qwen"
 	"github.com/guregodevo/memdoorllm/qwen35"
@@ -268,6 +270,28 @@ func defaultTokenBudget(a arch, cfg qwen.Config, device, weights int64) int {
 		return 0
 	}
 	return int(left / (3 * perToken))
+}
+
+// parkBudget is the host memory the conversations moved off the device for
+// room may take (Engine.giveUpWaiting), 0 for none: a conversation given
+// up is then dropped and read again. MEMDOORLLM_PARK_MB sets it; a quarter of
+// the host's memory otherwise (resolveParkBudget).
+var parkBudget int64
+
+var parkBudgetOnce sync.Once
+
+// resolveParkBudget sets parkBudget, once.
+func resolveParkBudget() {
+	parkBudgetOnce.Do(func() {
+		if v, set := envvar.Lookup("MEMDOORLLM_PARK_MB"); set {
+			mb, _ := strconv.Atoi(v)
+			parkBudget = int64(max(mb, 0)) << 20
+			return
+		}
+		if h, err := hostfit.Detect(); err == nil {
+			parkBudget = int64(h.RAMGiB) << 30 / 4
+		}
+	})
 }
 
 // resolveTokenBudget sets tokenBudget when a model opens, unless
