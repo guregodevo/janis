@@ -85,7 +85,8 @@ func (e *Engine) keepsStepFor(slot int) bool {
 // is done and not finished: its row is in the batch's stacks until the
 // server finishes it, and a step of the others alone rebuilt the stacks
 // without it ("a reused slot's row read past a stack rebuilt smaller between
-// slices", finding 113).
+// slices", finding 113). False too when another reply has begun since that
+// step.
 func (e *Engine) repliesBetween() (live []Reply, gens []*qwen.Gen, ok bool) {
 	for _, r := range e.stepReplies {
 		c, isChat := r.(*chatGen)
@@ -99,6 +100,20 @@ func (e *Engine) repliesBetween() (live []Reply, gens []*qwen.Gen, ok bool) {
 			return nil, nil, false
 		}
 		live, gens = append(live, r), append(gens, c.g)
+	}
+	busy := 0
+	for _, b := range e.slotBusy {
+		if b {
+			busy++
+		}
+	}
+	if busy != len(live) {
+		// A reply begun since the last step has not decoded with the
+		// others: the batch changes at the next step whatever is done now,
+		// and a step recorded for these rows is recorded for nothing (the
+		// last prompt of a burst of 20: its first token 0.2 s later, the
+		// burst 1.8% lower, RTX 5090, the 27B, 2026-12-05).
+		return nil, nil, false
 	}
 	return live, gens, len(live) > 0
 }
