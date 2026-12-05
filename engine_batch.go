@@ -164,6 +164,7 @@ func (e *Engine) slotSessions() {
 	e.slotTokens = make([]int, n)
 	e.slotUsed = make([]int, n)
 	e.slotFirst = make([]int, n)
+	e.slotPrompt = make([][]int32, n)
 	e.beginning = -1
 	if rm, ok := e.bk.(engine.RoomMaker); ok {
 		rm.OnNoRoom(e.giveUpWaiting)
@@ -430,7 +431,11 @@ func (e *Engine) startFromShared(slot int, ids []int32) {
 		if i == slot || s == nil {
 			continue
 		}
-		n := min(sharedPrefix(s.IDs, ids), len(ids)-1)
+		have := s.IDs
+		if e.slotBusy[i] && e.slotPrompt[i] != nil {
+			have = e.slotPrompt[i] // a reply decodes: the prompt it answers
+		}
+		n := min(sharedPrefix(have, ids), len(ids)-1)
 		shared = max(shared, n)
 		if m := s.MarkAtOrBelow(n); m > at {
 			src, at = i, m
@@ -438,7 +443,7 @@ func (e *Engine) startFromShared(slot int, ids []int32) {
 	}
 	if src >= 0 {
 		t := time.Now()
-		if dst.ForkFrom(e.bk, e.slots[src], at) {
+		if dst.ForkFrom(e.bk, e.slots[src], ids[:at]) {
 			e.forked++
 			e.slotStats.add("from a shared prefix", time.Since(t))
 			return
@@ -504,6 +509,7 @@ func (e *Engine) BeginChat(msgs []Message, opts Options, onDelta func(string)) (
 	g, err := e.beginSlotOrNoRoom(slot, ids, maxTok, p)
 	if err == nil && g != nil {
 		e.slotTokens[slot] = need
+		e.slotPrompt[slot] = ids
 		if began {
 			e.slotFirst[slot] = len(ids)
 		}
@@ -789,6 +795,7 @@ func (e *Engine) packSlots(rs []Reply) {
 		e.slotTokens[free], e.slotTokens[last] = e.slotTokens[last], 0
 		e.slotUsed[free], e.slotUsed[last] = e.slotUsed[last], e.slotUsed[free]
 		e.slotFirst[free], e.slotFirst[last] = e.slotFirst[last], e.slotFirst[free]
+		e.slotPrompt[free], e.slotPrompt[last] = e.slotPrompt[last], nil
 		for _, r := range rs {
 			if c := r.(*chatGen); c.slot == last {
 				c.slot = free
@@ -828,6 +835,7 @@ func (e *Engine) ResetSessions() {
 		e.slotBusy[i] = false
 		e.slotTokens[i] = 0
 		e.slotFirst[i] = 0
+		e.slotPrompt[i] = nil
 	}
 	e.slotStep = nil
 	if sw, ok := e.bk.(engine.Sweeper); ok {
@@ -859,5 +867,6 @@ func (e *Engine) finishSlot(c *chatGen) []int32 {
 	}
 	e.slotBusy[c.slot] = false
 	e.slotTokens[c.slot] = 0
+	e.slotPrompt[c.slot] = nil
 	return c.g.Finish()
 }

@@ -44,14 +44,16 @@ func (s *Session) MarkAtOrBelow(n int) int {
 	return at
 }
 
-// ForkFrom starts this session from the first n tokens of src's
-// conversation, a length src is marked at (MarkAtOrBelow): each cache from
-// src's (Forker), the tokens, and the mark at n, so that the next
-// conversation can start from this one as well. What the session held is
-// dropped. src stays as it is, its mark used. False, with nothing changed,
-// when a cache cannot.
-func (s *Session) ForkFrom(b engine.Backend, src *Session, n int) bool {
-	if src == s || src.Caches == nil || src.parked || n <= 0 || n > len(src.IDs) {
+// ForkFrom starts this session from the first tokens of src's conversation,
+// prefix, a length src is marked at (MarkAtOrBelow): each cache from src's
+// (Forker), the tokens, and the mark there, so that the next conversation
+// can start from this one as well. The caller gives the tokens: while src
+// decodes a reply its IDs are still its last turn's. What the session held
+// is dropped. src stays as it is, its mark used. False, with nothing
+// changed, when a cache cannot.
+func (s *Session) ForkFrom(b engine.Backend, src *Session, prefix []int32) bool {
+	n := len(prefix)
+	if src == s || src.Caches == nil || src.parked || n == 0 {
 		return false
 	}
 	caches := make([]LayerCache, len(src.Caches))
@@ -66,7 +68,7 @@ func (s *Session) ForkFrom(b engine.Backend, src *Session, n int) bool {
 	}
 	s.Reset(b)
 	s.Caches = caches
-	s.IDs = append([]int32(nil), src.IDs[:n]...)
+	s.IDs = append([]int32(nil), prefix...)
 	s.uses = 1
 	s.marks = []sessionMark{{at: n, used: 1}}
 	s.parked = false

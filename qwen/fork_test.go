@@ -51,7 +51,7 @@ func TestAConversationStartsFromTheSystemPromptAnotherRead(t *testing.T) {
 		}
 	}
 	dst := &Session{IDs: seq32(5000, 40), Caches: []LayerCache{&forkCache{n: 40}, &forkCache{n: 40}}}
-	if !dst.ForkFrom(nil, src, 300) {
+	if !dst.ForkFrom(nil, src, src.IDs[:300]) {
 		t.Fatal("the fork at a mark failed")
 	}
 	if len(dst.IDs) != 300 || dst.IDs[299] != 299 || cachedLen(dst.Caches) != 300 || dst.MarkAtOrBelow(300) != 300 {
@@ -63,13 +63,13 @@ func TestAConversationStartsFromTheSystemPromptAnotherRead(t *testing.T) {
 	// A cache that cannot: nothing changes.
 	src.Caches[1].(*forkCache).refuse = true
 	keep := &Session{IDs: seq32(7000, 40), Caches: []LayerCache{&forkCache{n: 40}, &forkCache{n: 40}}}
-	if keep.ForkFrom(nil, src, 300) || len(keep.IDs) != 40 || cachedLen(keep.Caches) != 40 {
+	if keep.ForkFrom(nil, src, src.IDs[:300]) || len(keep.IDs) != 40 || cachedLen(keep.Caches) != 40 {
 		t.Errorf("a fork a cache refused changed the session: %d tokens, caches of %d", len(keep.IDs), cachedLen(keep.Caches))
 	}
 	// A parked conversation gives nothing.
 	src.Caches[1].(*forkCache).refuse = false
 	src.parked = true
-	if src.MarkAtOrBelow(300) != 0 || keep.ForkFrom(nil, src, 300) {
+	if src.MarkAtOrBelow(300) != 0 || keep.ForkFrom(nil, src, src.IDs[:300]) {
 		t.Error("a parked conversation was forked")
 	}
 }
