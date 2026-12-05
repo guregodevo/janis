@@ -65,37 +65,81 @@ func (e *Engine) keepsStepFor(slot int) bool {
 		!e.slots[slot].Lent() && e.replaysBetween() != nil
 }
 
-// replaysBetween is the replies a step between two slices decodes, nil for
-// no step: the replies of the last StepChats, when none of them is done and
-// not finished (its row is in the batch's stacks until the server finishes
-// it, and a step of the others alone rebuilt the stacks without it: "a
-// reused slot's row read past a stack rebuilt smaller between slices",
-// finding 113), and their step is the recorded one run again. A step that
-// stacks rows or records asks the device for memory in the middle of a
-// prompt: with none, the batch was left half moved, the prompt put back in
-// the queue as if it had found no room itself, and the next step read freed
-// tensors (8 agents of the 27B, a SIGSEGV in the join's layout, 2026-12-05).
-func (e *Engine) replaysBetween() []Reply {
-	var live []Reply
-	var gens []*qwen.Gen
+// repliesBetween is the replies a step beside a prompt decodes: the replies
+// of the last StepChats that are not finished. ok is false when one of them
+// is done and not finished: its row is in the batch's stacks until the
+// server finishes it, and a step of the others alone rebuilt the stacks
+// without it ("a reused slot's row read past a stack rebuilt smaller between
+// slices", finding 113).
+func (e *Engine) repliesBetween() (live []Reply, gens []*qwen.Gen, ok bool) {
 	for _, r := range e.stepReplies {
-		c, ok := r.(*chatGen)
-		if !ok {
-			return nil
+		c, isChat := r.(*chatGen)
+		if !isChat {
+			return nil, nil, false
 		}
 		if !e.slotBusy[c.slot] {
 			continue // finished since the last step
 		}
 		if r.Done() {
-			return nil
+			return nil, nil, false
 		}
 		live, gens = append(live, r), append(gens, c.g)
 	}
-	st, ok := e.slotDecoder.(qwen.BatchStepper)
-	if len(live) == 0 || !ok || !qwen.WouldReplay(st, gens) {
+	return live, gens, len(live) > 0
+}
+
+// replaysBetween is the replies a step between two slices decodes, nil for
+// no step: repliesBetween, when their step is the recorded one run again. A
+// step that stacks rows or records asks the device for memory in the middle
+// of a prompt: with none, the batch was left half moved, the prompt put
+// back in the queue as if it had found no room itself, and the next step
+// read freed tensors (8 agents of the 27B, a SIGSEGV in the join's layout,
+// 2026-12-05).
+func (e *Engine) replaysBetween() []Reply {
+	live, gens, ok := e.repliesBetween()
+	st, isStepper := e.slotDecoder.(qwen.BatchStepper)
+	if !ok || !isStepper || !qwen.WouldReplay(st, gens) {
 		return nil
 	}
 	return live
+}
+
+// recordBeforeSlices runs the batch's next steps, two at most, until its
+// step is recorded, before slot reads a prompt in slices: a reply that
+// joined or ended just before leaves the batch with no recorded step for a
+// step or two, and a prompt that came then was read in one piece (with
+// arrivals 1.5 s apart, give or take 0.6 s, 0.7 to 1.45 of the 5.5 stops of
+// 0.3 s a stream saw stayed, RTX 5090, the 27B, 2026-12-05). They are the
+// steps StepChats was to run next, run before the prompt takes any memory;
+// a failure in one is a step's. It reports whether a step ran.
+func (e *Engine) recordBeforeSlices(slot int) (ran bool) {
+	if !e.slicesOn() || e.promptsWaiting > 0 || e.slots[slot].Lent() {
+		return false
+	}
+	st, isStepper := e.slotDecoder.(qwen.BatchStepper)
+	if !isStepper {
+		return false
+	}
+	defer func() {
+		if r := recover(); r != nil {
+			panic(fmt.Sprintf("llm: a step before a prompt's slices failed: %v", r))
+		}
+	}()
+	for i := 0; i < 2; i++ {
+		live, gens, ok := e.repliesBetween()
+		if !ok || qwen.WouldReplay(st, gens) {
+			return ran
+		}
+		for _, r := range live {
+			if r.(*chatGen).slot == slot {
+				return ran
+			}
+		}
+		e.stepChats(live)
+		e.drainSteps()
+		ran = true
+	}
+	return ran
 }
 
 // stepBetween decodes one token of the replies of the last StepChats that
@@ -674,6 +718,10 @@ func (e *Engine) beginSlot(slot int, ids []int32, maxTok int, p qwen.SampleParam
 		qwen.Reclaim(e.bk, e.slots, slot) // the prefill uses the slot alone
 		e.slotStats.add("reclaim", time.Since(t))
 	} else if e.moveRowsOn() {
+		if e.recordBeforeSlices(slot) {
+			e.slotStats.add("steps before a prompt", time.Since(t))
+			t = time.Now()
+		}
 		if sliced = e.keepsStepFor(slot); !sliced {
 			e.settleStep(slot) // the prefill uses the slot alone; the others stay stacked
 			e.slotStats.add("settle", time.Since(t))

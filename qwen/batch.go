@@ -156,6 +156,9 @@ func (g *Gen) commit() {
 // Done reports whether the reply has ended.
 func (g *Gen) Done() bool { return g.done }
 
+// Len is how many tokens the reply has so far.
+func (g *Gen) Len() int { return len(g.gen) }
+
 // Finish records the prompt and the reply as the session's tokens, for the
 // next prompt's prefix reuse, and returns the reply.
 func (g *Gen) Finish() []int32 {

@@ -414,6 +414,65 @@ func TestMovingRowsAPromptReadInSlicesWithStepsBetweenGivesTheRepliesAlone(t *te
 	joinAndLeave(t, 24, false)
 }
 
+// MOVING ROWS, A PROMPT THAT COMES BEFORE THE BATCH'S STEP IS RECORDED IS
+// STILL READ IN SLICES.
+//
+// A reply has decoded one step, run plain, when a second prompt comes: the
+// batch has no recorded step yet. Its next steps run first, until it is
+// recorded, then the prompt is read 4 tokens at a time with steps between.
+// Each text equals the one Chat gives alone, and the first reply got its
+// tokens while the second prompt was read.
+func TestMovingRowsAPromptBeforeTheStepIsRecordedIsReadInSlicesAfterItIs(t *testing.T) {
+	moveRowsOn(t)
+	slice := prefillSlice
+	prefillSlice = 4
+	t.Cleanup(func() { prefillSlice = slice })
+	e := batchEngine(t, 3)
+	sameKernels(t)
+	opts := Options{Temp: 0, MaxTokens: 24}
+	a := userPrompt("Name three prime numbers.")
+	b := userPrompt("Write one sentence about the sea, and nothing else.")
+	fresh := func() {
+		if e.slotDecoder != nil {
+			e.slotDecoder.Settle()
+		}
+		e.session, e.slots = e.q35.NewSession(), nil
+		e.session.PrefillChunk = prefillSlice
+	}
+	fresh()
+	aloneA := e.Chat(a, opts)
+	fresh()
+	aloneB := e.Chat(b, opts)
+	fresh()
+	ra, err := e.BeginChat(a, opts, nil)
+	if err != nil || ra == nil {
+		t.Fatalf("BeginChat a: %v %v", ra, err)
+	}
+	e.StepChats([]Reply{ra}) // one step, plain: nothing recorded
+	before := ra.(*chatGen).g.Len()
+	rb, err := e.BeginChat(b, opts, nil)
+	if err != nil || rb == nil {
+		t.Fatalf("BeginChat b: %v %v", rb, err)
+	}
+	if got := ra.(*chatGen).g.Len() - before; got < 4 {
+		t.Errorf("the first reply got %d tokens while the second prompt was read, want the steps before and between its slices", got)
+	}
+	live := []Reply{ra, rb}
+	out := map[Reply]string{}
+	for len(live) > 0 {
+		e.StepChats(live)
+		for j := len(live) - 1; j >= 0; j-- {
+			if live[j].Done() {
+				out[live[j]] = e.FinishChat(live[j])
+				live = slices.Delete(live, j, j+1)
+			}
+		}
+	}
+	if out[ra] != aloneA || out[rb] != aloneB {
+		t.Errorf("a %q, alone %q\nb %q, alone %q", out[ra], aloneA, out[rb], aloneB)
+	}
+}
+
 // MOVING ROWS, A REPLY THAT ENDS WHILE A PROMPT IS READ IN SLICES IS
 // FINISHED AFTER IT.
 //
