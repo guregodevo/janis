@@ -36,13 +36,28 @@ var fixedRows = envvar.Getenv("MEMDOORLLM_FIXED_ROWS") == "1"
 // stacks and its recorded step while a slot is prefilled, which is what a
 // step between slices needs; moving rows keep them when the slot is no row
 // of the batch (keepsStepFor), and there N caps the chunk the backend
-// chose. 0, unset: the prompt in one piece.
-var prefillSlice = envInt("MEMDOORLLM_PREFILL_SLICE", 0)
+// chose. On moving rows it is on, at movingSlice tokens, with nothing set;
+// on fixed rows it is asked for. 0: the prompt in one piece.
+var prefillSlice = envInt("MEMDOORLLM_PREFILL_SLICE", -1)
+
+// movingSlice is the slice on moving rows when MEMDOORLLM_PREFILL_SLICE is not
+// set: of the sizes measured (384 to 1,024, finding 128) the one that left
+// the fewest stops of 0.3 s at an arrival on an RTX 5090.
+const movingSlice = 512
+
+// sliceTokens is the slice a prompt is read in on moving rows, 0 for one
+// piece.
+func sliceTokens() int {
+	if prefillSlice < 0 {
+		return movingSlice
+	}
+	return prefillSlice
+}
 
 // slicesOn: on moving rows a prompt is read in slices of at most
 // prefillSlice tokens with a step of the replies decoding between them.
 func (e *Engine) slicesOn() bool {
-	return prefillSlice > 0 && e.q35 != nil && e.moveRowsOn()
+	return sliceTokens() > 0 && e.q35 != nil && e.moveRowsOn()
 }
 
 // PromptsWaiting tells the engine how many prompts wait behind the one the
@@ -764,7 +779,7 @@ func (e *Engine) beginSlot(slot int, ids []int32, maxTok int, p qwen.SampleParam
 		g = s.BeginLate(e.bk, ids, maxTok, p) // the last token in the next step
 	} else if s := e.slots[slot]; sliced {
 		maxChunk, between := s.MaxChunk, s.BetweenChunks
-		s.MaxChunk, s.BetweenChunks = prefillSlice, e.stepBetween
+		s.MaxChunk, s.BetweenChunks = sliceTokens(), e.stepBetween
 		e.stepsBetween = 0
 		func() {
 			defer func() { s.MaxChunk, s.BetweenChunks = maxChunk, between }()

@@ -588,7 +588,7 @@ func joinAndLeave(t *testing.T, maxTokens int, fixed bool) map[string]int {
 		// A prompt read in slices is compared with the same slices read
 		// alone: on a GPU the slices' sums round otherwise than the whole
 		// prompt's, and a near tie flips (RTX 5090, 2026-12-02).
-		e.session.PrefillChunk = prefillSlice
+		e.session.PrefillChunk = max(prefillSlice, 0)
 	}
 	followUp := func(reply string) []Message {
 		return append(append([]Message{}, a...), Message{Role: "assistant", Content: reply}, Message{Role: "user", Content: "Now name three more."})
