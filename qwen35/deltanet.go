@@ -46,6 +46,31 @@ type LinearCache struct {
 	parked *linearMark
 }
 
+// Fork is a cache at the mark at n, which it keeps too (qwen.Forker). The
+// mark is one in host memory, moved there now if it was still on the
+// device: two conversations then share its bytes, not its tensors, which a
+// decode step writes in place.
+func (c *LinearCache) Fork(b engine.Backend, n int) (qwen.LayerCache, bool) {
+	m, ok := c.marks[n]
+	hk, isKeeper := b.(engine.HostKeeper)
+	if !ok || !isKeeper {
+		return nil, false
+	}
+	if m.hstate == nil {
+		if m.conv == nil || m.state == nil {
+			return nil, false
+		}
+		hconv, hstate := hk.ToHost(m.conv), hk.ToHost(m.state)
+		if hconv == nil || hstate == nil {
+			return nil, false
+		}
+		m = linearMark{hconv: hconv, hstate: hstate}
+		c.marks[n] = m
+	}
+	conv, state := m.at(b)
+	return &LinearCache{Conv: conv, State: state, steps: n, marks: map[int]linearMark{n: m}}, true
+}
+
 // Park moves the tail and the state to host memory, and with them the marks
 // still on the device; a mark that cannot move goes (qwen.Parker).
 func (c *LinearCache) Park(keep func(engine.Tensor) engine.HostCopy) ([]engine.Tensor, bool) {

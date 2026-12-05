@@ -405,6 +405,50 @@ func (e *Engine) forgetParkedOver(keep int) []engine.Tensor {
 	}
 }
 
+// startFromShared starts the conversation a prompt begins on slot from the
+// tokens another slot's conversation shares with it and is marked at: the
+// system prompt agents share. Its keys and values are copied and its
+// recurrent state made from the mark (qwen.Session.ForkFrom); the prompt
+// then reads what follows. With no conversation marked there yet, this
+// prompt is marked where it parts from the nearest one (Session.MarkAt), so
+// the next conversation starts from this one. Nothing when the slot's own
+// conversation gives as much (its next turn). 8 agents of the 27B whose
+// conversations begin with one system prompt of 8,004 tokens read it again
+// at each new conversation: ~100k of the ~350k prompt tokens of 150 calls
+// (RTX 5090, 2026-12-05). MEMDOORLLM_FORK_PREFIX=0 turns it off.
+func (e *Engine) startFromShared(slot int, ids []int32) {
+	if !forkPrefix || len(ids) < 2 {
+		return
+	}
+	dst := e.slots[slot]
+	own := sharedPrefix(dst.IDs, ids)
+	if own < len(dst.IDs) {
+		own = dst.MarkAtOrBelow(own) // not its next turn: what it can return to
+	}
+	src, at, shared := -1, own, 0
+	for i, s := range e.slots {
+		if i == slot || s == nil {
+			continue
+		}
+		n := min(sharedPrefix(s.IDs, ids), len(ids)-1)
+		shared = max(shared, n)
+		if m := s.MarkAtOrBelow(n); m > at {
+			src, at = i, m
+		}
+	}
+	if src >= 0 {
+		t := time.Now()
+		if dst.ForkFrom(e.bk, e.slots[src], at) {
+			e.forked++
+			e.slotStats.add("from a shared prefix", time.Since(t))
+			return
+		}
+	}
+	if shared > own {
+		dst.MarkAt = shared
+	}
+}
+
 // sameConversation is whether a prompt that shares n tokens with slot i is
 // the conversation the slot holds, further on or cut back (its next turn, a
 // reply made again, an edited or rewound turn): it shares the prompt that
@@ -565,6 +609,7 @@ func (e *Engine) beginSlot(slot int, ids []int32, maxTok int, p qwen.SampleParam
 		}
 		e.slotStats.add("from host", time.Since(t))
 	}
+	e.startFromShared(slot, ids)
 	if e.slotStats != nil {
 		e.slotStats.prefill += len(ids) - sharedPrefix(e.slots[slot].IDs, ids)
 	}
