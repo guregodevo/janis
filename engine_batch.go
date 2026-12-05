@@ -722,7 +722,12 @@ func (e *Engine) beginSlot(slot int, ids []int32, maxTok int, p qwen.SampleParam
 			e.slotStats.add("steps before a prompt", time.Since(t))
 			t = time.Now()
 		}
-		if sliced = e.keepsStepFor(slot); !sliced {
+		if sliced = e.keepsStepFor(slot); !sliced && e.slicesOn() {
+			_, _, ok := e.repliesBetween()
+			qwen.LogPipe(fmt.Sprintf("engine: slot %d reads its prompt in one piece: %d prompts waiting, the step's slots %v, replies to step %v, they replay %v, the slot a row %v",
+				slot, e.promptsWaiting, e.slotStep, ok, e.replaysBetween() != nil, e.slots[slot].Lent()))
+		}
+		if !sliced {
 			e.settleStep(slot) // the prefill uses the slot alone; the others stay stacked
 			e.slotStats.add("settle", time.Since(t))
 		}
