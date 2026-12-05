@@ -532,3 +532,80 @@ func joinAndLeave(t *testing.T, maxTokens int, fixed bool) map[string]int {
 	}
 	return kinds
 }
+
+// A CONVERSATION GIVEN UP FOR ROOM LEAVES THE REPLIES DECODING AS THEY WERE.
+//
+// A conversation waits on its slot for its next call. A reply decodes and a
+// second prompt is read beside it; the second time, the backend's layouts
+// fail as on a full device while that prompt is read. The backend is given
+// the waiting conversation, the least recently used, and goes on: both
+// replies are the replies of the first time, the waiting conversation's slot
+// is empty, and its next call is answered as its first was.
+func TestAConversationGivenUpForRoomLeavesTheRepliesDecodingAsTheyWere(t *testing.T) {
+	e := batchEngine(t, 4)
+	fail, ok := e.bk.(interface{ FailAllocs(int) })
+	if !ok {
+		t.Skip("the backend's layouts cannot be failed")
+	}
+	if _, ok := e.bk.(engine.RoomMaker); !ok {
+		t.Skip("the backend asks nobody for room")
+	}
+	opts := Options{Temp: 0, MaxTokens: 24}
+	waiting := userPrompt("Name three colours of the rainbow, in one line.")
+	a := userPrompt("Count from 1 to 30, one number per line.")
+	b := userPrompt("List the days of the week, one per line.")
+	run := func(failing bool) (string, string, string) {
+		e.ResetSessions()
+		w := decodeTogether(t, e, [][]Message{waiting}, opts)[0]
+		ra, err := e.BeginChat(a, opts, nil)
+		if err != nil || ra == nil {
+			t.Fatalf("BeginChat a: %v %v", ra, err)
+		}
+		for i := 0; i < 3; i++ {
+			e.StepChats([]Reply{ra})
+		}
+		if failing {
+			fail.FailAllocs(2) // the layout, and the layout after the reclaim
+			defer fail.FailAllocs(0)
+		}
+		rb, err := e.BeginChat(b, opts, nil)
+		if err != nil || rb == nil {
+			t.Fatalf("BeginChat b (failing: %v): %v %v", failing, rb, err)
+		}
+		live := []Reply{ra, rb}
+		out := map[Reply]string{}
+		for len(live) > 0 {
+			e.StepChats(live)
+			for j := len(live) - 1; j >= 0; j-- {
+				if live[j].Done() {
+					out[live[j]] = e.FinishChat(live[j])
+					live = slices.Delete(live, j, j+1)
+				}
+			}
+		}
+		return w, out[ra], out[rb]
+	}
+	holding := func() int {
+		n := 0
+		for _, s := range e.slots {
+			if s != nil && s.Caches != nil {
+				n++
+			}
+		}
+		return n
+	}
+	w0, a0, b0 := run(false)
+	if got := holding(); got != 3 {
+		t.Fatalf("with room %d slots hold a conversation, want 3", got)
+	}
+	w1, a1, b1 := run(true)
+	if got := holding(); got != 2 {
+		t.Errorf("after layouts failed %d slots hold a conversation, want 2: the waiting one given up", got)
+	}
+	if w1 != w0 || a1 != a0 || b1 != b0 {
+		t.Errorf("replies with a conversation given up:\n waiting %q / %q\n a %q / %q\n b %q / %q", w0, w1, a0, a1, b0, b1)
+	}
+	if again := decodeTogether(t, e, [][]Message{waiting}, opts)[0]; again != w0 {
+		t.Errorf("the conversation given up, at its next call: %q, want %q", again, w0)
+	}
+}

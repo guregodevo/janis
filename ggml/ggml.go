@@ -1378,6 +1378,10 @@ func (b *Backend) allocCtx(ctx *C.struct_ggml_context) C.ggml_backend_buffer_t {
 // failAllocs is how many graph layouts fail as on a full device: for tests.
 var failAllocs int
 
+// FailAllocs makes the next n graph layouts fail as on a full device: for
+// the engine's tests of what it does with no room.
+func (b *Backend) FailAllocs(n int) { failAllocs = n }
+
 // flush computes whatever is recorded (a readback, Eval, Sweep need it).
 func (b *Backend) flush() {
 	b.mu.Lock()
