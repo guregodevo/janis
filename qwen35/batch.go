@@ -359,6 +359,13 @@ func holdRows(b engine.Backend, caches [][]qwen.LayerCache, offsets []int, on []
 	}
 }
 
+// Replays reports whether a step of these conversations at these offsets is
+// the recorded step run again: nothing is stacked, recorded or allocated
+// for it (qwen.WouldReplay).
+func (d *BatchDecoder) Replays(offsets []int, caches [][]qwen.LayerCache) bool {
+	return d.step != nil && d.same(caches) && d.step.FitsRows(offsets)
+}
+
 // Ran is how the last Step ran (Last).
 func (d *BatchDecoder) Ran() string { return d.Last }
 

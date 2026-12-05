@@ -283,6 +283,12 @@ func (s *Server) nextWaiting(last bool) *pendingChat {
 // one of them ends. Alone, it is answered with llm.ErrNoRoom.
 func (s *Server) start(b Batcher, pc *pendingChat, replies *[]llm.Reply, owners *[]*pendingChat) bool {
 	pc.started, pc.decodingAtStart = time.Now(), len(*replies)
+	if h, ok := b.(interface{ PromptsWaiting(int) }); ok {
+		s.batch.mu.Lock()
+		n := len(s.batch.waiting)
+		s.batch.mu.Unlock()
+		h.PromptsWaiting(n)
+	}
 	r, err := b.BeginChat(pc.msgs, pc.opts, pc.onDelta)
 	pc.begun = time.Now()
 	switch {

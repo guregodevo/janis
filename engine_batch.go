@@ -45,37 +45,79 @@ func (e *Engine) slicesOn() bool {
 	return prefillSlice > 0 && e.q35 != nil && e.moveRowsOn()
 }
 
+// PromptsWaiting tells the engine how many prompts wait behind the one the
+// server begins next. With any, the prompt is read in one piece: 20 prompts
+// at once read in slices gave the replies begun 3 steps a prompt, at 1 to
+// 19 rows, and the last prompt its first token 1.2 s later (a burst of 20 of
+// the 27B 710–723 → 676–677 tok/s, RTX 5090, 2026-12-05).
+func (e *Engine) PromptsWaiting(n int) { e.promptsWaiting = n }
+
 // keepsStepFor: the batch's recorded step stays while slot reads a prompt
 // in slices (slicesOn), so that a step between two slices is the step
 // replayed, ~20 ms at 20 rows of the 27B, not a step run plain and recorded
 // again, ~120 ms (finding 113: the first token 0.12 s later, a burst 4.5%
-// lower). Only when slot is no row of the batch and none of its caches is a
-// row of a stack; else the step is settled as before.
+// lower). Only when no other prompt waits, slot is no row of the batch,
+// none of its caches is a row of a stack, and the replies of the last step
+// would replay it (replaysBetween); else the step is settled as before and
+// the prompt read in one piece.
 func (e *Engine) keepsStepFor(slot int) bool {
-	return e.slicesOn() && e.slotStep != nil && !slices.Contains(e.slotStep, slot) && !e.slots[slot].Lent()
+	return e.slicesOn() && e.promptsWaiting == 0 && e.slotStep != nil && !slices.Contains(e.slotStep, slot) &&
+		!e.slots[slot].Lent() && e.replaysBetween() != nil
+}
+
+// replaysBetween is the replies a step between two slices decodes, nil for
+// no step: the replies of the last StepChats, when none of them is done and
+// not finished (its row is in the batch's stacks until the server finishes
+// it, and a step of the others alone rebuilt the stacks without it: "a
+// reused slot's row read past a stack rebuilt smaller between slices",
+// finding 113), and their step is the recorded one run again. A step that
+// stacks rows or records asks the device for memory in the middle of a
+// prompt: with none, the batch was left half moved, the prompt put back in
+// the queue as if it had found no room itself, and the next step read freed
+// tensors (8 agents of the 27B, a SIGSEGV in the join's layout, 2026-12-05).
+func (e *Engine) replaysBetween() []Reply {
+	var live []Reply
+	var gens []*qwen.Gen
+	for _, r := range e.stepReplies {
+		c, ok := r.(*chatGen)
+		if !ok {
+			return nil
+		}
+		if !e.slotBusy[c.slot] {
+			continue // finished since the last step
+		}
+		if r.Done() {
+			return nil
+		}
+		live, gens = append(live, r), append(gens, c.g)
+	}
+	st, ok := e.slotDecoder.(qwen.BatchStepper)
+	if len(live) == 0 || !ok || !qwen.WouldReplay(st, gens) {
+		return nil
+	}
+	return live
 }
 
 // stepBetween decodes one token of the replies of the last StepChats that
 // are not done, between two slices of a prompt (prefillSlice). On moving
-// rows it steps nothing while one of them is done and not finished: its row
-// is in the batch's stacks until the server finishes it, and a step of the
-// others alone rebuilt the stacks without it (finding 113: "a reused slot's
-// row read past a stack rebuilt smaller between slices").
+// rows only a step that replays (replaysBetween), and a failure in it is the
+// batch's, not the prompt's: it goes up as a step's failure does, to the
+// reset of every session.
 func (e *Engine) stepBetween() {
 	var live []Reply
-	for _, r := range e.stepReplies {
-		c, isChat := r.(*chatGen)
-		if isChat && !e.fixedRowsOn() {
-			if !e.slotBusy[c.slot] {
-				continue // finished since the last step
-			}
-			if r.Done() {
-				return
+	if e.fixedRowsOn() {
+		for _, r := range e.stepReplies {
+			if !r.Done() {
+				live = append(live, r)
 			}
 		}
-		if !r.Done() {
-			live = append(live, r)
-		}
+	} else {
+		live = e.replaysBetween()
+		defer func() {
+			if r := recover(); r != nil {
+				panic(fmt.Sprintf("llm: a step between a prompt's slices failed: %v", r))
+			}
+		}()
 	}
 	if len(live) == 0 {
 		return
@@ -623,6 +665,7 @@ func noRoom(r any) bool {
 // once the slot is picked. Called under mlxComputeMu.
 func (e *Engine) beginSlot(slot int, ids []int32, maxTok int, p qwen.SampleParams) *qwen.Gen {
 	t := time.Now()
+	sliced := false // the prompt is read in slices with steps between (keepsStepFor)
 	if qwen.MarksToHost(e.bk, e.slots, true) > 0 {
 		e.slotStats.add("marks to host", time.Since(t)) // the last prompt's, before this one is read
 		t = time.Now()
@@ -631,7 +674,7 @@ func (e *Engine) beginSlot(slot int, ids []int32, maxTok int, p qwen.SampleParam
 		qwen.Reclaim(e.bk, e.slots, slot) // the prefill uses the slot alone
 		e.slotStats.add("reclaim", time.Since(t))
 	} else if e.moveRowsOn() {
-		if !e.keepsStepFor(slot) {
+		if sliced = e.keepsStepFor(slot); !sliced {
 			e.settleStep(slot) // the prefill uses the slot alone; the others stay stacked
 			e.slotStats.add("settle", time.Since(t))
 		}
@@ -666,12 +709,14 @@ func (e *Engine) beginSlot(slot int, ids []int32, maxTok int, p qwen.SampleParam
 			defer func() { s.PrefillChunk, s.BetweenChunks = chunk, between }()
 		}
 		g = s.BeginLate(e.bk, ids, maxTok, p) // the last token in the next step
-	} else if s := e.slots[slot]; e.slicesOn() {
+	} else if s := e.slots[slot]; sliced {
 		maxChunk, between := s.MaxChunk, s.BetweenChunks
 		s.MaxChunk, s.BetweenChunks = prefillSlice, e.stepBetween
 		e.stepsBetween = 0
-		g = s.Begin(e.bk, ids, maxTok, p)
-		s.MaxChunk, s.BetweenChunks = maxChunk, between
+		func() {
+			defer func() { s.MaxChunk, s.BetweenChunks = maxChunk, between }()
+			g = s.Begin(e.bk, ids, maxTok, p)
+		}()
 		// One more token for the replies decoding before this one joins
 		// them: the join and the step after it then make a gap of their
 		// own, not one with the prompt's last slice.

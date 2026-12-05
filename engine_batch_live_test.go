@@ -417,7 +417,7 @@ func TestMovingRowsAPromptReadInSlicesWithStepsBetweenGivesTheRepliesAlone(t *te
 // MOVING ROWS, A REPLY THAT ENDS WHILE A PROMPT IS READ IN SLICES IS
 // FINISHED AFTER IT.
 //
-// A reply of 4 tokens decodes; a second prompt is read 4 tokens at a time,
+// A reply of 8 tokens decodes; a second prompt is read 4 tokens at a time,
 // and the steps between its slices end the first reply. The first reply's
 // row stays in the batch's stacks until the server finishes it, so no step
 // runs for the rest of the prompt. Both texts are the ones Chat gives alone.
@@ -428,7 +428,7 @@ func TestMovingRowsAReplyThatEndsWhileAPromptIsReadInSlicesIsFinishedAfterIt(t *
 	t.Cleanup(func() { prefillSlice = slice })
 	e := batchEngine(t, 3)
 	sameKernels(t)
-	short, long := Options{Temp: 0, MaxTokens: 4}, Options{Temp: 0, MaxTokens: 12}
+	short, long := Options{Temp: 0, MaxTokens: 8}, Options{Temp: 0, MaxTokens: 12}
 	a := userPrompt("Name three prime numbers.")
 	b := userPrompt("Write one sentence about the sea, and nothing else. Keep it under twenty words, and do not use the word blue.")
 	fresh := func() {
@@ -447,7 +447,9 @@ func TestMovingRowsAReplyThatEndsWhileAPromptIsReadInSlicesIsFinishedAfterIt(t *
 	if err != nil || ra == nil {
 		t.Fatalf("BeginChat a: %v %v", ra, err)
 	}
-	e.StepChats([]Reply{ra})
+	for i := 0; i < 3; i++ { // plain, recorded, replayed: the steps between slices replay it
+		e.StepChats([]Reply{ra})
+	}
 	rb, err := e.BeginChat(b, long, nil) // its slices' steps end a
 	if err != nil || rb == nil {
 		t.Fatalf("BeginChat b: %v %v", rb, err)

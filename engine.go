@@ -159,11 +159,14 @@ type Engine struct {
 	forked int
 	// slotPrompt is the prompt each busy slot's reply answers: until the
 	// reply ends its session's IDs are still the turn before.
-	slotPrompt  [][]int32
-	slotPacks   int // replies moved to a free slot before them (packSlots)
-	poolGrows   int // times the pools were given more room (growPools)
-	slotDecoder slotDecoder
-	slotStep    []int // the slots of the last StepChats, in its order
+	slotPrompt [][]int32
+	// promptsWaiting is how many prompts wait behind the one being begun
+	// (PromptsWaiting): with any, a prompt is read in one piece.
+	promptsWaiting int
+	slotPacks      int // replies moved to a free slot before them (packSlots)
+	poolGrows      int // times the pools were given more room (growPools)
+	slotDecoder    slotDecoder
+	slotStep       []int // the slots of the last StepChats, in its order
 	// stepReplies are the replies of the last StepChats; stepsBetween the
 	// time a prefill in slices gave to their steps (prefillSlice).
 	stepReplies  []Reply

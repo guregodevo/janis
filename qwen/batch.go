@@ -1036,6 +1036,26 @@ func anyDone(gens []*Gen) bool {
 	return false
 }
 
+// WouldReplay reports whether StepBatch of gens, none of them done, runs the
+// stepper's recorded step again: no stack is built, no step recorded, no
+// memory asked for. False for a stepper that cannot tell.
+func WouldReplay(st BatchStepper, gens []*Gen) bool {
+	r, ok := st.(interface {
+		Replays(offsets []int, caches [][]LayerCache) bool
+	})
+	if !ok || len(gens) == 0 {
+		return false
+	}
+	offsets := make([]int, len(gens))
+	for j, g := range gens {
+		if g.done {
+			return false
+		}
+		offsets[j] = g.valid
+	}
+	return r.Replays(offsets, gensCaches(gens))
+}
+
 func liveGens(gens []*Gen) []*Gen {
 	var live []*Gen
 	for _, g := range gens {
