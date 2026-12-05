@@ -43,3 +43,6 @@
 | nsys's OS trace on a Go program | it recorded one row: Go's locks do not go through libc. Locks are read from Go's mutex and block profiles | 133 |
 | A client that sleeps between requests | each sleep showed as 0.3 s of GPU idle in the trace | 133 |
 | vLLM traced without `--cuda-graph-trace=node` | its forward is one CUDA graph: the trace showed 29 kernels a step and a GPU 90% idle | 135 |
+| A kernel timed on one weight repeated | the GPU's cache served it: 2.08 TB/s, above the memory's speed. Cycle several weights | 137 |
+| A kernel timed alone against the same kernel in a step | the host capped the card's power: the step ran at the cap with a lower clock, the kernel alone did not | 138 |
+| `nsys profile` of a `go test` binary | no kernels in the trace: the test's exit flushes no CUDA activity. `nsys launch`, then `start` and `stop` while the test sleeps | 137 |
