@@ -311,6 +311,49 @@ func (e *Engine) pickSlot(ids []int32) int {
 	return other
 }
 
+// makeRoom drops conversations that wait for their next call, the least
+// recently used first, until the replies decoding, a prompt of need tokens
+// on slot among them, fit the token budget with the ones left: a decoding
+// reply's tokens count kvCopies times (defaultTokenBudget), a waiting
+// conversation's once. Uncounted, 8 agents' conversations of 10k to 25k
+// tokens filled an RTX 5090 beside the replies the budget let in, and a
+// step that found no room failed every reply and dropped every
+// conversation (2026-12-05). A dropped conversation is read again at its
+// next call.
+func (e *Engine) makeRoom(slot, need int) {
+	if tokenBudget <= 0 {
+		return
+	}
+	dropped := 0
+	for {
+		waiting, lru := 0, -1
+		for i, s := range e.slots {
+			if e.slotBusy[i] || i == slot || len(s.IDs) == 0 {
+				continue
+			}
+			waiting += len(s.IDs)
+			if lru < 0 || e.slotUsed[i] < e.slotUsed[lru] {
+				lru = i
+			}
+		}
+		if lru < 0 || kvCopies*(e.tokensHeld()+need)+waiting <= kvCopies*tokenBudget {
+			break
+		}
+		e.slots[lru].Reset(e.bk)
+		e.slotFirst[lru] = 0
+		dropped++
+	}
+	if dropped == 0 {
+		return
+	}
+	if sw, ok := e.bk.(engine.Sweeper); ok {
+		sw.Sweep()
+	}
+	if e.slotStats != nil {
+		e.slotStats.dropped += dropped
+	}
+}
+
 // sameConversation is whether a prompt that shares n tokens with slot i is
 // the conversation the slot holds, further on or cut back (its next turn, a
 // reply made again, an edited or rewound turn): it shares the prompt that
@@ -361,6 +404,7 @@ func (e *Engine) BeginChat(msgs []Message, opts Options, onDelta func(string)) (
 		// whose prefill found no room does.
 		return nil, fmt.Errorf("%w: %d tokens beside %d, a budget of %d", ErrNoRoom, need, held, tokenBudget)
 	}
+	e.makeRoom(slot, need)
 	g, err := e.beginSlotOrNoRoom(slot, ids, maxTok, p)
 	if err == nil && g != nil {
 		e.slotTokens[slot] = need
