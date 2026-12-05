@@ -156,6 +156,9 @@ func (g *Gen) commit() {
 // Done reports whether the reply has ended.
 func (g *Gen) Done() bool { return g.done }
 
+// Len is how many tokens the reply has so far.
+func (g *Gen) Len() int { return len(g.gen) }
+
 // Finish records the prompt and the reply as the session's tokens, for the
 // next prompt's prefix reuse, and returns the reply.
 func (g *Gen) Finish() []int32 {
@@ -1034,6 +1037,26 @@ func anyDone(gens []*Gen) bool {
 		}
 	}
 	return false
+}
+
+// WouldReplay reports whether StepBatch of gens, none of them done, runs the
+// stepper's recorded step again: no stack is built, no step recorded, no
+// memory asked for. False for a stepper that cannot tell.
+func WouldReplay(st BatchStepper, gens []*Gen) bool {
+	r, ok := st.(interface {
+		Replays(offsets []int, caches [][]LayerCache) bool
+	})
+	if !ok || len(gens) == 0 {
+		return false
+	}
+	offsets := make([]int, len(gens))
+	for j, g := range gens {
+		if g.done {
+			return false
+		}
+		offsets[j] = g.valid
+	}
+	return r.Replays(offsets, gensCaches(gens))
 }
 
 func liveGens(gens []*Gen) []*Gen {

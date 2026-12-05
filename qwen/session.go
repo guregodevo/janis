@@ -177,6 +177,10 @@ type Session struct {
 	// so that the next conversation that shares it starts from this one
 	// (ForkFrom). Set by the engine for one prefill.
 	MarkAt int
+	// MaxChunk caps the prefill window whatever chose it, 0 for no cap: an
+	// engine that decodes a step of the other replies between chunks
+	// (BetweenChunks) bounds how long they wait for one.
+	MaxChunk int
 }
 
 type sessionMark struct{ at, used int }
@@ -429,6 +433,9 @@ func (s *Session) prefill(b engine.Backend, newIDs []int32, cancel func() bool, 
 	}
 	if s.PrefillChunk > 0 {
 		chunkSize = s.PrefillChunk
+	}
+	if s.MaxChunk > 0 && chunkSize > s.MaxChunk {
+		chunkSize = s.MaxChunk
 	}
 
 	if debugPrefill {

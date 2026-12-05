@@ -398,6 +398,135 @@ func TestMovingRowsRepliesThatJoinAndLeaveAreTheRepliesAlone(t *testing.T) {
 	joinAndLeave(t, 24, false)
 }
 
+// MOVING ROWS, A PROMPT READ IN SLICES WITH STEPS BETWEEN GIVES THE REPLIES
+// ALONE.
+//
+// MEMDOORLLM_PREFILL_SLICE on moving rows: a prompt is read 4 tokens at a time
+// and the reply decoding takes a step between two slices, on the batch's
+// recorded step, kept while the other slot reads. The join-and-leave
+// scenario: each text equals the one Chat gives alone, its prompt read in
+// the same slices.
+func TestMovingRowsAPromptReadInSlicesWithStepsBetweenGivesTheRepliesAlone(t *testing.T) {
+	moveRowsOn(t)
+	slice := prefillSlice
+	prefillSlice = 4
+	t.Cleanup(func() { prefillSlice = slice })
+	joinAndLeave(t, 24, false)
+}
+
+// MOVING ROWS, A PROMPT THAT COMES BEFORE THE BATCH'S STEP IS RECORDED IS
+// STILL READ IN SLICES.
+//
+// A reply has decoded one step, run plain, when a second prompt comes: the
+// batch has no recorded step yet. Its next steps run first, until it is
+// recorded, then the prompt is read 4 tokens at a time with steps between.
+// Each text equals the one Chat gives alone, and the first reply got its
+// tokens while the second prompt was read.
+func TestMovingRowsAPromptBeforeTheStepIsRecordedIsReadInSlicesAfterItIs(t *testing.T) {
+	moveRowsOn(t)
+	slice := prefillSlice
+	prefillSlice = 4
+	t.Cleanup(func() { prefillSlice = slice })
+	e := batchEngine(t, 3)
+	sameKernels(t)
+	opts := Options{Temp: 0, MaxTokens: 24}
+	a := userPrompt("Name three prime numbers.")
+	b := userPrompt("Write one sentence about the sea, and nothing else.")
+	fresh := func() {
+		if e.slotDecoder != nil {
+			e.slotDecoder.Settle()
+		}
+		e.session, e.slots = e.q35.NewSession(), nil
+		e.session.PrefillChunk = prefillSlice
+	}
+	fresh()
+	aloneA := e.Chat(a, opts)
+	fresh()
+	aloneB := e.Chat(b, opts)
+	fresh()
+	ra, err := e.BeginChat(a, opts, nil)
+	if err != nil || ra == nil {
+		t.Fatalf("BeginChat a: %v %v", ra, err)
+	}
+	e.StepChats([]Reply{ra}) // one step, plain: nothing recorded
+	before := ra.(*chatGen).g.Len()
+	rb, err := e.BeginChat(b, opts, nil)
+	if err != nil || rb == nil {
+		t.Fatalf("BeginChat b: %v %v", rb, err)
+	}
+	if got := ra.(*chatGen).g.Len() - before; got < 4 {
+		t.Errorf("the first reply got %d tokens while the second prompt was read, want the steps before and between its slices", got)
+	}
+	live := []Reply{ra, rb}
+	out := map[Reply]string{}
+	for len(live) > 0 {
+		e.StepChats(live)
+		for j := len(live) - 1; j >= 0; j-- {
+			if live[j].Done() {
+				out[live[j]] = e.FinishChat(live[j])
+				live = slices.Delete(live, j, j+1)
+			}
+		}
+	}
+	if out[ra] != aloneA || out[rb] != aloneB {
+		t.Errorf("a %q, alone %q\nb %q, alone %q", out[ra], aloneA, out[rb], aloneB)
+	}
+}
+
+// MOVING ROWS, A REPLY THAT ENDS WHILE A PROMPT IS READ IN SLICES IS
+// FINISHED AFTER IT.
+//
+// A reply of 8 tokens decodes; a second prompt is read 4 tokens at a time,
+// and the steps between its slices end the first reply. The first reply's
+// row stays in the batch's stacks until the server finishes it, so no step
+// runs for the rest of the prompt. Both texts are the ones Chat gives alone.
+func TestMovingRowsAReplyThatEndsWhileAPromptIsReadInSlicesIsFinishedAfterIt(t *testing.T) {
+	moveRowsOn(t)
+	slice := prefillSlice
+	prefillSlice = 4
+	t.Cleanup(func() { prefillSlice = slice })
+	e := batchEngine(t, 3)
+	sameKernels(t)
+	short, long := Options{Temp: 0, MaxTokens: 8}, Options{Temp: 0, MaxTokens: 12}
+	a := userPrompt("Name three prime numbers.")
+	b := userPrompt("Write one sentence about the sea, and nothing else. Keep it under twenty words, and do not use the word blue.")
+	fresh := func() {
+		if e.slotDecoder != nil {
+			e.slotDecoder.Settle()
+		}
+		e.session, e.slots = e.q35.NewSession(), nil
+		e.session.PrefillChunk = prefillSlice
+	}
+	fresh()
+	aloneA := e.Chat(a, short)
+	fresh()
+	aloneB := e.Chat(b, long)
+	fresh()
+	ra, err := e.BeginChat(a, short, nil)
+	if err != nil || ra == nil {
+		t.Fatalf("BeginChat a: %v %v", ra, err)
+	}
+	for i := 0; i < 3; i++ { // plain, recorded, replayed: the steps between slices replay it
+		e.StepChats([]Reply{ra})
+	}
+	rb, err := e.BeginChat(b, long, nil) // its slices' steps end a
+	if err != nil || rb == nil {
+		t.Fatalf("BeginChat b: %v %v", rb, err)
+	}
+	if !ra.Done() {
+		t.Fatalf("the first reply did not end while the second prompt was read: the test wants a longer prompt")
+	}
+	togetherA := e.FinishChat(ra)
+	live := []Reply{rb}
+	for !rb.Done() {
+		e.StepChats(live)
+	}
+	togetherB := e.FinishChat(rb)
+	if togetherA != aloneA || togetherB != aloneB {
+		t.Errorf("a %q, alone %q\nb %q, alone %q", togetherA, aloneA, togetherB, aloneB)
+	}
+}
+
 // MOVING ROWS, A ROW THAT FILLS ITS POOL IS POOLED AGAIN.
 //
 // MEMDOORLLM_MOVE_ROWS=1, replies 600 tokens long in pools with 256 tokens of
@@ -459,7 +588,7 @@ func joinAndLeave(t *testing.T, maxTokens int, fixed bool) map[string]int {
 		// A prompt read in slices is compared with the same slices read
 		// alone: on a GPU the slices' sums round otherwise than the whole
 		// prompt's, and a near tie flips (RTX 5090, 2026-12-02).
-		e.session.PrefillChunk = prefillSlice
+		e.session.PrefillChunk = max(prefillSlice, 0)
 	}
 	followUp := func(reply string) []Message {
 		return append(append([]Message{}, a...), Message{Role: "assistant", Content: reply}, Message{Role: "user", Content: "Now name three more."})
