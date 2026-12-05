@@ -703,3 +703,51 @@ func TestZerosAreZerosMadeWhereTheyLive(t *testing.T) {
 		}
 	}
 }
+
+// A FLUSH THAT FINDS NO ROOM AFTER THE RECLAIM IS COMPUTED AFTER SOMETHING
+// IS GIVEN UP FOR IT.
+//
+// A layout that fails before and after the device is given back what
+// nothing holds asks OnNoRoom's function, frees the tensor it gives up, a
+// pinned one, and gives the values a flush with room gives. When the
+// function gives nothing the flush panics as it did.
+func TestAFlushWithNoRoomIsComputedAfterATensorIsGivenUp(t *testing.T) {
+	g := New()
+	defer g.Close()
+	defer func() { failAllocs = 0 }()
+	in := rnd(64, 5)
+	want := g.Floats(g.SiLU(g.FromFloats(in, 8, 8)))
+	held := g.FromFloats(rnd(4096, 6), 4096)
+	g.Pin(held)
+	asked := 0
+	g.OnNoRoom(func() []engine.Tensor {
+		asked++
+		if asked > 1 {
+			return nil
+		}
+		return []engine.Tensor{held}
+	})
+	failAllocs = 2
+	got := g.Floats(g.SiLU(g.FromFloats(in, 8, 8)))
+	if asked != 1 || !as(held).freed {
+		t.Fatalf("asked %d times, the tensor given up freed: %v; want once, freed", asked, as(held).freed)
+	}
+	diffOK(t, "SiLU after a tensor was given up", 0, got, want)
+
+	failAllocs = 2
+	func() {
+		defer func() {
+			if r := recover(); r == nil || !strings.Contains(fmt.Sprint(r), "no room on the device") {
+				t.Errorf("with nothing to give up: %v, want the no-room panic", r)
+			}
+		}()
+		g.Floats(g.SiLU(g.FromFloats(in, 8, 8)))
+	}()
+	if asked != 2 {
+		t.Errorf("asked %d times in all, want 2", asked)
+	}
+	failAllocs = 0
+	if v := g.Floats(g.SiLU(g.FromFloats(in, 8, 8))); len(v) != 64 {
+		t.Errorf("after the panic the backend gives %d values", len(v))
+	}
+}

@@ -145,8 +145,15 @@ type Engine struct {
 	slotUsed []int
 	// slotTokens is what each busy slot holds against tokenBudget: its
 	// prompt and the most its reply may add.
-	slotTokens  []int
-	slotClock   int
+	slotTokens []int
+	// slotFirst is the length of the prompt that began the conversation each
+	// slot holds, 0 for none: a prompt that shares less with the slot is
+	// another conversation (pickSlot).
+	slotFirst []int
+	slotClock int
+	// beginning is the slot BeginChat reads a prompt on, -1 for none: it is
+	// not busy yet, and not given up for room (giveUpWaiting).
+	beginning   int
 	slotPacks   int // replies moved to a free slot before them (packSlots)
 	poolGrows   int // times the pools were given more room (growPools)
 	slotDecoder slotDecoder

@@ -163,6 +163,11 @@ func (e *Engine) slotSessions() {
 	e.slotBusy = make([]bool, n)
 	e.slotTokens = make([]int, n)
 	e.slotUsed = make([]int, n)
+	e.slotFirst = make([]int, n)
+	e.beginning = -1
+	if rm, ok := e.bk.(engine.RoomMaker); ok {
+		rm.OnNoRoom(e.giveUpWaiting)
+	}
 	newSession := e.newSlotSession()
 	e.slots[0] = e.session
 	if e.ink2 != nil && (e.vision != nil || e.session.Speculator != nil) {
@@ -268,24 +273,94 @@ func (e *Engine) growPools() {
 	e.restackSlots(qwen.PoolFullAt(e.slots))
 }
 
-// pickSlot is the free slot whose tokens share the longest prefix with ids,
-// the least recently used among equals; -1 when every slot is busy. An
-// agent's next call lands on the slot that holds its conversation. With
-// engine.RowPrefix on fixed rows the first among equals: the replies stay
-// in the first slots, which are the ones a step computes.
+// pickSlot is the free slot for a prompt, -1 when every slot is busy: the
+// slot that holds its conversation (sameConversation), the one sharing the
+// longest prefix; else an empty slot; else the least recently used. An
+// agent's next call lands on the slot that holds its conversation, and a
+// new conversation leaves the others' slots alone: taking the free slot
+// with the longest shared prefix, 8 agents with one system prompt of 8,004
+// tokens wrote over each other's conversations, 12 of 20 slots empty, and
+// read 442k prompt tokens in 300 s where their own slots would have read
+// ~100k (RTX 5090, the 27B, 2026-12-05). The least recently used among
+// equals; with engine.RowPrefix on fixed rows the first among equals: the
+// replies stay in the first slots, which are the ones a step computes.
 func (e *Engine) pickSlot(ids []int32) int {
-	best, bestLen := -1, -1
 	firstSlots := engine.RowPrefix > 0 && e.fixedRowsOn()
+	older := func(i, than int) bool { return than < 0 || (!firstSlots && e.slotUsed[i] < e.slotUsed[than]) }
+	same, sameLen, empty, other := -1, -1, -1, -1
 	for i, s := range e.slots {
 		if e.slotBusy[i] {
 			continue
 		}
 		n := sharedPrefix(s.IDs, ids)
-		if n > bestLen || (n == bestLen && !firstSlots && e.slotUsed[i] < e.slotUsed[best]) {
-			best, bestLen = i, n
+		switch {
+		case e.sameConversation(i, n):
+			if n > sameLen || (n == sameLen && older(i, same)) {
+				same, sameLen = i, n
+			}
+		case len(s.IDs) == 0:
+			if older(i, empty) {
+				empty = i
+			}
+		case older(i, other):
+			other = i
 		}
 	}
-	return best
+	switch {
+	case same >= 0:
+		return same
+	case empty >= 0:
+		return empty
+	}
+	return other
+}
+
+// giveUpWaiting gives the backend, out of room in the middle of an
+// allocation, the caches of the least recently used conversation that waits
+// for its next call (engine.RoomMaker); none when no conversation waits.
+// That conversation is read again at its next call. Without it a step that
+// found no room failed every reply and dropped every conversation: 8
+// agents' conversations of 10k to 25k tokens fill an RTX 5090 beside the
+// replies the token budget lets in, which counts the replies decoding and
+// not the conversations waiting (2026-12-05). Called by the backend, inside
+// one of its calls: it calls nothing of the backend.
+func (e *Engine) giveUpWaiting() []engine.Tensor {
+	kept := map[int]bool{} // caches that are rows of a stack: left as they are
+	for {
+		lru := -1
+		for i, s := range e.slots {
+			if e.slotBusy[i] || i == e.beginning || kept[i] || s == nil || s.Caches == nil {
+				continue
+			}
+			if lru < 0 || e.slotUsed[i] < e.slotUsed[lru] {
+				lru = i
+			}
+		}
+		if lru < 0 {
+			return nil
+		}
+		tokens := len(e.slots[lru].IDs)
+		ts := e.slots[lru].GiveUp()
+		if ts == nil {
+			kept[lru] = true
+			continue
+		}
+		e.slotFirst[lru] = 0
+		if e.slotStats != nil {
+			e.slotStats.dropped++
+		}
+		log.Printf("memdoorllm: no room on the device: the conversation waiting on slot %d (%d tokens) is dropped, and read again at its next call", lru, tokens)
+		return ts
+	}
+}
+
+// sameConversation is whether a prompt that shares n tokens with slot i is
+// the conversation the slot holds, further on or cut back (its next turn, a
+// reply made again, an edited or rewound turn): it shares the prompt that
+// conversation began with. Sharing less, a system prompt, it is another
+// conversation.
+func (e *Engine) sameConversation(i, n int) bool {
+	return e.slotFirst[i] > 0 && n >= e.slotFirst[i]-1
 }
 
 func sharedPrefix(a, b []int32) int {
@@ -321,6 +396,9 @@ func (e *Engine) BeginChat(msgs []Message, opts Options, onDelta func(string)) (
 	if slot < 0 {
 		return nil, ErrNoSlot
 	}
+	began := !e.sameConversation(slot, sharedPrefix(e.slots[slot].IDs, ids))
+	e.beginning = slot
+	defer func() { e.beginning = -1 }()
 	need := len(ids) + maxTok
 	if held := e.tokensHeld(); tokenBudget > 0 && held > 0 && held+need > tokenBudget {
 		// Beside the replies decoding, this one's tokens would pass what
@@ -331,6 +409,9 @@ func (e *Engine) BeginChat(msgs []Message, opts Options, onDelta func(string)) (
 	g, err := e.beginSlotOrNoRoom(slot, ids, maxTok, p)
 	if err == nil && g != nil {
 		e.slotTokens[slot] = need
+		if began {
+			e.slotFirst[slot] = len(ids)
+		}
 	}
 	if err != nil {
 		return nil, err
@@ -357,6 +438,7 @@ func (e *Engine) beginSlotOrNoRoom(slot int, ids []int32, maxTok int, p qwen.Sam
 		}
 		e.slots[slot].Reset(e.bk)
 		e.slotBusy[slot] = false
+		e.slotFirst[slot] = 0
 		if sw, ok := e.bk.(engine.Sweeper); ok {
 			sw.Sweep()
 		}
@@ -568,6 +650,7 @@ func (e *Engine) packSlots(rs []Reply) {
 		e.slotBusy[free], e.slotBusy[last] = true, false
 		e.slotTokens[free], e.slotTokens[last] = e.slotTokens[last], 0
 		e.slotUsed[free], e.slotUsed[last] = e.slotUsed[last], e.slotUsed[free]
+		e.slotFirst[free], e.slotFirst[last] = e.slotFirst[last], e.slotFirst[free]
 		for _, r := range rs {
 			if c := r.(*chatGen); c.slot == last {
 				c.slot = free
@@ -606,6 +689,7 @@ func (e *Engine) ResetSessions() {
 	for i := range e.slotBusy {
 		e.slotBusy[i] = false
 		e.slotTokens[i] = 0
+		e.slotFirst[i] = 0
 	}
 	e.slotStep = nil
 	if sw, ok := e.bk.(engine.Sweeper); ok {
