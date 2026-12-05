@@ -168,6 +168,10 @@ type Session struct {
 	// least recently returned to forgotten first.
 	marks []sessionMark
 	uses  int
+	// parked: the caches are in host memory, moved there for the room they
+	// took on the device while the conversation waits for its next call
+	// (Park); the next prompt brings them back (Unpark).
+	parked bool
 }
 
 type sessionMark struct{ at, used int }
@@ -318,6 +322,7 @@ func canTruncate(caches []LayerCache, n int) bool {
 // a recorded decode step writes the latest state in place; the last prompt
 // token's chunk makes new ones from the marked state.
 func (s *Session) prefill(b engine.Backend, newIDs []int32, cancel func() bool, endMark bool) ([]float32, bool) {
+	s.Unpark(b)
 	clk := newPhaseClock()
 	sw, _ := b.(engine.Sweeper)
 	old := cacheTensors(s.Caches) // previous turn's caches, to be freed

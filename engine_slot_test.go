@@ -88,6 +88,8 @@ func (h *heldTensor) Shape() []int { return *h }
 type oneCache struct {
 	t    *heldTensor
 	lent bool
+	host engine.HostCopy // while parked
+	was  *heldTensor
 }
 
 func (c *oneCache) Len() int                     { return 1 }
@@ -95,8 +97,48 @@ func (c *oneCache) CanTruncate(int) bool         { return true }
 func (c *oneCache) Truncate(engine.Backend, int) {}
 func (c *oneCache) Mark()                        {}
 func (c *oneCache) Forget(int)                   {}
-func (c *oneCache) Tensors() []engine.Tensor     { return []engine.Tensor{c.t} }
-func (c *oneCache) Lent() bool                   { return c.lent }
+func (c *oneCache) Tensors() []engine.Tensor {
+	if c.t == nil {
+		return nil
+	}
+	return []engine.Tensor{c.t}
+}
+func (c *oneCache) Lent() bool { return c.lent }
+
+// Park moves the cache's tensor to host memory, unless it is a view
+// (qwen.Parker).
+func (c *oneCache) Park(keep func(engine.Tensor) engine.HostCopy) ([]engine.Tensor, bool) {
+	h := keep(c.t)
+	if h == nil {
+		return nil, false
+	}
+	c.host, c.was = h, c.t
+	c.t = nil
+	return []engine.Tensor{c.was}, true
+}
+func (c *oneCache) Unpark(engine.Backend) { c.t, c.host = c.was, nil }
+func (c *oneCache) ParkedBytes() int {
+	if c.host == nil {
+		return 0
+	}
+	return c.host.Size()
+}
+
+type hostBytes int
+
+func (h hostBytes) Size() int { return int(h) }
+
+// hostNow is a backend that copies to host memory in the middle of a call
+// (engine.HostNower): a tensor's first dimension is its bytes, a negative
+// one a tensor it cannot copy.
+type hostNow struct{ engine.Backend }
+
+func (hostNow) ToHostNow(t engine.Tensor) engine.HostCopy {
+	if n := t.Shape()[0]; n >= 0 {
+		return hostBytes(n)
+	}
+	return nil
+}
 
 // A backend out of room is given the least recently used conversation that
 // waits for its next call: not a reply decoding, not the slot a prompt is
@@ -129,5 +171,54 @@ func TestABackendOutOfRoomIsGivenTheLeastRecentlyUsedWaitingConversation(t *test
 		if e.slots[i].Caches == nil || len(e.slots[i].IDs) != 10 {
 			t.Errorf("slot %d lost its conversation", i)
 		}
+	}
+}
+
+// A backend that copies to host memory is given the least recently used
+// waiting conversation's tensors to free and the conversation stays, in
+// host memory: its slot still names it. One whose cache cannot be copied is
+// dropped. Past the host budget the least recently used parked conversation
+// is dropped.
+func TestAWaitingConversationIsMovedToHostMemoryForRoom(t *testing.T) {
+	was := parkBudget
+	defer func() { parkBudget = was }()
+	parkBudget = 250
+	e := slotsOf([][]int32{seq(0, 10), seq(100, 10), seq(200, 10), seq(300, 10)}, []int{5, 5, 5, 5})
+	e.bk = hostNow{}
+	e.beginning = -1
+	held := []*heldTensor{{100}, {100}, {-1}, {100}} // the third cannot be copied
+	for i, s := range e.slots {
+		s.Caches = []qwen.LayerCache{&oneCache{t: held[i]}}
+	}
+	e.slotUsed = []int{1, 2, 3, 4}
+	parked := func(i int) bool { return e.slots[i].Parked() && len(e.slots[i].IDs) == 10 && e.slotFirst[i] == 5 }
+	dropped := func(i int) bool { return e.slots[i].Caches == nil && len(e.slots[i].IDs) == 0 && e.slotFirst[i] == 0 }
+
+	for _, i := range []int{0, 1} { // 100 and 200 bytes of 250
+		if ts := e.giveUpWaiting(); len(ts) != 1 || ts[0] != engine.Tensor(held[i]) || !parked(i) {
+			t.Fatalf("given %v, slot %d parked: %v; want its tensor, the conversation in host memory", ts, i, parked(i))
+		}
+	}
+	if got := e.slots[0].ParkedBytes() + e.slots[1].ParkedBytes(); got != 200 {
+		t.Fatalf("%d bytes in host memory, want 200", got)
+	}
+	// The third cannot be copied: dropped.
+	if ts := e.giveUpWaiting(); len(ts) != 1 || ts[0] != engine.Tensor(held[2]) || !dropped(2) {
+		t.Fatalf("given %v, slot 2 dropped: %v; want its tensor, the conversation dropped", ts, dropped(2))
+	}
+	// The fourth is parked, 300 bytes of 250: the least recently used parked one goes.
+	if ts := e.giveUpWaiting(); len(ts) != 1 || ts[0] != engine.Tensor(held[3]) || !parked(3) {
+		t.Fatalf("given %v, slot 3 parked: %v", ts, parked(3))
+	}
+	if !dropped(0) || !parked(1) {
+		t.Errorf("past the host budget: slot 0 dropped %v, slot 1 parked %v; want both", dropped(0), parked(1))
+	}
+	if ts := e.giveUpWaiting(); ts != nil {
+		t.Errorf("given %v with nothing left on the device", ts)
+	}
+	// Unparked, a conversation holds its tensor again.
+	e.slots[1].Unpark(nil)
+	if e.slots[1].Parked() || len(e.slots[1].Caches[0].Tensors()) != 1 {
+		t.Errorf("slot 1 after Unpark: parked %v, tensors %v", e.slots[1].Parked(), e.slots[1].Caches[0].Tensors())
 	}
 }

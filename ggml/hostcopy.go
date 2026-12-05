@@ -3,6 +3,7 @@
 package ggml
 
 /*
+#include <stdlib.h>
 #include "ggml.h"
 #include "ggml-backend.h"
 
@@ -68,6 +69,37 @@ func (b *Backend) ToHost(t engine.Tensor) engine.HostCopy {
 		}
 	}
 	h.raw = b.Bytes(x)
+	runtime.KeepAlive(x)
+	return h
+}
+
+// ToHostNow is ToHost from inside OnNoRoom's function (engine.HostNower): the
+// backend is in the middle of a call, holding its lock, with a graph
+// recorded and not laid out. It flushes nothing and locks nothing: the
+// device finishes what it was given, and the tensor's bytes are read into
+// memory outside Go's heap. nil for a tensor not computed yet, a view or a
+// Q8_0 cache.
+func (b *Backend) ToHostNow(t engine.Tensor) engine.HostCopy {
+	x, ok := t.(*tensor)
+	if !ok || x == nil || x.freed || x.t == nil || x.t.data == nil || x.kv8() || !bool(C.ggml_is_contiguous(x.t)) {
+		return nil
+	}
+	n := int(C.ggml_nbytes(x.t))
+	h := &hostCopy{dt: x.dt, shape: append([]int(nil), x.shape...), off: x.firstPos()}
+	if n == 0 {
+		return h
+	}
+	mem := C.malloc(C.size_t(n))
+	if mem == nil {
+		return nil
+	}
+	C.ggml_backend_synchronize(b.be)
+	C.ggml_backend_tensor_get(x.t, mem, 0, C.size_t(n))
+	h.raw = unsafe.Slice((*byte)(mem), n)
+	runtime.SetFinalizer(h, func(h *hostCopy) {
+		C.free(unsafe.Pointer(&h.raw[0]))
+		h.raw = nil
+	})
 	runtime.KeepAlive(x)
 	return h
 }

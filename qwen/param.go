@@ -27,7 +27,100 @@ func (s *Session) Reset(b engine.Backend) {
 	if sw, ok := b.(engine.Sweeper); ok {
 		sw.Unpin(cacheTensors(s.Caches)...)
 	}
-	s.IDs, s.Caches, s.marks, s.uses = nil, nil, nil, 0
+	s.IDs, s.Caches, s.marks, s.uses, s.parked = nil, nil, nil, 0, false
+}
+
+// lentAny is whether a cache is a row of a batch's stack or pool.
+func lentAny(caches []LayerCache) bool {
+	for _, c := range caches {
+		if c == nil {
+			continue
+		}
+		if l, ok := c.(interface{ Lent() bool }); ok && l.Lent() {
+			return true
+		}
+		if kv, ok := c.(*KVCache); ok {
+			if p, _ := kv.Lent(); p != nil {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// Park moves the conversation's caches to host memory with keep, for a
+// backend out of room (engine.RoomMaker, engine.HostNower), and returns the
+// device tensors they held, to free: the conversation stays, and its next
+// prompt brings the caches back (Unpark) where a conversation given up is
+// read again. parked is false when the conversation is not in host memory
+// after the call: it holds nothing, is parked already or a cache is a row
+// of a batch's stack (nothing returned, nothing changed), or a cache could
+// not move, and the conversation is given up as GiveUp does (its tensors
+// returned). Like GiveUp it calls nothing of the backend but keep.
+func (s *Session) Park(keep func(engine.Tensor) engine.HostCopy) (ts []engine.Tensor, parked bool) {
+	if s.Caches == nil || s.parked || lentAny(s.Caches) {
+		return nil, false
+	}
+	for _, c := range s.Caches {
+		p, ok := c.(Parker)
+		var freed []engine.Tensor
+		if ok {
+			freed, ok = p.Park(keep)
+		}
+		if !ok {
+			ts = append(ts, cacheTensors(s.Caches)...)
+			s.IDs, s.Caches, s.marks, s.uses = nil, nil, nil, 0
+			return ts, false
+		}
+		ts = append(ts, freed...)
+	}
+	s.parked = true
+	return ts, true
+}
+
+// Parked is whether the conversation's caches are in host memory (Park).
+func (s *Session) Parked() bool { return s.parked }
+
+// ParkedBytes is the host memory a parked conversation takes.
+func (s *Session) ParkedBytes() int {
+	n := 0
+	if s.parked {
+		for _, c := range s.Caches {
+			if p, ok := c.(Parker); ok {
+				n += p.ParkedBytes()
+			}
+		}
+	}
+	return n
+}
+
+// Unpark brings a parked conversation's caches back to the device, pinned;
+// nothing for one that is not parked.
+func (s *Session) Unpark(b engine.Backend) {
+	if !s.parked {
+		return
+	}
+	for _, c := range s.Caches {
+		if p, ok := c.(Parker); ok {
+			p.Unpark(b)
+		}
+	}
+	s.parked = false
+	if sw, ok := b.(engine.Sweeper); ok {
+		pinCaches(sw, s.Caches)
+	}
+}
+
+// Forget drops a parked conversation, its host memory with it, and calls
+// nothing of the backend; the device tensors a cache still held (a mark)
+// are returned to free.
+func (s *Session) Forget() []engine.Tensor {
+	if s.Caches == nil {
+		return nil
+	}
+	ts := cacheTensors(s.Caches)
+	s.IDs, s.Caches, s.marks, s.uses, s.parked = nil, nil, nil, 0, false
+	return ts
 }
 
 // GiveUp drops the conversation and returns the tensors its caches held, for
@@ -36,21 +129,8 @@ func (s *Session) Reset(b engine.Backend) {
 // nothing, and keeps the conversation, when the session holds none or a
 // cache of its is a row of a batch's stack or pool.
 func (s *Session) GiveUp() []engine.Tensor {
-	if s.Caches == nil {
+	if s.Caches == nil || s.parked || lentAny(s.Caches) {
 		return nil
-	}
-	for _, c := range s.Caches {
-		if c == nil {
-			continue
-		}
-		if l, ok := c.(interface{ Lent() bool }); ok && l.Lent() {
-			return nil
-		}
-		if kv, ok := c.(*KVCache); ok {
-			if p, _ := kv.Lent(); p != nil {
-				return nil
-			}
-		}
 	}
 	ts := cacheTensors(s.Caches)
 	s.IDs, s.Caches, s.marks, s.uses = nil, nil, nil, 0

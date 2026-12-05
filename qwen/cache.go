@@ -62,6 +62,62 @@ type KVCache struct {
 	// reply being begun (LengthHinter), 0 when not told: a pool made for
 	// it has room for the reply, and is not made again when the row fills.
 	upTo int
+	// hk, hv are the keys and values in host memory while the conversation
+	// is parked (Park), parkedN tokens of them; K and V are then nil.
+	hk, hv  engine.HostCopy
+	parkedN int
+}
+
+// Parker is a cache that moves what it holds on the device to host memory
+// and back: a conversation that waits for its next call, parked for the
+// room it takes (Session.Park).
+type Parker interface {
+	// Park copies the cache's tensors to host memory with keep and returns
+	// the device tensors it held, for the caller to free. False, with
+	// nothing changed, when keep cannot copy one of them or the cache is a
+	// row of a batch's stack or pool.
+	Park(keep func(engine.Tensor) engine.HostCopy) ([]engine.Tensor, bool)
+	// Unpark makes the tensors on the device again.
+	Unpark(b engine.Backend)
+	// ParkedBytes is the host memory the parked cache takes.
+	ParkedBytes() int
+}
+
+// Park moves the keys and values to host memory (Parker).
+func (c *KVCache) Park(keep func(engine.Tensor) engine.HostCopy) ([]engine.Tensor, bool) {
+	if c.pool != nil {
+		return nil, false
+	}
+	if c.K == nil || c.hk != nil {
+		return nil, true
+	}
+	hk, hv := keep(c.K), keep(c.V)
+	if hk == nil || hv == nil {
+		return nil, false
+	}
+	freed := c.Tensors()
+	c.parkedN = c.K.Shape()[2]
+	c.K, c.V, c.kBuf, c.vBuf = nil, nil, nil, nil
+	c.hk, c.hv = hk, hv
+	return freed, true
+}
+
+// Unpark makes the keys and values on the device again (Parker).
+func (c *KVCache) Unpark(b engine.Backend) {
+	if c.hk == nil {
+		return
+	}
+	h := b.(engine.HostKeeper)
+	c.K, c.V = h.FromHost(c.hk), h.FromHost(c.hv)
+	c.hk, c.hv, c.parkedN = nil, nil, 0
+}
+
+// ParkedBytes is the host memory the parked keys and values take (Parker).
+func (c *KVCache) ParkedBytes() int {
+	if c.hk == nil {
+		return 0
+	}
+	return c.hk.Size() + c.hv.Size()
 }
 
 // WillReach keeps the length the conversation reaches (LengthHinter).
@@ -95,6 +151,9 @@ func (c *KVCache) Own() {
 func (c *KVCache) Len() int {
 	if c.pool != nil {
 		return c.n
+	}
+	if c.hk != nil {
+		return c.parkedN
 	}
 	if c.K == nil {
 		return 0

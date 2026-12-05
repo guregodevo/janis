@@ -259,6 +259,15 @@ type RoomMaker interface {
 	OnNoRoom(f func() []Tensor)
 }
 
+// HostNower is a backend that copies a tensor to host memory from inside
+// OnNoRoom's function (RoomMaker), in the middle of one of its own calls:
+// ToHostNow records nothing, computes nothing new and takes no lock. It
+// returns nil for a tensor it cannot copy there (one not computed yet, a
+// view, a Q8_0 cache). HostKeeper.FromHost makes the tensor again.
+type HostNower interface {
+	ToHostNow(t Tensor) HostCopy
+}
+
 // RowWriter is a backend that writes into a row of a tensor in place: a
 // conversation joining a batch's stack at its row.
 type RowWriter interface {
