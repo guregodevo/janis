@@ -174,6 +174,35 @@ func TestABackendOutOfRoomIsGivenTheLeastRecentlyUsedWaitingConversation(t *test
 	}
 }
 
+// The conversation a prompt started from is not given up for room while
+// that prompt is read: the prompt's keys and values are slices of its own,
+// recorded and not computed yet. The next least recently used goes; with
+// none, nothing. Once the prompt is read it can go as any other.
+func TestTheConversationAPromptStartedFromIsNotGivenUpWhileThePromptIsRead(t *testing.T) {
+	e := slotsOf([][]int32{seq(0, 10), seq(100, 10), seq(200, 10)}, []int{5, 5, 5})
+	held := make([]*heldTensor, len(e.slots))
+	for i, s := range e.slots {
+		held[i] = &heldTensor{i}
+		s.Caches = []qwen.LayerCache{&oneCache{t: held[i]}}
+	}
+	e.slotUsed = []int{1, 2, 3}
+	e.beginning = 2           // a prompt is read on the third
+	e.startsFrom = e.slots[0] // started from the first, the least recently used
+	if ts := e.giveUpWaiting(); len(ts) != 1 || ts[0] != engine.Tensor(held[1]) {
+		t.Fatalf("given %v, want the caches of slot 1: slot 0 is read by the prompt on slot 2", ts)
+	}
+	if ts := e.giveUpWaiting(); ts != nil {
+		t.Fatalf("given %v, want nothing: only the conversation the prompt started from is left", ts)
+	}
+	if e.slots[0].Caches == nil || len(e.slots[0].IDs) != 10 || e.slotFirst[0] != 5 {
+		t.Fatalf("slot 0 lost its conversation while the prompt that started from it was read")
+	}
+	e.beginning, e.startsFrom = -1, nil // the prompt is read
+	if ts := e.giveUpWaiting(); len(ts) != 1 || ts[0] != engine.Tensor(held[0]) {
+		t.Errorf("given %v once the prompt is read, want the caches of slot 0", ts)
+	}
+}
+
 // A backend that copies to host memory is given the least recently used
 // waiting conversation's tensors to free and the conversation stays, in
 // host memory: its slot still names it. One whose cache cannot be copied is

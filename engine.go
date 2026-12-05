@@ -154,6 +154,11 @@ type Engine struct {
 	// beginning is the slot BeginChat reads a prompt on, -1 for none: it is
 	// not busy yet, and not given up for room (giveUpWaiting).
 	beginning int
+	// startsFrom is the conversation the prompt being read started from
+	// (startFromShared), nil for none: what that prompt has recorded reads
+	// its keys and values until it is computed, so it is not given up for
+	// room meanwhile (giveUpWaiting).
+	startsFrom *qwen.Session
 	// forked counts the conversations started from another's shared prefix
 	// (startFromShared).
 	forked int
