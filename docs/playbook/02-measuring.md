@@ -40,3 +40,6 @@
 | Compat `libcuda` on a GeForce card | memdoorllm served on the CPU | 32 |
 | `pkill -f` over ssh | killed the ssh shell itself | operating notes |
 | A test whose inputs explode | random keys grew the delta net's state to 1e18; a relative tolerance meant nothing | chapter 07 |
+| nsys's OS trace on a Go program | it recorded one row: Go's locks do not go through libc. Locks are read from Go's mutex and block profiles | 133 |
+| A client that sleeps between requests | each sleep showed as 0.3 s of GPU idle in the trace | 133 |
+| vLLM traced without `--cuda-graph-trace=node` | its forward is one CUDA graph: the trace showed 29 kernels a step and a GPU 90% idle | 135 |
