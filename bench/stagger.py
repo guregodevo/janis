@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""stagger2.py PORT MODEL N INTERVAL [PROMPT_WORDS] [MAX_TOKENS] [usage|-] [JITTER]: N streamed requests, request i
-sent at i*INTERVAL s plus a seeded uniform(-JITTER, JITTER) s (0: periodic, as stagger.py), each its own prompt.
+"""stagger.py PORT MODEL N INTERVAL [PROMPT_WORDS] [MAX_TOKENS] [usage|-] [JITTER]: N streamed requests, request i
+sent at i*INTERVAL s plus a seeded uniform(-JITTER, JITTER) s (0: periodic), each its own prompt.
 Also: the gaps of 0.3 s or more a stream sees (mean a stream), and the p90 of the streams' longest gap. Per stream: time to first token and the gaps between its streamed chunks once
 it has begun. Prints one JSON line: wall, tokens, box tok/s, time to first token (median, max), the gaps' p50, p99
 and max, and the streams' longest gap (median, max): how long a running stream froze while others arrived."""
