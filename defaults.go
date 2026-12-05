@@ -267,13 +267,8 @@ func defaultTokenBudget(a arch, cfg qwen.Config, device, weights int64) int {
 	if perToken <= 0 || left <= 0 {
 		return 0
 	}
-	return int(left / (kvCopies * perToken))
+	return int(left / (3 * perToken))
 }
-
-// kvCopies is how many times the token budget counts a decoding reply's
-// keys and values (defaultTokenBudget): a conversation that waits for its
-// next call holds them once (Engine.makeRoom).
-const kvCopies = 3
 
 // resolveTokenBudget sets tokenBudget when a model opens, unless
 // MEMDOORLLM_TOKEN_BUDGET sets it, and prints it.

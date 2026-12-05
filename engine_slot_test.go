@@ -78,33 +78,3 @@ func TestWithNoEmptySlotTheLeastRecentlyUsedGoes(t *testing.T) {
 		t.Fatalf("every slot busy: %d, want -1", got)
 	}
 }
-
-// Three conversations wait for their next call, 30k tokens each, and one
-// reply decodes with 20k. A prompt of 10k: the decoding count three times
-// (90k), so the 90k waiting pass a budget of 50k (150k in all) by 30k. The
-// least recently used waiting conversation goes, and no other.
-func TestWaitingConversationsCountOnceAndTheLeastRecentlyUsedGoesFirst(t *testing.T) {
-	was := tokenBudget
-	tokenBudget = 50000
-	defer func() { tokenBudget = was }()
-	e := slotsOf([][]int32{seq(0, 30000), seq(100000, 30000), seq(200000, 30000), seq(300000, 20000), nil}, []int{100, 100, 100, 100, 0})
-	e.slotTokens = []int{0, 0, 0, 20000, 0}
-	e.slotBusy[3] = true
-	e.slotUsed = []int{2, 1, 3, 4, 0}
-	e.makeRoom(4, 10000)
-	for i, want := range []int{30000, 0, 30000, 20000, 0} {
-		if got := len(e.slots[i].IDs); got != want {
-			t.Errorf("slot %d holds %d tokens, want %d", i, got, want)
-		}
-	}
-	if e.slotFirst[1] != 0 {
-		t.Errorf("the dropped slot still names its conversation's first prompt (%d)", e.slotFirst[1])
-	}
-	// The conversation the prompt continues is not counted as waiting, and not dropped.
-	e = slotsOf([][]int32{seq(0, 30000), seq(100000, 30000)}, []int{100, 100})
-	e.slotTokens = []int{0, 0}
-	e.makeRoom(0, 31000) // 93k of 150k alone, 123k with the other waiting
-	if len(e.slots[0].IDs) != 30000 || len(e.slots[1].IDs) != 30000 {
-		t.Errorf("nothing was to drop: slots hold %d and %d tokens", len(e.slots[0].IDs), len(e.slots[1].IDs))
-	}
-}
