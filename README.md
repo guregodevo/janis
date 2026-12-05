@@ -48,28 +48,38 @@ Its second staggered run is the better one because a stream stalled 1.3 s in
 the first. The host's CPU (EPYC 9755) slows memdoorllm: the same memdoorllm did 751
 tok/s in a burst of 20 on a Ryzen 9 9950X3D host (r81).
 
-Next to vLLM 0.34.0 (AWQ INT4, Marlin kernels) on one GPU: memdoorllm v0.1.29 as
+Next to vLLM 0.34.0 (AWQ INT4, Marlin kernels) on one GPU: memdoorllm v0.1.30 as
 released (`install.sh` with `MEMDOORLLM_CUDA=1`, no flag set) and vLLM on one
-RTX 5090 host (EPYC 9474F), one at a time, alternating, four runs each,
-2026-12-04 ([docs/performance.md](docs/performance.md), finding 118, r105):
+RTX 5090 host (EPYC 9474F), one at a time, alternating, four runs each and
+three of the agents, 2026-12-05 ([docs/performance.md](docs/performance.md),
+finding 127, r106):
 
-| Qwen3.8-27B, RTX 5090 | memdoorllm v0.1.29 | vLLM 0.34.0 |
+| Qwen3.8-27B, RTX 5090 | memdoorllm v0.1.30 | vLLM 0.34.0 |
 |---|---:|---:|
-| One stream, ~1,100-token prompt, 1,024 tokens out | **76.5 tok/s** (75.8–77.6) | 74.0 tok/s (73.8–74.3) |
-| A stream's decode with 20 decoding | **44.6 tok/s** (43.8–46.1) | 44.2 tok/s (44.0–44.6) |
-| Peak GPU memory, 20 streams | **27.2–27.9 GB** | 28.9–29.0 GB |
-| 20 streams, ~1,100-token prompts, 1,024 tokens out | 673.8 tok/s (652.0–705.8) | 753.7 tok/s (750.5–759.8) |
-| 20 streams: the last first token | 7.6–8.9 s | 6.5 s |
-| 20 requests, one every 1.5 s, 512 tokens out | 266.4 tok/s (260.0–273.3) | 282.4 tok/s (282.2–282.6) |
-| The same: first token, median | 0.54–0.68 s | 0.36–0.37 s |
-| The same: a stream's longest gap, median | 0.49–0.63 s | 0.18 s |
-| 8 coding agents, 300 s (r83's trace), two runs | 68, 70 calls, 0 errors | 81, 79 calls, 0 errors |
+| 8 coding agents, 300 s (r83's trace): calls | **144, 149, 149** | 80, 80, 83 |
+| The same: median call | **13.8–15.2 s** | 29.6–29.9 s |
+| The same: output | **42.1–43.9 tok/s** | 37.1–40.4 tok/s |
+| The same: failed calls | 0 | 0 |
+| One stream, ~1,100-token prompt, 1,024 tokens out | **78.0 tok/s** (78.0–78.0) | 75.7 tok/s (75.5–75.7) |
+| A stream's decode with 20 decoding | 45.5 tok/s (45.4–45.7) | 45.6 tok/s (45.5–45.7) |
+| Peak GPU memory, 20 streams | **27.8–28.0 GB** | 28.9 GB |
+| 20 streams, ~1,100-token prompts, 1,024 tokens out | 707.0 tok/s (704.2–709.8) | 776.4 tok/s (775.5–778.2) |
+| 20 streams: the last first token | 7.4–7.5 s | 6.3–6.4 s |
+| 20 requests, one every 1.5 s, 512 tokens out | 276.1 tok/s (275.1–277.0) | 283.8 tok/s (283.7–283.8) |
+| The same: first token, median | 0.49–0.52 s | 0.35–0.36 s |
+| The same: a stream's longest gap, median | 0.45–0.46 s | 0.17 s |
 
-One stream decodes faster than vLLM's, a stream among 20 as fast, and the card
-holds about 1.3 GB less. vLLM leads where prompts arrive while others decode: it
-reads prompt chunks inside its decode steps, so a stream stops 0.18 s for a new
-prompt where memdoorllm's stops 0.5–0.6 s. memdoorllm's runs spread more than vLLM's
-under load (a burst 652–706 tok/s against 751–760); the cause is not known yet.
+8 coding agents make 1.8 times the calls. Each conversation keeps its slot, and
+one that waits for its next call is moved to host memory when the card fills
+and brought back, not read again (findings 121, 123). memdoorllm's replies there
+are shorter, 88 tokens a call against 142 (two 4-bit quantizations of the
+model, temperature 0.7), so the output tokens are 43 against 38 a second. The
+agents fill the card (32.1 GB against vLLM's 29.0) and take host memory beside
+it. One stream decodes faster than vLLM's, a stream among 20 as fast, and the
+card holds about 1 GB less at 20 streams. vLLM leads in a burst of 20 (memdoorllm
+at 91%) and where prompts arrive while others decode: it reads prompt chunks
+inside its decode steps, so a stream stops 0.17 s for a new prompt where
+memdoorllm's stops 0.45 s.
 
 On the Mac, memdoorllm runs `mlx-community`'s 4-bit weights (4.3 GB for the 8B)
 and llama.cpp and Ollama the Q4_K_M GGUF (5.2 GB). Decode reads every weight
@@ -101,8 +111,8 @@ the fastest decode of a small model on NVIDIA (Qwen3-8B on an L4:
 llama.cpp's 47.0 tok/s against 43.2), 8-bit weights there (the 27B on
 an A100: 39.6 against 33.3), or the fastest prompt reading of Inkling 2 Mini
 (Ollama's 1,219 tok/s against 1,041). Use vLLM for the most tokens a second
-from many requests at once on NVIDIA: on the 27B at 20 streams on an RTX
-5090 it did 753.7 tok/s, memdoorllm v0.1.29 673.8 (the mean of four runs each, finding 118).
+from a burst of requests on NVIDIA: on the 27B at 20 streams on an RTX
+5090 it did 776.4 tok/s, memdoorllm v0.1.30 707.0 (the mean of four runs each, finding 127).
 
 ## Install
 
