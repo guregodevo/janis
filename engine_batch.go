@@ -491,11 +491,41 @@ func (e *Engine) beginSlotOrNoRoom(slot int, ids []int32, maxTok int, p qwen.Sam
 		e.slotBusy[slot] = false
 		e.slotFirst[slot] = 0
 		if sw, ok := e.bk.(engine.Sweeper); ok {
-			sw.Sweep()
+			sweepAfterNoRoom(sw)
 		}
 		g, err = nil, fmt.Errorf("%w: %v", ErrNoRoom, r)
 	}()
 	return e.beginSlot(slot, ids, maxTok, p), nil
+}
+
+// sweepAfterNoRoom sweeps the device after a prompt found no room. A sweep
+// first computes what is recorded, and the prompt's chunk may be: recorded
+// when a cache buffer found no room, not computed, and with no more room
+// now. That flush then fails too, inside the recovery, and failed every
+// reply with it (8 agents of the 27B with the other conversations in host
+// memory already: "no room on the device for a batch of 1235 results, 0 of
+// them held", RTX 5090, 2026-12-05). A flush that fails drops what it was
+// to compute, so the sweep made again has nothing to compute and frees what
+// the prompt left.
+func sweepAfterNoRoom(sw engine.Sweeper) {
+	if !sweptWithRoom(sw) {
+		sw.Sweep()
+	}
+}
+
+// sweptWithRoom sweeps and reports whether the sweep found room; another
+// failure goes on up.
+func sweptWithRoom(sw engine.Sweeper) (ok bool) {
+	defer func() {
+		if r := recover(); r != nil {
+			if !noRoom(r) {
+				panic(r)
+			}
+			ok = false
+		}
+	}()
+	sw.Sweep()
+	return true
 }
 
 // noRoom is whether a panic is the ggml backend finding no room on the
