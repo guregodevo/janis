@@ -2603,6 +2603,40 @@ func (b *Backend) RoPEPositions(x engine.Tensor, dims int, traditional bool, bas
 	return b.ropeAt(as(x), dims, traditional, base, scale, as(b.FromInt32(p, len(p))), nil)
 }
 
+// RoPERows is RoPE over a decode step's rows x [1, B, H, D], row j at
+// pos[j] (engine.RowRoPE). That layout is ne (D, H, B, 1), the heads then
+// the tokens as ggml's rope reads them: no permuted copy. RoPEPositions
+// took [1, H, B, D], which its caller permuted to and from, and permuted
+// it again each way itself: 8 copies a layer of a decode step for q and k.
+func (b *Backend) RoPERows(x engine.Tensor, dims int, traditional bool, base, scale float32, pos []int) engine.Tensor {
+	tx := as(x)
+	b.mu.Lock()
+	rs := b.rec0
+	b.mu.Unlock()
+	var tpos *tensor
+	if rs != nil {
+		if rs.offs != nil && len(pos) == len(rs.offs) {
+			tpos = rs.posB
+		} else {
+			rs.spoil("RoPE at several positions")
+		}
+	}
+	if tpos == nil {
+		p := make([]int32, len(pos))
+		for i, v := range pos {
+			p[i] = int32(v)
+		}
+		tpos = as(b.FromInt32(p, len(p)))
+	}
+	mode := C.int(C.GGML_ROPE_TYPE_NEOX)
+	if traditional {
+		mode = C.GGML_ROPE_TYPE_NORMAL
+	}
+	return b.op(engine.F32, tx.shape, []*tensor{tx, tpos}, func(ctx *C.struct_ggml_context) *C.struct_ggml_tensor {
+		return C.ggml_rope_ext(ctx, contig(ctx, f32(ctx, tx)), tpos.t, nil, C.int(dims), mode, 0, C.float(base), C.float(scale), 0, 1, 32, 1)
+	})
+}
+
 func (b *Backend) ropeAt(tx *tensor, dims int, traditional bool, base, scale float32, tpos, freqs *tensor) engine.Tensor {
 	mode := C.int(C.GGML_ROPE_TYPE_NEOX)
 	if traditional {

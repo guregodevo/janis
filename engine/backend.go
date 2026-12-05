@@ -145,6 +145,13 @@ type RowAttention interface {
 	RoPEPositions(x Tensor, dims int, traditional bool, base, scale float32, pos []int) Tensor
 }
 
+// RowRoPE is a backend whose RoPE reads a decode step's rows where the
+// projection left them: x [1, B, H, D], row j at position pos[j], with no
+// permuted copy on the way in or out.
+type RowRoPE interface {
+	RoPERows(x Tensor, dims int, traditional bool, base, scale float32, pos []int) Tensor
+}
+
 type ValueCache interface {
 	AppendValues(cache, x Tensor) Tensor
 }
