@@ -13,6 +13,7 @@ import (
 	"github.com/guregodevo/memdoorllm/engine"
 	"github.com/guregodevo/memdoorllm/hostfit"
 	"github.com/guregodevo/memdoorllm/qwen"
+	"github.com/guregodevo/memdoorllm/qwen35"
 )
 
 // batchEngine opens MEMDOORLLM_BATCH_MODEL (Qwen3.5-0.8B-MLX-4bit by default)
@@ -399,6 +400,20 @@ func TestMovingRowsRepliesThatJoinAndLeaveAreTheRepliesAlone(t *testing.T) {
 	joinAndLeave(t, 24, false)
 }
 
+// MOVING ROWS, THE FIRST STEP AFTER A JOIN IS RECORDED.
+//
+// The join-and-leave scenario: the rows that join are stacked and pooled
+// before their first step (joinAhead), and that step is recorded. No step
+// runs plain, and each text equals the one Chat gives alone.
+func TestMovingRowsTheFirstStepAfterAJoinIsRecorded(t *testing.T) {
+	moveRowsOn(t)
+	kinds := joinAndLeave(t, 24, false)
+	t.Logf("steps %v", kinds)
+	if envvar.Getenv("MEMDOORLLM_BACKEND") == "ggml" && kinds["plain"] != 0 {
+		t.Errorf("steps %v: a step ran plain; want the first step after each join recorded", kinds)
+	}
+}
+
 // MOVING ROWS, A PROMPT READ IN SLICES WITH STEPS BETWEEN GIVES THE REPLIES
 // ALONE.
 //
@@ -425,6 +440,11 @@ func TestMovingRowsAPromptReadInSlicesWithStepsBetweenGivesTheRepliesAlone(t *te
 // tokens while the second prompt was read.
 func TestMovingRowsAPromptBeforeTheStepIsRecordedIsReadInSlicesAfterItIs(t *testing.T) {
 	moveRowsOn(t)
+	// The first step after a join run plain, as with
+	// MEMDOORLLM_RECORD_AT_JOIN=0: recorded at once, the batch has its step
+	// when the second prompt comes.
+	atJoin := qwen35.SetRecordAtJoin(false)
+	t.Cleanup(func() { qwen35.SetRecordAtJoin(atJoin) })
 	slice := prefillSlice
 	prefillSlice = 4
 	t.Cleanup(func() { prefillSlice = slice })

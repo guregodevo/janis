@@ -2,6 +2,7 @@ package qwen35
 
 import (
 	"github.com/guregodevo/memdoorllm/engine"
+	"github.com/guregodevo/memdoorllm/envvar"
 	"github.com/guregodevo/memdoorllm/qwen"
 )
 
@@ -31,6 +32,25 @@ type BatchDecoder struct {
 	// Last is how the last Step ran: "replay" (the recorded step run
 	// again), "record" (recorded, then run) or "plain" (computed as usual).
 	Last string
+}
+
+// recordAtJoin records the first step of rows that joined ahead
+// (joinAhead), where it ran plain and the step after it was recorded:
+// MEMDOORLLM_RECORD_AT_JOIN=0 turns it off. The plain step was to spare rows
+// that change after one step a recording, but a join's cost is its copies
+// (36 ms at 6 rows, 89-99 ms at 18-20 of the 27B, RTX 5090), the recording
+// 26-42 ms either way, and a batch with no recorded step reads the next
+// prompt in one piece (Engine.keepsStepFor): with arrivals 1.5 s apart,
+// give or take 0.6 s, a stream's stops of 0.3 s 1.1, 0.35 -> 0, 0
+// (2026-12-05, finding 130).
+var recordAtJoin = envvar.Getenv("MEMDOORLLM_RECORD_AT_JOIN") != "0"
+
+// SetRecordAtJoin sets MEMDOORLLM_RECORD_AT_JOIN for the steps from now on and
+// returns the value it replaces.
+func SetRecordAtJoin(on bool) bool {
+	old := recordAtJoin
+	recordAtJoin = on
+	return old
 }
 
 // NewBatchDecoder is a batch decoder for the model.
@@ -64,10 +84,10 @@ func (d *BatchDecoder) StepOn(b engine.Backend, toks []int32, offsets []int, cac
 	recordNow := true
 	if engine.MoveRows && on == nil {
 		d.joinAhead(b, caches, offsets)
-		// The first step of these rows runs plain on the stacks, in place,
-		// and the next one is recorded, as without the flag: rows that
-		// change after one step do not pay for a recording.
-		recordNow = d.ranPlain(caches)
+		// The rows are stacked and pooled: their first step is recorded
+		// (recordAtJoin). Off, it runs plain on the stacks, in place, and
+		// the next one is recorded.
+		recordNow = recordAtJoin || d.ranPlain(caches)
 	}
 	if recordNow {
 		if floats := d.record(b, toks, offsets, caches, on, false); floats != nil {
